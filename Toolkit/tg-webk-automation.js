@@ -19,6 +19,20 @@
   const TARGET_BOT_USERNAME = 'TrueCalleRobot';
   const INTERIM_REPLY_PATTERN = /^(?:\s*(?:searching|looking up|fetching|loading|please wait|checking|wait)\b[\s.…]*)+$/i;
 
+  function reportStage(jobId, stage, text) {
+    if (!jobId || typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+    try {
+      chrome.runtime.sendMessage({
+        action: 'tg_lookup_stage',
+        jobId,
+        stage,
+        text
+      }, () => {
+        if (chrome.runtime.lastError) return;
+      });
+    } catch {}
+  }
+
   function extractBubbleText(bubble) {
     if (!bubble) return '';
     const msgEl = bubble.querySelector('.translatable-message') || bubble.querySelector('.message');
@@ -59,6 +73,24 @@
       }
     }
     return document.querySelector('#page-chats .chat') || document.body;
+  }
+
+  function readInputText(el) {
+    if (!el) return '';
+    return String(el.innerText || el.textContent || '').replace(/\u200B/g, '').trim();
+  }
+
+  function setSelectionOnInput(el) {
+    try {
+      el.focus();
+      const sel = window.getSelection();
+      if (!sel) return;
+      const target = el.querySelector('p') || el;
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch {}
   }
 
   function runTelegramJob(job) {
@@ -115,16 +147,7 @@
         }
 
         let done = false;
-        const obs = new MutationObserver(() => {
-          if (done || abortCtrl.signal.aborted) return;
-          const val = predicate();
-          if (val) {
-            done = true;
-            teardown();
-            res({ value: val });
-          }
-        });
-        const onHash = () => {
+        const evaluate = () => {
           if (done || abortCtrl.signal.aborted) return;
           const val = predicate();
           if (val) {
@@ -133,6 +156,7 @@
             res({ value: val });
           }
         };
+        const obs = new MutationObserver(evaluate);
         const onAbort = () => {
           if (done) return;
           done = true;
@@ -141,7 +165,12 @@
         };
         const teardown = () => {
           try { obs.disconnect(); } catch {}
-          window.removeEventListener('hashchange', onHash);
+          window.removeEventListener('hashchange', evaluate);
+          document.removeEventListener('DOMContentLoaded', evaluate);
+          if (window.navigation?.removeEventListener) {
+            window.navigation.removeEventListener('currententrychange', evaluate);
+            window.navigation.removeEventListener('navigatesuccess', evaluate);
+          }
           abortCtrl.signal.removeEventListener('abort', onAbort);
         };
 
@@ -151,13 +180,22 @@
           subtree: true,
           characterData: true,
           attributes: true,
-          attributeFilter: ['class', 'style']
+          attributeFilter: ['class', 'style', 'data-peer-id']
         });
-        window.addEventListener('hashchange', onHash);
+        window.addEventListener('hashchange', evaluate);
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', evaluate, { once: true });
+        }
+        if (window.navigation?.addEventListener) {
+          window.navigation.addEventListener('currententrychange', evaluate);
+          window.navigation.addEventListener('navigatesuccess', evaluate);
+        }
         abortCtrl.signal.addEventListener('abort', onAbort, { once: true });
       });
 
       (async () => {
+        reportStage(job.jobId, 'waiting_webk_boot', 'Waiting for Telegram Web K boot...');
+
         // 1. Wait until Web K finishes bootstrap (auth screen vs chats)
         const readyCheck = await waitForCondition(() => {
           if (isAuthScreenVisible()) return { authRequired: true };
@@ -175,11 +213,22 @@
         }
 
         // 2. Navigate to @TrueCalleRobot cleanly and wait for hash + composer confirmation
-        if (!window.location.hash.toLowerCase().includes(targetBot.toLowerCase())) {
-          window.location.hash = `#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${targetBot}`)}`;
-        }
+        reportStage(job.jobId, 'opening_bot_chat', `Opening @${targetBot}...`);
 
         const isElVisible = (el) => Boolean(el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
+        const startHashLower = (window.location.hash || '').toLowerCase();
+        const preChat = getActiveChatContainer();
+        const preInput = preChat?.querySelector('.input-message-input[contenteditable="true"]');
+        const prePeerId = preInput?.dataset?.peerId || '';
+        const alreadyAtTargetChat = startHashLower === expectedHash && Boolean(
+          preChat && !preChat.classList.contains('is-hidden') && (isElVisible(preInput) || isElVisible(preChat.querySelector('.chat-input-control-button')))
+        );
+
+        let navTriggered = false;
+        if (!alreadyAtTargetChat && startHashLower !== expectedHash && !startHashLower.includes('tgaddr=')) {
+          navTriggered = true;
+          window.location.hash = `#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${targetBot}`)}`;
+        }
 
         const chatCheck = await waitForCondition(() => {
           if (isAuthScreenVisible()) return { authRequired: true };
@@ -187,6 +236,9 @@
           const chat = getActiveChatContainer();
           if (!chat || chat.classList.contains('is-hidden')) return null;
           const input = chat.querySelector('.input-message-input[contenteditable="true"]');
+          if (navTriggered && prePeerId && input?.dataset?.peerId === prePeerId && chat === preChat) {
+            return null;
+          }
           if (isElVisible(input)) {
             return { chat, input };
           }
@@ -226,57 +278,110 @@
         // 3. Snapshot baseline incoming/outgoing bubble mids before sending
         const bubblesContainer = activeChat.querySelector('.bubbles-inner') || activeChat.querySelector('.bubbles') || activeChat;
         const baselineMids = new Set();
+        let maxBaselineMid = 0;
         bubblesContainer.querySelectorAll('.bubble[data-mid]:not(.is-date)').forEach((b) => {
           const midStr = b.dataset.mid;
-          if (midStr) baselineMids.add(midStr);
+          if (midStr) {
+            baselineMids.add(midStr);
+            const num = Number(midStr);
+            if (Number.isFinite(num) && num > maxBaselineMid) {
+              maxBaselineMid = num;
+            }
+          }
         });
 
-        // 4. Insert formatted number and trigger Send
-        inputBox.focus();
+        // 4. Insert formatted number into Tiptap/ProseMirror composer
+        reportStage(job.jobId, 'inserting_number', `Entering ${job.formattedPhone}...`);
+
+        setSelectionOnInput(inputBox);
         try {
           document.execCommand('selectAll', false, null);
           document.execCommand('insertText', false, job.formattedPhone);
         } catch {}
 
-        if ((inputBox.textContent || '').trim() !== job.formattedPhone) {
-          inputBox.textContent = job.formattedPhone;
-          inputBox.dispatchEvent(new InputEvent('input', {
+        if (readInputText(inputBox) !== job.formattedPhone) {
+          setSelectionOnInput(inputBox);
+          try {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', job.formattedPhone);
+            const pasteEvt = new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              clipboardData: dt
+            });
+            inputBox.dispatchEvent(pasteEvt);
+          } catch {}
+        }
+
+        if (readInputText(inputBox) !== job.formattedPhone) {
+          const p = inputBox.querySelector('p');
+          if (p) {
+            p.textContent = job.formattedPhone;
+          } else {
+            inputBox.textContent = job.formattedPhone;
+          }
+          try {
+            inputBox.dispatchEvent(new InputEvent('beforeinput', {
+              bubbles: true,
+              cancelable: true,
+              inputType: 'insertText',
+              data: job.formattedPhone
+            }));
+          } catch {}
+          try {
+            inputBox.dispatchEvent(new InputEvent('input', {
+              bubbles: true,
+              inputType: 'insertText',
+              data: job.formattedPhone
+            }));
+          } catch {}
+        }
+
+        // Wait for ProseMirror state + ChatInput.updateSendBtn() to activate .btn-send.send
+        reportStage(job.jobId, 'waiting_send_ready', `Preparing to send ${job.formattedPhone}...`);
+        const sendReady = await waitForCondition(() => {
+          const btn = activeChat.querySelector('button.btn-send');
+          return (btn && btn.classList.contains('send')) ? btn : null;
+        });
+        if (sendReady.aborted) return;
+
+        reportStage(job.jobId, 'sending_message', `Sending ${job.formattedPhone} to @${targetBot}...`);
+        const sendBtn = sendReady.value;
+        sendBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        sendBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+        sendBtn.click();
+
+        await Promise.resolve();
+        if (abortCtrl.signal.aborted) return;
+
+        if (readInputText(inputBox).length > 0) {
+          setSelectionOnInput(inputBox);
+          inputBox.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            keyCode: 13,
+            which: 13,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            metaKey: false,
             bubbles: true,
-            inputType: 'insertText',
-            data: job.formattedPhone
+            cancelable: true
           }));
         }
 
-        await Promise.resolve();
-        if (abortCtrl.signal.aborted) return;
-
-        inputBox.dispatchEvent(new KeyboardEvent('keydown', {
-          key: 'Enter',
-          code: 'Enter',
-          keyCode: 13,
-          which: 13,
-          bubbles: true,
-          cancelable: true
-        }));
-
-        await Promise.resolve();
-        if (abortCtrl.signal.aborted) return;
-
-        if ((inputBox.textContent || '').trim().length > 0) {
-          const sendBtn = activeChat.querySelector('button.btn-send');
-          if (sendBtn && sendBtn.classList.contains('send')) {
-            sendBtn.click();
-          }
-        }
-
         // 5. Observe incoming bot bubble(s) & wait through interim "Searching..." edits
+        reportStage(job.jobId, 'waiting_bot_reply', `Waiting for @${targetBot} reply...`);
         const replyCheck = await waitForCondition(() => {
-          const bubbles = bubblesContainer.querySelectorAll('.bubble.is-in[data-mid]:not(.is-date):not(.service)');
+          const liveContainer = activeChat.querySelector('.bubbles-inner') || activeChat.querySelector('.bubbles') || bubblesContainer;
+          const bubbles = liveContainer.querySelectorAll('.bubble.is-in[data-mid]:not(.is-date):not(.service)');
           let latestCandidateText = '';
           for (let i = bubbles.length - 1; i >= 0; i--) {
             const b = bubbles[i];
             const midStr = b.dataset.mid;
             if (!midStr || baselineMids.has(midStr)) continue;
+            const numMid = Number(midStr);
+            if (maxBaselineMid > 0 && Number.isFinite(numMid) && numMid <= maxBaselineMid) continue;
             const txt = extractBubbleText(b);
             if (!txt) continue;
             if (!isInterimPlaceholder(txt)) {

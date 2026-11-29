@@ -406,7 +406,7 @@ async function ensureOffscreenDocument() {
 
   offscreenCreationPromise = chrome.offscreen.createDocument({
     url: 'ocr-offscreen.html',
-    reasons: ['WORKERS', 'BLOBS', 'DOM_SCRAPING'],
+    reasons: ['WORKERS', 'BLOBS', 'DOM_SCRAPING', 'IFRAME_SCRIPTING'],
     justification: 'Run offline Tesseract.js WASM OCR engine and ephemeral background lookups'
   }).catch((err) => {
     if (!err?.message?.includes('Only a single offscreen document')) {
@@ -480,7 +480,9 @@ async function installTelegramDnrRule() {
         type: 'modifyHeaders',
         responseHeaders: [
           { header: 'x-frame-options', operation: 'remove' },
-          { header: 'content-security-policy', operation: 'remove' }
+          { header: 'content-security-policy', operation: 'remove' },
+          { header: 'content-security-policy-report-only', operation: 'remove' },
+          { header: 'x-webkit-csp', operation: 'remove' }
         ]
       },
       condition: {
@@ -518,7 +520,7 @@ async function registerTelegramDynamicScripts() {
       id: TG_AUTOMATION_SCRIPT_ID,
       matches: ['https://web.telegram.org/k/*'],
       js: ['tg-webk-automation.js'],
-      runAt: 'document_idle',
+      runAt: 'document_end',
       world: 'ISOLATED',
       allFrames: true,
       persistAcrossSessions: false
@@ -685,6 +687,22 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
   let resolveJobPromise = null;
   let activeReusedTabId = null;
   let usedOffscreen = false;
+  let lastStage = 'initializing';
+  let currentSource = 'offscreen';
+
+  const setStage = (stage, stageText) => {
+    if (settled || jobId !== tgLookupSeq) return;
+    if (stage) lastStage = stage;
+    if (stageText) {
+      presentTruecallerPopup(targetTabId, {
+        jobId,
+        phone: formattedPhone,
+        status: 'loading',
+        source: currentSource,
+        text: stageText
+      }).catch(() => {});
+    }
+  };
 
   const finishJob = (result) => {
     if (settled) return;
@@ -705,6 +723,10 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
     jobId,
     formattedPhone,
     targetBot: TG_BOT_USERNAME,
+    get lastStage() {
+      return lastStage;
+    },
+    setStage,
     resolveOffscreenResult: (result) => finishJob(result),
     abort: (reason) => {
       if (activeReusedTabId != null) {
@@ -736,7 +758,7 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
     timeoutId = setTimeout(() => {
       finishJob({
         ok: false,
-        error: `Timed out waiting for @${TG_BOT_USERNAME} reply (${TG_LOOKUP_TIMEOUT_MS / 1000}s).`
+        error: `Timed out waiting for @${TG_BOT_USERNAME} reply (${TG_LOOKUP_TIMEOUT_MS / 1000}s) [${lastStage}].`
       });
     }, TG_LOOKUP_TIMEOUT_MS);
 
@@ -750,13 +772,9 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
     ));
 
     if (liveWebKTab) {
+      currentSource = 'tab';
       activeReusedTabId = liveWebKTab.id;
-      await presentTruecallerPopup(targetTabId, {
-        jobId,
-        phone: formattedPhone,
-        status: 'loading',
-        source: 'tab'
-      });
+      setStage('using_active_tab', 'Connecting to open Telegram Web K tab...');
 
       if (!liveWebKTab.active) {
         await chrome.scripting.executeScript({
@@ -766,9 +784,20 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
             if (window.__ctoolkitTabRafBackup) return;
             const origRaf = window.requestAnimationFrame;
             const origCaf = window.cancelAnimationFrame;
+            const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') || Object.getOwnPropertyDescriptor(document, 'hidden');
+            const origVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') || Object.getOwnPropertyDescriptor(document, 'visibilityState');
+            const origHasFocus = document.hasFocus;
             const frameMs = Math.round(1000 / 60);
             const timers = new Map();
             let seq = 0;
+
+            try { Object.defineProperty(document, 'hidden', { get: () => false, configurable: true }); } catch {}
+            try { Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true }); } catch {}
+            try { document.hasFocus = () => true; } catch {}
+            const swallowVis = (e) => e.stopImmediatePropagation();
+            document.addEventListener('visibilitychange', swallowVis, true);
+            window.addEventListener('visibilitychange', swallowVis, true);
+
             window.requestAnimationFrame = (cb) => {
               const id = ++seq;
               const tId = setTimeout(() => {
@@ -788,6 +817,19 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
             window.__ctoolkitTabRafBackup = () => {
               timers.forEach((tId) => clearTimeout(tId));
               timers.clear();
+              document.removeEventListener('visibilitychange', swallowVis, true);
+              window.removeEventListener('visibilitychange', swallowVis, true);
+              if (origHiddenDesc) {
+                try { Object.defineProperty(document, 'hidden', origHiddenDesc); } catch {}
+              } else {
+                try { delete document.hidden; } catch {}
+              }
+              if (origVisDesc) {
+                try { Object.defineProperty(document, 'visibilityState', origVisDesc); } catch {}
+              } else {
+                try { delete document.visibilityState; } catch {}
+              }
+              try { document.hasFocus = origHasFocus; } catch {}
               window.requestAnimationFrame = origRaf;
               window.cancelAnimationFrame = origCaf;
               delete window.__ctoolkitTabRafBackup;
@@ -830,29 +872,27 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
 
     // No awake Web K tab exists: run 100% invisible offscreen iframe & tear down immediately
     usedOffscreen = true;
+    currentSource = 'offscreen';
     activeTelegramJobs++;
     if (offscreenCloseTimer) {
       clearTimeout(offscreenCloseTimer);
       offscreenCloseTimer = null;
     }
 
-    await presentTruecallerPopup(targetTabId, {
-      jobId,
-      phone: formattedPhone,
-      status: 'loading',
-      source: 'offscreen'
-    });
+    setStage('offscreen_setup', 'Starting background Web K session...');
 
     await installTelegramDnrRule();
     await registerTelegramDynamicScripts();
     await ensureOffscreenDocument();
 
     if (!settled) {
-      const targetUrl = `https://web.telegram.org/k/#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${TG_BOT_USERNAME}`)}`;
+      setStage('iframe_mounting', 'Loading Web K in background...');
+      const targetUrl = `https://web.telegram.org/k/#@${TG_BOT_USERNAME}`;
       chrome.runtime.sendMessage({
         target: 'offscreen',
         action: 'TG_MOUNT_IFRAME',
-        url: targetUrl
+        url: targetUrl,
+        jobId
       }, (mountRes) => {
         if (chrome.runtime.lastError || !mountRes?.success) {
           finishJob({
@@ -1969,6 +2009,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     case 'tg_claim_offscreen_job':
       if (activeTgLookup) {
+        activeTgLookup.setStage('automation_claimed', 'Connected to background Web K...');
         sendResponse({
           jobId: activeTgLookup.jobId,
           formattedPhone: activeTgLookup.formattedPhone,
@@ -1977,6 +2018,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       } else {
         sendResponse(null);
       }
+      return false;
+    case 'tg_lookup_stage':
+      if (activeTgLookup && (!msg.jobId || Number(msg.jobId) === activeTgLookup.jobId)) {
+        activeTgLookup.setStage(msg.stage, msg.text);
+      }
+      sendResponse({ ack: true });
       return false;
     case 'tg_offscreen_job_result':
       if (activeTgLookup && Number(msg.jobId) === activeTgLookup.jobId && typeof activeTgLookup.resolveOffscreenResult === 'function') {

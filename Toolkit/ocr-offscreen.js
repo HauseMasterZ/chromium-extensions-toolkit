@@ -124,8 +124,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     const iframe = document.createElement('iframe');
     iframe.id = 'tg-offscreen-frame';
-    iframe.src = msg.url;
     iframe.style.cssText = 'width: 1024px; height: 768px; border: 0; position: fixed; left: -9999px; top: -9999px; opacity: 0; pointer-events: none;';
+    iframe.addEventListener('load', () => {
+      chrome.runtime.sendMessage({
+        action: 'tg_lookup_stage',
+        jobId: msg.jobId || 0,
+        stage: 'iframe_loaded',
+        text: 'Background Web K loaded, awaiting script...'
+      }, () => {
+        if (chrome.runtime.lastError) return;
+      });
+    }, { once: true });
+    iframe.src = msg.url;
     container.appendChild(iframe);
     sendResponse({ success: true });
     return false;
