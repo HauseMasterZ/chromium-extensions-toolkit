@@ -93,6 +93,8 @@
   }
 
   function getActiveChatContainer() {
+    const active = document.querySelector('#page-chats .chat.active:not(.is-hidden)');
+    if (active) return active;
     const chats = document.querySelectorAll('#page-chats .chat');
     for (const chat of chats) {
       if (!chat.classList.contains('is-hidden')) {
@@ -100,6 +102,41 @@
       }
     }
     return document.querySelector('#page-chats .chat') || document.body;
+  }
+
+  function getChatDiag() {
+    try {
+      const chats = document.querySelectorAll('#page-chats .chat');
+      const active = getActiveChatContainer();
+      const inp = active?.querySelector?.('.input-message-input');
+      const ctrl = active?.querySelector?.('.chat-input-control-button, .chat-input-control button');
+      const titleEl = active?.querySelector?.('.topbar .peer-title, .chat-info .peer-title');
+      const toastEl = document.querySelector('.toast');
+      const err = document.documentElement?.dataset?.ctoolkitShimErrs || '';
+      const activeCls = active && active !== document.body ? active.className : 'body';
+      const inpState = inp
+        ? `ce=${inp.getAttribute('contenteditable')}/d=${getComputedStyle(inp).display}/h=${Math.round(inp.getBoundingClientRect().height)}/p=${inp.dataset?.peerId || ''}`
+        : 'none';
+      const ctrlText = ctrl ? (ctrl.textContent || '').replace(/\s+/g, ' ').trim() : 'none';
+      const titleText = titleEl ? (titleEl.textContent || '').replace(/\s+/g, ' ').trim() : 'none';
+      const parts = [
+        `hash="${window.location.hash}"`,
+        `chats=${chats.length}`,
+        `cls="${activeCls}"`,
+        `title="${titleText}"`,
+        `inp=${inpState}`,
+        `ctrl="${ctrlText}"`
+      ];
+      if (toastEl?.textContent?.trim()) {
+        parts.push(`toast="${toastEl.textContent.replace(/\s+/g, ' ').trim()}"`);
+      }
+      if (err) {
+        parts.push(`err="${err}"`);
+      }
+      return parts.join(' ');
+    } catch (e) {
+      return `chatDiagErr=${e?.message || e}`;
+    }
   }
 
   function readInputText(el) {
@@ -260,7 +297,14 @@
         }
 
         // 2. Navigate to @TrueCalleRobot cleanly and wait for hash + composer confirmation
-        reportStage(job.jobId, 'opening_bot_chat', `Opening @${targetBot}...`);
+        let lastReportedChatDiag = '';
+        const pushChatDiag = () => {
+          const diag = getChatDiag();
+          if (diag !== lastReportedChatDiag) {
+            lastReportedChatDiag = diag;
+            reportStage(job.jobId, 'opening_bot_chat | ' + diag, `Opening @${targetBot}...`);
+          }
+        };
 
         const isElVisible = (el) => Boolean(el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
         const startHashLower = (window.location.hash || '').toLowerCase();
@@ -268,7 +312,7 @@
         const preInput = preChat?.querySelector('.input-message-input[contenteditable="true"]');
         const prePeerId = preInput?.dataset?.peerId || '';
         const alreadyAtTargetChat = startHashLower === expectedHash && Boolean(
-          preChat && !preChat.classList.contains('is-hidden') && (isElVisible(preInput) || isElVisible(preChat.querySelector('.chat-input-control-button')))
+          preChat && !preChat.classList.contains('is-hidden') && (isElVisible(preInput) || isElVisible(preChat.querySelector('.chat-input-control-button, .chat-input-control button')))
         );
 
         let navTriggered = false;
@@ -276,20 +320,35 @@
           navTriggered = true;
           window.location.hash = `#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${targetBot}`)}`;
         }
+        pushChatDiag();
 
         const chatCheck = await waitForCondition(() => {
-          if (isAuthScreenVisible()) return { authRequired: true };
-          if (window.location.hash.toLowerCase() !== expectedHash) return null;
+          const blockState = getAuthOrBlockState();
+          if (blockState) return blockState;
+
+          const curHashLower = (window.location.hash || '').toLowerCase();
+          if (!navTriggered && !curHashLower) {
+            navTriggered = true;
+            window.location.hash = `#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${targetBot}`)}`;
+          }
+
+          pushChatDiag();
+
           const chat = getActiveChatContainer();
-          if (!chat || chat.classList.contains('is-hidden')) return null;
-          const input = chat.querySelector('.input-message-input[contenteditable="true"]');
+          const titleText = (chat?.querySelector?.('.topbar .peer-title, .chat-info .peer-title')?.textContent || '').trim().toLowerCase();
+          const hashMatches = curHashLower === expectedHash;
+          const titleMatchesBot = titleText.includes(targetBot.toLowerCase()) || titleText.includes('truecaller');
+          if (!hashMatches && !titleMatchesBot) return null;
+          if (!chat || chat === document.body || chat.classList.contains('is-hidden')) return null;
+
+          const input = chat.querySelector('.input-message-input[contenteditable="true"], .input-message-input.ProseMirror');
           if (navTriggered && prePeerId && input?.dataset?.peerId === prePeerId && chat === preChat) {
             return null;
           }
-          if (isElVisible(input)) {
+          if (isElVisible(input) && input.isContentEditable) {
             return { chat, input };
           }
-          const startBtn = chat.querySelector('.chat-input-control-button');
+          const startBtn = chat.querySelector('.chat-input-control-button, .chat-input-control button');
           if (isElVisible(startBtn) && /start/i.test(startBtn.textContent || '')) {
             return { chat, startBtn };
           }
@@ -297,6 +356,14 @@
         });
 
         if (chatCheck.aborted) return;
+        if (chatCheck.value?.passcode) {
+          finish({ ok: false, error: 'Telegram Web K is locked with a local passcode. Unlock it in a tab once first.' });
+          return;
+        }
+        if (chatCheck.value?.deactivated) {
+          finish({ ok: false, error: `Telegram Web K background session deactivated (${chatCheck.value.detail || 'multi-tab/version conflict'}).` });
+          return;
+        }
         if (chatCheck.value?.authRequired) {
           finish({ ok: false, error: 'Telegram Web is not logged in. Open web.telegram.org/k once and sign in.' });
           return;
