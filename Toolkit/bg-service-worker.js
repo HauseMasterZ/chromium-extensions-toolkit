@@ -358,7 +358,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 async function getActiveTab() {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tabs || tabs.length === 0) {
+    tabs = await chrome.tabs.query({ active: true });
+  }
   return tabs && tabs.length > 0 ? tabs[0] : null;
 }
 
@@ -523,37 +526,130 @@ async function registerTelegramDynamicScripts() {
   ]);
 }
 
+let latestTruecallerPopupPayload = null;
+let fallbackLookupWindowId = null;
+let fallbackLookupTabId = null;
+let fallbackLookupCreatingPromise = null;
+
+if (chrome.windows && chrome.windows.onRemoved) {
+  chrome.windows.onRemoved.addListener((windowId) => {
+    if (windowId === fallbackLookupWindowId) {
+      fallbackLookupWindowId = null;
+      fallbackLookupTabId = null;
+    }
+  });
+}
+
+function sendTruecallerMessageToTab(tabId, payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, {
+        action: 'truecaller_popup_update',
+        payload
+      }, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(resp || null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function presentFallbackPopupWindow(payload) {
+  latestTruecallerPopupPayload = payload;
+  if (fallbackLookupTabId != null) {
+    const ack = await sendTruecallerMessageToTab(fallbackLookupTabId, payload);
+    if (ack && ack.shown) return;
+    fallbackLookupWindowId = null;
+    fallbackLookupTabId = null;
+  }
+
+  if (fallbackLookupCreatingPromise) {
+    await fallbackLookupCreatingPromise;
+    if (fallbackLookupTabId != null && latestTruecallerPopupPayload) {
+      await sendTruecallerMessageToTab(fallbackLookupTabId, latestTruecallerPopupPayload);
+    }
+    return;
+  }
+
+  fallbackLookupCreatingPromise = (async () => {
+    try {
+      const win = await chrome.windows.create({
+        url: chrome.runtime.getURL('lookup-popup.html'),
+        type: 'popup',
+        focused: true
+      });
+      fallbackLookupWindowId = win?.id ?? null;
+      fallbackLookupTabId = win?.tabs?.[0]?.id ?? null;
+      if (fallbackLookupTabId != null && latestTruecallerPopupPayload) {
+        await sendTruecallerMessageToTab(fallbackLookupTabId, latestTruecallerPopupPayload);
+      }
+    } catch (err) {
+      console.warn('Unified Toolkit: failed to open fallback lookup popup window:', err);
+    } finally {
+      fallbackLookupCreatingPromise = null;
+    }
+  })();
+
+  await fallbackLookupCreatingPromise;
+}
+
 async function presentTruecallerPopup(targetTabId, payload) {
+  latestTruecallerPopupPayload = payload;
   let tabId = targetTabId;
   if (tabId == null) {
     const activeTab = await getActiveTab();
     tabId = activeTab?.id ?? null;
   }
-  if (tabId == null) return;
+  if (tabId == null) {
+    await presentFallbackPopupWindow(payload);
+    return;
+  }
 
   try {
     const tab = await chrome.tabs.get(tabId);
-    const url = tab?.url || '';
-    const isOurExtensionTab = url.startsWith(chrome.runtime.getURL(''));
-    const isWebPage = /^https?:\/\//i.test(url);
-    if (!isOurExtensionTab && !isWebPage) {
+    const rawUrl = tab?.url || tab?.pendingUrl || '';
+    const isOurExtensionTab = rawUrl.startsWith(chrome.runtime.getURL(''));
+    const isCustomNewTab = rawUrl === 'chrome://newtab/' || rawUrl === 'helium://newtab/' || rawUrl === 'about:newtab' || rawUrl.includes('newtab-page.html');
+    const isWebPage = /^https?:\/\//i.test(rawUrl);
+
+    if (!isOurExtensionTab && !isCustomNewTab && !isWebPage) {
+      await presentFallbackPopupWindow(payload);
       return;
     }
 
     if (isWebPage) {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ['truecaller-popup.js']
-      });
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ['truecaller-popup.js']
+        });
+      } catch (injectErr) {
+        console.warn('Unified Toolkit: cannot inject popup script into tab, opening fallback popup:', injectErr);
+        await presentFallbackPopupWindow(payload);
+        return;
+      }
     }
 
-    chrome.tabs.sendMessage(tabId, {
-      action: 'truecaller_popup_update',
-      payload
-    }, () => {
-      if (chrome.runtime.lastError) return;
-    });
-  } catch {}
+    const ack = await sendTruecallerMessageToTab(tabId, payload);
+    if (ack && ack.shown) {
+      if (fallbackLookupWindowId != null && tabId !== fallbackLookupTabId) {
+        chrome.windows.remove(fallbackLookupWindowId).catch(() => {});
+        fallbackLookupWindowId = null;
+        fallbackLookupTabId = null;
+      }
+      return;
+    }
+
+    await presentFallbackPopupWindow(payload);
+  } catch (err) {
+    console.warn('Unified Toolkit: Truecaller popup presentation error:', err);
+    await presentFallbackPopupWindow(payload);
+  }
 }
 
 function abortActiveTelegramLookup() {
@@ -1887,6 +1983,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         activeTgLookup.resolveOffscreenResult(msg.result || { ok: false, error: 'Empty offscreen response.' });
       }
       sendResponse({ ack: true });
+      return false;
+    case 'tg_get_latest_popup_state':
+      sendResponse({ payload: latestTruecallerPopupPayload });
       return false;
     case 'stop_telemetry_immediate':
       cancelHostTeardown();

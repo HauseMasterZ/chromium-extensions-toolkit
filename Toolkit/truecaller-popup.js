@@ -313,12 +313,18 @@
     close: removePopup
   };
 
+  window.__ctoolkitTruecallerShow = show;
+
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage && !window.__ctoolkitTruecallerPopupListenerAttached) {
     window.__ctoolkitTruecallerPopupListenerAttached = true;
-    chrome.runtime.onMessage.addListener((msg) => {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg && msg.action === 'truecaller_popup_update' && msg.payload) {
         show(msg.payload);
+        if (typeof sendResponse === 'function') {
+          sendResponse({ shown: true });
+        }
       }
+      return false;
     });
   }
 })();

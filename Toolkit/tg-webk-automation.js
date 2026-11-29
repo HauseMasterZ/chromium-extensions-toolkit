@@ -264,7 +264,7 @@
 
         if ((inputBox.textContent || '').trim().length > 0) {
           const sendBtn = activeChat.querySelector('button.btn-send');
-          if (sendBtn && sendBtn.querySelector('.btn-send-icon-send')) {
+          if (sendBtn && sendBtn.classList.contains('send')) {
             sendBtn.click();
           }
         }
