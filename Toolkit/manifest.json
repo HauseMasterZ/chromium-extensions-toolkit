@@ -16,8 +16,12 @@
     "alarms",
     "offscreen",
     "contextMenus",
-    "nativeMessaging"
+    "nativeMessaging",
+    "declarativeNetRequestWithHostAccess"
   ],
+  "omnibox": {
+    "keyword": "t"
+  },
   "host_permissions": [
     "<all_urls>",
     "https://suggestqueries.google.com/*"

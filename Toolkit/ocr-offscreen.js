@@ -114,4 +114,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ success: true });
     return false;
   }
+
+  if (msg.action === 'TG_MOUNT_IFRAME') {
+    unmountTelegramIframe();
+    const container = document.getElementById('tg-container');
+    if (!container || !msg.url) {
+      sendResponse({ success: false, error: 'Offscreen container unavailable' });
+      return false;
+    }
+    const iframe = document.createElement('iframe');
+    iframe.id = 'tg-offscreen-frame';
+    iframe.src = msg.url;
+    iframe.style.cssText = 'width: 1024px; height: 768px; border: 0; position: fixed; left: -9999px; top: -9999px; opacity: 0; pointer-events: none;';
+    container.appendChild(iframe);
+    sendResponse({ success: true });
+    return false;
+  }
+
+  if (msg.action === 'TG_UNMOUNT_IFRAME') {
+    unmountTelegramIframe();
+    sendResponse({ success: true });
+    return false;
+  }
 });
+
+function unmountTelegramIframe() {
+  const container = document.getElementById('tg-container');
+  const existing = document.getElementById('tg-offscreen-frame');
+  if (existing) {
+    try { existing.src = 'about:blank'; } catch {}
+    existing.remove();
+  }
+  if (container) {
+    container.textContent = '';
+  }
+}
+
+window.addEventListener('pagehide', unmountTelegramIframe);
