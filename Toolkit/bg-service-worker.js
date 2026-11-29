@@ -883,9 +883,11 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
 
     setStage('offscreen_setup', 'Starting background Web K session...');
 
-    await installTelegramDnrRule();
-    await registerTelegramDynamicScripts();
-    await ensureOffscreenDocument();
+    await Promise.all([
+      installTelegramDnrRule(),
+      registerTelegramDynamicScripts(),
+      ensureOffscreenDocument()
+    ]);
 
     if (!settled) {
       setStage('iframe_mounting', 'Loading Web K in background...');

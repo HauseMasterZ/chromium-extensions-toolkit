@@ -167,6 +167,31 @@
     };
   }
 
+  try {
+    if (document.fonts && typeof document.fonts.load === 'function') {
+      try {
+        Object.defineProperty(document.fonts, 'load', {
+          value: () => Promise.resolve([]),
+          configurable: true
+        });
+      } catch {
+        document.fonts.load = () => Promise.resolve([]);
+      }
+    }
+  } catch {}
+
+  let noAnimStyle = null;
+  const ensureNoAnimStyle = () => {
+    try {
+      if (noAnimStyle || !document.documentElement) return;
+      noAnimStyle = document.createElement('style');
+      noAnimStyle.id = 'ctoolkit-tg-no-anim';
+      noAnimStyle.textContent = '*, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; animation-duration: 0s !important; animation-delay: 0s !important; }';
+      (document.head || document.documentElement).appendChild(noAnimStyle);
+    } catch {}
+  };
+  ensureNoAnimStyle();
+
   let firstError = '';
   const syncDiag = () => {
     try {
@@ -216,12 +241,19 @@
 
   syncDiag();
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', syncDiag, { once: true });
+    document.addEventListener('DOMContentLoaded', () => {
+      ensureNoAnimStyle();
+      syncDiag();
+    }, { once: true });
   }
   window.addEventListener('load', syncDiag, { once: true });
 
   const cleanup = () => {
     timers.clear();
+    if (noAnimStyle && noAnimStyle.isConnected) {
+      try { noAnimStyle.remove(); } catch {}
+    }
+    noAnimStyle = null;
     document.removeEventListener('visibilitychange', swallowVisibility, true);
     window.removeEventListener('visibilitychange', swallowVisibility, true);
     window.removeEventListener('error', onWinError, true);

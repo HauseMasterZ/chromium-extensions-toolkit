@@ -2,9 +2,30 @@
 // Offscreen Document Worker for 100% Offline Tesseract.js WASM Engine
 
 let tesseractWorkerPromise = null;
+let tesseractScriptPromise = null;
 let idleTimer = null;
 
+function ensureTesseractLoaded() {
+  if (typeof Tesseract !== 'undefined') {
+    return Promise.resolve();
+  }
+  if (!tesseractScriptPromise) {
+    tesseractScriptPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'ocr/tesseract.min.js';
+      s.onload = () => resolve();
+      s.onerror = () => {
+        tesseractScriptPromise = null;
+        reject(new Error('Failed to load ocr/tesseract.min.js'));
+      };
+      (document.head || document.documentElement).appendChild(s);
+    });
+  }
+  return tesseractScriptPromise;
+}
+
 async function createLocalWorker() {
+  await ensureTesseractLoaded();
   const options = {
     workerPath: chrome.runtime.getURL('ocr/worker.min.js'),
     corePath: chrome.runtime.getURL('ocr/tesseract-core-simd-lstm.wasm.js'),

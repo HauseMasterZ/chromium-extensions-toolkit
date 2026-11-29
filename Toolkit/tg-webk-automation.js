@@ -110,12 +110,14 @@
       const active = getActiveChatContainer();
       const inp = active?.querySelector?.('.input-message-input');
       const ctrl = active?.querySelector?.('.chat-input-control-button, .chat-input-control button');
+      const sendBtnEl = active?.querySelector?.('button.btn-send');
       const titleEl = active?.querySelector?.('.topbar .peer-title, .chat-info .peer-title');
       const toastEl = document.querySelector('.toast');
       const err = document.documentElement?.dataset?.ctoolkitShimErrs || '';
       const activeCls = active && active !== document.body ? active.className : 'body';
+      const ciHid = inp?.closest?.('.chat-input.is-hidden') ? 1 : 0;
       const inpState = inp
-        ? `ce=${inp.getAttribute('contenteditable')}/d=${getComputedStyle(inp).display}/h=${Math.round(inp.getBoundingClientRect().height)}/p=${inp.dataset?.peerId || ''}`
+        ? `ce=${inp.getAttribute('contenteditable')}/d=${getComputedStyle(inp).display}/h=${Math.round(inp.getBoundingClientRect().height)}/p=${inp.dataset?.peerId || ''}/ciH=${ciHid}`
         : 'none';
       const ctrlText = ctrl ? (ctrl.textContent || '').replace(/\s+/g, ' ').trim() : 'none';
       const titleText = titleEl ? (titleEl.textContent || '').replace(/\s+/g, ' ').trim() : 'none';
@@ -125,6 +127,7 @@
         `cls="${activeCls}"`,
         `title="${titleText}"`,
         `inp=${inpState}`,
+        `send="${sendBtnEl?.className || ''}"`,
         `ctrl="${ctrlText}"`
       ];
       if (toastEl?.textContent?.trim()) {
@@ -276,7 +279,7 @@
           const blockState = getAuthOrBlockState();
           if (blockState) return blockState;
           const pageChats = document.getElementById('page-chats');
-          if (pageChats && !document.body.classList.contains('has-auth-pages')) {
+          if (pageChats && (!document.body.classList.contains('has-auth-pages') || document.querySelector('#page-chats .chat .input-message-input[data-peer-id]'))) {
             return { ready: true };
           }
           return null;
@@ -298,21 +301,45 @@
 
         // 2. Navigate to @TrueCalleRobot cleanly and wait for hash + composer confirmation
         let lastReportedChatDiag = '';
-        const pushChatDiag = () => {
+        const pushChatDiag = (prefix = 'opening_bot_chat') => {
           const diag = getChatDiag();
-          if (diag !== lastReportedChatDiag) {
-            lastReportedChatDiag = diag;
-            reportStage(job.jobId, 'opening_bot_chat | ' + diag, `Opening @${targetBot}...`);
+          const label = `${prefix} | ${diag}`;
+          if (label !== lastReportedChatDiag) {
+            lastReportedChatDiag = label;
+            reportStage(job.jobId, label, prefix === 'opening_bot_chat' ? `Opening @${targetBot}...` : null);
           }
         };
 
-        const isElVisible = (el) => Boolean(el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
+        const isComposerReady = (el) => Boolean(
+          el &&
+          el.isConnected &&
+          el.isContentEditable &&
+          getComputedStyle(el).display !== 'none' &&
+          !el.closest('.chat-input.is-hidden, .is-hidden, .hide')
+        );
+        const isControlReady = (el) => Boolean(
+          el &&
+          el.isConnected &&
+          getComputedStyle(el).display !== 'none' &&
+          !el.closest('.is-hidden, .hide')
+        );
+        const findStartButton = (chat) => {
+          if (!chat) return null;
+          const btns = chat.querySelectorAll('.chat-input-control-button, .chat-input-control button');
+          for (const btn of btns) {
+            if (isControlReady(btn) && /start/i.test(btn.textContent || '')) {
+              return btn;
+            }
+          }
+          return null;
+        };
+
         const startHashLower = (window.location.hash || '').toLowerCase();
         const preChat = getActiveChatContainer();
         const preInput = preChat?.querySelector('.input-message-input[contenteditable="true"]');
         const prePeerId = preInput?.dataset?.peerId || '';
         const alreadyAtTargetChat = startHashLower === expectedHash && Boolean(
-          preChat && !preChat.classList.contains('is-hidden') && (isElVisible(preInput) || isElVisible(preChat.querySelector('.chat-input-control-button, .chat-input-control button')))
+          preChat && !preChat.classList.contains('is-hidden') && (isComposerReady(preInput) || findStartButton(preChat))
         );
 
         let navTriggered = false;
@@ -320,7 +347,7 @@
           navTriggered = true;
           window.location.hash = `#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${targetBot}`)}`;
         }
-        pushChatDiag();
+        pushChatDiag('opening_bot_chat');
 
         const chatCheck = await waitForCondition(() => {
           const blockState = getAuthOrBlockState();
@@ -332,7 +359,7 @@
             window.location.hash = `#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${targetBot}`)}`;
           }
 
-          pushChatDiag();
+          pushChatDiag('opening_bot_chat');
 
           const chat = getActiveChatContainer();
           const titleText = (chat?.querySelector?.('.topbar .peer-title, .chat-info .peer-title')?.textContent || '').trim().toLowerCase();
@@ -345,11 +372,11 @@
           if (navTriggered && prePeerId && input?.dataset?.peerId === prePeerId && chat === preChat) {
             return null;
           }
-          if (isElVisible(input) && input.isContentEditable) {
+          if (isComposerReady(input)) {
             return { chat, input };
           }
-          const startBtn = chat.querySelector('.chat-input-control-button, .chat-input-control button');
-          if (isElVisible(startBtn) && /start/i.test(startBtn.textContent || '')) {
+          const startBtn = findStartButton(chat);
+          if (startBtn) {
             return { chat, startBtn };
           }
           return null;
@@ -376,8 +403,8 @@
           chatCheck.value.startBtn.click();
           const postStart = await waitForCondition(() => {
             const c = getActiveChatContainer();
-            const inp = c?.querySelector('.input-message-input[contenteditable="true"]');
-            return isElVisible(inp) ? { chat: c, input: inp } : null;
+            const inp = c?.querySelector('.input-message-input[contenteditable="true"], .input-message-input.ProseMirror');
+            return isComposerReady(inp) ? { chat: c, input: inp } : null;
           });
           if (postStart.aborted) return;
           activeChat = postStart.value.chat;
@@ -392,11 +419,15 @@
         // 3. Snapshot baseline incoming/outgoing bubble mids before sending
         const bubblesContainer = activeChat.querySelector('.bubbles-inner') || activeChat.querySelector('.bubbles') || activeChat;
         const baselineMids = new Set();
+        const baselineOutMids = new Set();
         let maxBaselineMid = 0;
         bubblesContainer.querySelectorAll('.bubble[data-mid]:not(.is-date)').forEach((b) => {
           const midStr = b.dataset.mid;
           if (midStr) {
             baselineMids.add(midStr);
+            if (b.classList.contains('is-out')) {
+              baselineOutMids.add(midStr);
+            }
             const num = Number(midStr);
             if (Number.isFinite(num) && num > maxBaselineMid) {
               maxBaselineMid = num;
@@ -451,10 +482,28 @@
           } catch {}
         }
 
+        await Promise.resolve();
+        if (abortCtrl.signal.aborted) return;
+
+        if (!activeChat.querySelector('button.btn-send.send')) {
+          try {
+            inputBox.dispatchEvent(new InputEvent('input', {
+              bubbles: true,
+              inputType: 'insertText',
+              data: job.formattedPhone
+            }));
+          } catch {}
+        }
+
         // Wait for ProseMirror state + ChatInput.updateSendBtn() to activate .btn-send.send
-        reportStage(job.jobId, 'waiting_send_ready', `Preparing to send ${job.formattedPhone}...`);
+        let lastSendStage = '';
         const sendReady = await waitForCondition(() => {
           const btn = activeChat.querySelector('button.btn-send');
+          const sStage = `waiting_send_ready | txtLen=${readInputText(inputBox).length} btn="${btn?.className || 'none'}"`;
+          if (sStage !== lastSendStage) {
+            lastSendStage = sStage;
+            reportStage(job.jobId, sStage, `Preparing to send ${job.formattedPhone}...`);
+          }
           return (btn && btn.classList.contains('send')) ? btn : null;
         });
         if (sendReady.aborted) return;
@@ -485,24 +534,57 @@
         }
 
         // 5. Observe incoming bot bubble(s) & wait through interim "Searching..." edits
-        reportStage(job.jobId, 'waiting_bot_reply', `Waiting for @${targetBot} reply...`);
+        const digitsOnly = job.formattedPhone.replace(/[^\d]/g, '');
+        const matchDigits = digitsOnly.length > 10 ? digitsOnly.slice(-10) : digitsOnly;
+        let sentOutBubble = null;
+        let lastReplyStage = '';
+
         const replyCheck = await waitForCondition(() => {
           const liveContainer = activeChat.querySelector('.bubbles-inner') || activeChat.querySelector('.bubbles') || bubblesContainer;
+
+          if (!sentOutBubble || !sentOutBubble.isConnected) {
+            const outs = liveContainer.querySelectorAll('.bubble.is-out[data-mid]:not(.is-date)');
+            for (let i = outs.length - 1; i >= 0; i--) {
+              const ob = outs[i];
+              const omid = ob.dataset.mid;
+              if (!omid || baselineOutMids.has(omid)) continue;
+              const oDigits = extractBubbleText(ob).replace(/[^\d]/g, '');
+              if (!matchDigits || oDigits.includes(matchDigits)) {
+                sentOutBubble = ob;
+                break;
+              }
+            }
+          }
+
           const bubbles = liveContainer.querySelectorAll('.bubble.is-in[data-mid]:not(.is-date):not(.service)');
           let latestCandidateText = '';
+          let latestInterim = '';
           for (let i = bubbles.length - 1; i >= 0; i--) {
             const b = bubbles[i];
             const midStr = b.dataset.mid;
             if (!midStr || baselineMids.has(midStr)) continue;
-            const numMid = Number(midStr);
-            if (maxBaselineMid > 0 && Number.isFinite(numMid) && numMid <= maxBaselineMid) continue;
+            if (sentOutBubble && sentOutBubble.isConnected) {
+              if (!(sentOutBubble.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+            } else {
+              const numMid = Number(midStr);
+              if (maxBaselineMid > 0 && Number.isFinite(numMid) && numMid <= maxBaselineMid) continue;
+            }
             const txt = extractBubbleText(b);
             if (!txt) continue;
             if (!isInterimPlaceholder(txt)) {
               latestCandidateText = txt;
               break;
+            } else if (!latestInterim) {
+              latestInterim = txt;
             }
           }
+
+          const rStage = `waiting_bot_reply | out=${sentOutBubble ? 1 : 0} inCnt=${bubbles.length} inpLen=${readInputText(inputBox).length}${latestInterim ? ' interim=1' : ''}`;
+          if (rStage !== lastReplyStage) {
+            lastReplyStage = rStage;
+            reportStage(job.jobId, rStage, `Waiting for @${targetBot} reply...`);
+          }
+
           return latestCandidateText || null;
         });
 
