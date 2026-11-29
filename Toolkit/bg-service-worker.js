@@ -688,12 +688,14 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
   let activeReusedTabId = null;
   let usedOffscreen = false;
   let lastStage = 'initializing';
+  let lastStageText = '';
   let currentSource = 'offscreen';
 
   const setStage = (stage, stageText) => {
     if (settled || jobId !== tgLookupSeq) return;
     if (stage) lastStage = stage;
-    if (stageText) {
+    if (stageText && stageText !== lastStageText) {
+      lastStageText = stageText;
       presentTruecallerPopup(targetTabId, {
         jobId,
         phone: formattedPhone,

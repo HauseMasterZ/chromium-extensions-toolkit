@@ -51,18 +51,45 @@
     return INTERIM_REPLY_PATTERN.test(clean);
   }
 
-  function isAuthScreenVisible() {
-    if (document.querySelector('#auth-pages canvas, #auth-pages .qr-canvas, #auth-pages .input-field-phone, .pages-auth')) {
-      return true;
+  function getBootDiag() {
+    try {
+      const root = document.documentElement;
+      const kids = Array.from(document.body?.children || [])
+        .map((el) => el.id || (typeof el.className === 'string' && el.className.trim().split(/\s+/)[0]) || el.tagName)
+        .filter(Boolean)
+        .join(',');
+      const shimDiag = root?.dataset?.ctoolkitShimDiag || 'shim=0';
+      const shimErrs = root?.dataset?.ctoolkitShimErrs || '';
+      const base = `rs=${document.readyState} cls="${document.body?.className || ''}" kids=[${kids}] ${shimDiag}`;
+      return shimErrs ? `${base} err="${shimErrs}"` : base;
+    } catch (e) {
+      return `diagErr=${e?.message || e}`;
     }
-    const authPages = document.getElementById('auth-pages');
-    if (authPages && getComputedStyle(authPages).display !== 'none' && authPages.childElementCount > 0) {
+  }
+
+  function getAuthOrBlockState() {
+    if (document.querySelector('.passcode-lock-screen')) {
+      return { passcode: true };
+    }
+    if (document.body?.classList?.contains('deactivated') || document.querySelector('.popup-instance-deactivated')) {
+      const popText = (document.querySelector('.popup-instance-deactivated')?.textContent || '').replace(/\s+/g, ' ').trim();
+      return { deactivated: true, detail: popText };
+    }
+    if (document.querySelector('#auth-pages canvas, #auth-pages .qr-canvas, #auth-pages .input-field-phone, #auth-flow-root canvas, #auth-flow-root .input-field-phone, .pages-auth')) {
+      return { authRequired: true };
+    }
+    const authRoot = document.getElementById('auth-pages') || document.getElementById('auth-flow-root');
+    if (authRoot && getComputedStyle(authRoot).display !== 'none' && authRoot.childElementCount > 0) {
       const pageChats = document.getElementById('page-chats');
       if (!pageChats || getComputedStyle(pageChats).display === 'none') {
-        return true;
+        return { authRequired: true };
       }
     }
-    return false;
+    return null;
+  }
+
+  function isAuthScreenVisible() {
+    return Boolean(getAuthOrBlockState()?.authRequired);
   }
 
   function getActiveChatContainer() {
@@ -166,6 +193,7 @@
         const teardown = () => {
           try { obs.disconnect(); } catch {}
           window.removeEventListener('hashchange', evaluate);
+          window.removeEventListener('load', evaluate);
           document.removeEventListener('DOMContentLoaded', evaluate);
           if (window.navigation?.removeEventListener) {
             window.navigation.removeEventListener('currententrychange', evaluate);
@@ -180,9 +208,10 @@
           subtree: true,
           characterData: true,
           attributes: true,
-          attributeFilter: ['class', 'style', 'data-peer-id']
+          attributeFilter: ['class', 'style', 'data-peer-id', 'data-ctoolkit-shim-diag', 'data-ctoolkit-shim-errs']
         });
         window.addEventListener('hashchange', evaluate);
+        window.addEventListener('load', evaluate);
         if (document.readyState === 'loading') {
           document.addEventListener('DOMContentLoaded', evaluate, { once: true });
         }
@@ -194,11 +223,21 @@
       });
 
       (async () => {
-        reportStage(job.jobId, 'waiting_webk_boot', 'Waiting for Telegram Web K boot...');
+        let lastReportedBootDiag = '';
+        const pushBootDiag = () => {
+          const diag = getBootDiag();
+          if (diag !== lastReportedBootDiag) {
+            lastReportedBootDiag = diag;
+            reportStage(job.jobId, 'waiting_webk_boot | ' + diag, 'Waiting for Telegram Web K boot...');
+          }
+        };
+        pushBootDiag();
 
         // 1. Wait until Web K finishes bootstrap (auth screen vs chats)
         const readyCheck = await waitForCondition(() => {
-          if (isAuthScreenVisible()) return { authRequired: true };
+          pushBootDiag();
+          const blockState = getAuthOrBlockState();
+          if (blockState) return blockState;
           const pageChats = document.getElementById('page-chats');
           if (pageChats && !document.body.classList.contains('has-auth-pages')) {
             return { ready: true };
@@ -207,8 +246,16 @@
         });
 
         if (readyCheck.aborted) return;
+        if (readyCheck.value?.passcode) {
+          finish({ ok: false, error: 'Telegram Web K is locked with a local passcode. Unlock it in a tab once first.' });
+          return;
+        }
+        if (readyCheck.value?.deactivated) {
+          finish({ ok: false, error: `Telegram Web K background session deactivated (${readyCheck.value.detail || 'multi-tab/version conflict'}).` });
+          return;
+        }
         if (readyCheck.value?.authRequired) {
-          finish({ ok: false, error: 'Telegram Web is not logged in. Open web.telegram.org/k once and sign in.' });
+          finish({ ok: false, error: 'Telegram Web is not logged in inside background context. Open web.telegram.org/k once and ensure third-party cookies/storage are allowed.' });
           return;
         }
 

@@ -167,10 +167,65 @@
     };
   }
 
+  let firstError = '';
+  const syncDiag = () => {
+    try {
+      const root = document.documentElement;
+      if (!root) return;
+      let lsOk = 0;
+      try {
+        void window.localStorage.length;
+        lsOk = 1;
+      } catch {}
+      const idbOk = typeof window.indexedDB !== 'undefined' ? 1 : 0;
+      const sharedOk = typeof window.SharedWorker !== 'undefined' ? 1 : 0;
+      const swCtrl = navigator.serviceWorker?.controller ? 1 : 0;
+      root.dataset.ctoolkitShimDiag = `shim=1 w=${worker ? 1 : 0} ls=${lsOk} idb=${idbOk} shared=${sharedOk} sw=${swCtrl}`;
+      if (firstError) {
+        root.dataset.ctoolkitShimErrs = firstError;
+      }
+    } catch {}
+  };
+
+  const recordErr = (msg) => {
+    if (firstError) return;
+    const clean = String(msg || '').replace(/\s+/g, ' ').trim();
+    if (clean) {
+      firstError = clean;
+      syncDiag();
+    }
+  };
+
+  const onWinError = (e) => {
+    if (e?.message) {
+      recordErr(e.message);
+    } else if (e?.target && e.target !== window) {
+      const tag = e.target.tagName || 'EL';
+      const src = e.target.src || e.target.href || '';
+      recordErr(`${tag} load err: ${src}`);
+    }
+  };
+
+  const onWinRejection = (e) => {
+    const r = e?.reason;
+    recordErr(`rej: ${r?.message || r || 'unknown'}`);
+  };
+
+  window.addEventListener('error', onWinError, true);
+  window.addEventListener('unhandledrejection', onWinRejection);
+
+  syncDiag();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', syncDiag, { once: true });
+  }
+  window.addEventListener('load', syncDiag, { once: true });
+
   const cleanup = () => {
     timers.clear();
     document.removeEventListener('visibilitychange', swallowVisibility, true);
     window.removeEventListener('visibilitychange', swallowVisibility, true);
+    window.removeEventListener('error', onWinError, true);
+    window.removeEventListener('unhandledrejection', onWinRejection);
     if (worker) {
       try { worker.terminate(); } catch {}
       worker = null;
