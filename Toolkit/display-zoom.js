@@ -305,8 +305,9 @@
             let openTabIds = null;
             try {
               const openTabs = await chrome.tabs.query({});
-              openTabIds = new Set(openTabs.map(t => t.id).filter(Boolean));
-              for (const t of openTabs) {
+              const managedTabs = openTabs.filter(t => !t.incognito);
+              openTabIds = new Set(managedTabs.map(t => t.id).filter(Boolean));
+              for (const t of managedTabs) {
                 if (t.id && (t.url || t.pendingUrl)) {
                   tabLastUrl.set(t.id, getUrlWithoutHash(t.url || t.pendingUrl));
                 }
@@ -326,7 +327,7 @@
             let openWinIds = null;
             try {
               const openWindows = await chrome.windows.getAll();
-              openWinIds = new Set(openWindows.map(w => w.id).filter(Boolean));
+              openWinIds = new Set(openWindows.filter(w => !w.incognito).map(w => w.id).filter(Boolean));
             } catch {}
 
             for (const [winIdStr, dispId] of Object.entries(sessionRes.zoom_window_current_display)) {
@@ -410,6 +411,16 @@
     })();
 
     return displayLayoutPromise;
+  }
+
+  /** Exclude Incognito, minimized, and off-screen sentinel windows from zoom management. */
+  function isManagedWindow(win) {
+    return Boolean(
+      win &&
+      !win.incognito &&
+      win.state !== 'minimized' &&
+      (typeof win.left !== 'number' || win.left >= -10000)
+    );
   }
 
   // 4. Resolve target display for a window using robust bounding box overlap area
@@ -543,14 +554,14 @@
     try {
       const windows = await chrome.windows.getAll();
       const matchWins = windows.filter(win => {
-        if (win.state === 'minimized' || (typeof win.left === 'number' && win.left < -10000)) return false;
+        if (!isManagedWindow(win)) return false;
         const d = getDisplayForWindow(win);
         return d && (d.id === display.id || (d.windowsDisplayNumber && d.windowsDisplayNumber === display.windowsDisplayNumber));
       });
       await Promise.all(matchWins.map(async (win) => {
         const tabs = await chrome.tabs.query({ windowId: win.id });
         await Promise.all(tabs.map(async (t) => {
-          if (t.id && !isRestrictedUrl(t.url)) {
+          if (t.id && !t.incognito && !isRestrictedUrl(t.url)) {
             tabUserManualZoom.delete(t.id);
             appliedTabZoomCache.delete(t.id);
             markProgrammaticZoomStart(t.id);
@@ -572,7 +583,7 @@
       appliedTabZoomCache.clear();
       const tabs = await chrome.tabs.query({});
       await Promise.all(tabs.map(async (t) => {
-        if (t.id && !isRestrictedUrl(t.url)) {
+        if (t.id && !t.incognito && !isRestrictedUrl(t.url)) {
           tabUserManualZoom.delete(t.id);
           markProgrammaticZoomStart(t.id);
           try {
@@ -629,7 +640,7 @@
     } catch {
       return; // Tab closed or unavailable
     }
-    if (!tab) return;
+    if (!tab || tab.incognito) return;
 
     const resolvedWindowId = tab.windowId || windowId;
     const effectiveUrl = tab.pendingUrl || tab.url || tabUrl;
@@ -655,7 +666,8 @@
       if (!display) {
         try {
           const win = await chrome.windows.get(resolvedWindowId);
-          if (win && win.state !== 'minimized' && (typeof win.left !== 'number' || win.left >= -10000)) {
+          if (win?.incognito) return;
+          if (isManagedWindow(win)) {
             display = getDisplayForWindow(win);
             if (display?.id) {
               windowCurrentDisplay.set(resolvedWindowId, display.id);
@@ -739,7 +751,7 @@
     if (!windowId) return;
     try {
       const tabs = await chrome.tabs.query({ windowId, active: true });
-      if (tabs?.[0]?.id) {
+      if (tabs?.[0]?.id && !tabs[0].incognito) {
         if (!tabUserManualZoom.has(tabs[0].id)) {
           applyDisplayZoom(tabs[0].id, windowId, tabs[0].pendingUrl || tabs[0].url, { force: true });
         }
@@ -753,7 +765,7 @@
     try {
       const tabs = await chrome.tabs.query({ windowId });
       for (const tab of tabs) {
-        if (tab.id && !tab.active && !tabUserManualZoom.has(tab.id)) {
+        if (tab.id && !tab.incognito && !tab.active && !tabUserManualZoom.has(tab.id)) {
           applyDisplayZoom(tab.id, windowId, tab.pendingUrl || tab.url, { force: true });
         }
       }
@@ -765,7 +777,7 @@
     try {
       const windows = await chrome.windows.getAll();
       await Promise.all(windows.map(async (win) => {
-        if (win.state === 'minimized' || (typeof win.left === 'number' && win.left < -10000)) return;
+        if (!isManagedWindow(win)) return;
         const display = getDisplayForWindow(win);
         if (display?.id) {
           windowCurrentDisplay.set(win.id, display.id);
@@ -796,7 +808,7 @@
 
   // Window moved across screens: debounced per-window 80ms
   chrome.windows.onBoundsChanged.addListener((win) => {
-    if (win.state === 'minimized' || (typeof win.left === 'number' && win.left < -10000)) return;
+    if (!isManagedWindow(win)) return;
 
     let timer = windowBoundsTimers.get(win.id);
     if (timer) clearTimeout(timer);
@@ -806,7 +818,7 @@
       try {
         await ensureInitialized();
         const freshWin = await chrome.windows.get(win.id);
-        if (!freshWin || freshWin.state === 'minimized' || (typeof freshWin.left === 'number' && freshWin.left < -10000)) return;
+        if (!isManagedWindow(freshWin)) return;
 
         if (!allDisplays.length) await updateDisplayLayout();
 
@@ -828,7 +840,7 @@
 
   // Window opened: cache position immediately
   chrome.windows.onCreated.addListener((win) => {
-    if (win?.id && win.state !== 'minimized' && (typeof win.left !== 'number' || win.left >= -10000)) {
+    if (win?.id && isManagedWindow(win)) {
       const display = getDisplayForWindow(win);
       if (display?.id) {
         windowCurrentDisplay.set(win.id, display.id);
@@ -843,7 +855,7 @@
     try {
       await ensureInitialized();
       const win = await chrome.windows.get(windowId);
-      if (win && win.state !== 'minimized' && (typeof win.left !== 'number' || win.left >= -10000)) {
+      if (isManagedWindow(win)) {
         const display = getDisplayForWindow(win);
         if (display?.id) {
           windowCurrentDisplay.set(win.id, display.id);
@@ -875,7 +887,7 @@
     try {
       await ensureInitialized();
       const tab = await chrome.tabs.get(tabId);
-      if (!tab) return;
+      if (!tab || tab.incognito) return;
       const effectiveUrl = tab.pendingUrl || tab.url;
       if (isRestrictedUrl(effectiveUrl)) return;
 
@@ -885,7 +897,8 @@
         display = allDisplays.find(d => d.id === cachedDisplayId);
         if (!display) {
           const win = await chrome.windows.get(tab.windowId);
-          if (win && win.state !== 'minimized' && (typeof win.left !== 'number' || win.left >= -10000)) {
+          if (win?.incognito) return;
+          if (isManagedWindow(win)) {
             display = getDisplayForWindow(win);
             if (display?.id) {
               windowCurrentDisplay.set(tab.windowId, display.id);
@@ -967,7 +980,7 @@
 
   // Tab created: apply display zoom
   chrome.tabs.onCreated.addListener((tab) => {
-    if (tab?.id) {
+    if (tab?.id && !tab.incognito) {
       tabUserManualZoom.delete(tab.id);
       if (!isInitialized) pendingPurgedTabs.add(tab.id);
       persistTabUserManualZoom();
@@ -982,6 +995,7 @@
 
   // Tab updated: handles loading, complete, discarded recovery, and SPA URL changes (e.g. YouTube Music, Discord, GitHub)
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (tab?.incognito) return;
     const isStatusLoading = changeInfo.status === 'loading';
     const isStatusComplete = changeInfo.status === 'complete';
     const rawNewUrl = changeInfo.url || tab?.url || tab?.pendingUrl;
@@ -1079,9 +1093,10 @@
         try {
           const windows = await chrome.windows.getAll();
           for (const win of windows) {
-            if (win.state === 'minimized' || (typeof win.left === 'number' && win.left < -10000)) continue;
+            if (!isManagedWindow(win)) continue;
             const tabs = await chrome.tabs.query({ windowId: win.id });
             for (const t of tabs) {
+              if (t.incognito) continue;
               tabUserManualZoom.delete(t.id);
               appliedTabZoomCache.delete(t.id);
             }
@@ -1101,7 +1116,7 @@
         try {
           const windows = await chrome.windows.getAll();
           for (const win of windows) {
-            if (win.id) await syncWindowAllTabs(win.id);
+            if (win.id && !win.incognito) await syncWindowAllTabs(win.id);
           }
         } catch {}
       }
@@ -1142,7 +1157,7 @@
             await syncAllActiveTabs();
             const windows = await chrome.windows.getAll().catch(() => []);
             for (const win of windows) {
-              if (win.id) await syncWindowAllTabs(win.id);
+              if (win.id && !win.incognito) await syncWindowAllTabs(win.id);
             }
           }
         } catch {}
