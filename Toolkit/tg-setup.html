@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Unified Toolkit - Telegram MTProto Setup</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-alt: #1f2630;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #0a84ff;
+      --accent-hover: #3b9eff;
+      --ok: #22c55e;
+      --err: #f85149;
+      --warn: #d29922;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 32px 16px 56px;
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 640px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .page-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.2px;
+    }
+
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .badge::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .badge.ok {
+      color: var(--ok);
+      border-color: rgba(34, 197, 94, 0.35);
+      background: rgba(34, 197, 94, 0.1);
+    }
+
+    .badge.warn {
+      color: var(--warn);
+      border-color: rgba(210, 153, 34, 0.35);
+      background: rgba(210, 153, 34, 0.1);
+    }
+
+    .badge.err {
+      color: var(--err);
+      border-color: rgba(248, 81, 73, 0.35);
+      background: rgba(248, 81, 73, 0.1);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .card-desc {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .card-desc a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .card-desc a:hover {
+      text-decoration: underline;
+    }
+
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.6fr;
+      gap: 12px;
+    }
+
+    @media (max-width: 560px) {
+      .field-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    .input-wrap {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    input[type="password"] {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    input:focus {
+      border-color: var(--accent);
+    }
+
+    .row-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .btn-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 7px 13px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #2b3440;
+      border-color: #4b5563;
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    button.danger {
+      color: #fca5a5;
+      border-color: rgba(248, 81, 73, 0.4);
+      background: rgba(248, 81, 73, 0.08);
+    }
+
+    button.danger:hover:not(:disabled) {
+      background: rgba(248, 81, 73, 0.18);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .status-line {
+      font-size: 12px;
+      color: var(--muted);
+      min-height: 18px;
+    }
+
+    .status-line.ok {
+      color: var(--ok);
+    }
+
+    .status-line.err {
+      color: var(--err);
+    }
+
+    .tabs {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 3px;
+      gap: 4px;
+      align-self: flex-start;
+    }
+
+    .tab-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 12px;
+      font-size: 12px;
+      border-radius: 5px;
+    }
+
+    .tab-btn.active {
+      background: var(--surface-alt);
+      color: var(--text);
+    }
+
+    .qr-panel {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .qr-frame {
+      width: 184px;
+      height: 184px;
+      background: #ffffff;
+      border-radius: 8px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .qr-frame img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      image-rendering: pixelated;
+    }
+
+    .qr-placeholder {
+      color: #4b5563;
+      font-size: 12px;
+      text-align: center;
+      padding: 12px;
+    }
+
+    .qr-instructions {
+      flex: 1;
+      min-width: 220px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .account-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--bg);
+      border: 1px solid rgba(34, 197, 94, 0.3);
+      border-radius: 8px;
+      padding: 12px 14px;
+      flex-wrap: wrap;
+    }
+
+    .account-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .account-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .account-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="page-header">
+      <div>
+        <h1>Telegram MTProto Setup</h1>
+        <p class="subtitle">Direct background WebSocket lookup for @TrueCalleRobot with zero browser tabs.</p>
+      </div>
+      <span class="badge warn" id="globalBadge">Checking status...</span>
+    </div>
+
+    <section class="card">
+      <div>
+        <h2 class="card-title">1. Telegram API Credentials</h2>
+        <p class="card-desc">
+          Create your own personal app credentials at
+          <a href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">my.telegram.org/apps</a>.
+          Values are stored locally in this browser profile only.
+        </p>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="apiIdInput">API ID</label>
+          <input type="number" id="apiIdInput" placeholder="e.g. 12345678" min="1" step="1">
+        </div>
+        <div class="field">
+          <label for="apiHashInput">API Hash</label>
+          <div class="input-wrap">
+            <input type="password" id="apiHashInput" placeholder="32-character hex hash" autocomplete="off" spellcheck="false">
+            <button type="button" id="toggleHashBtn">Show</button>
+          </div>
+        </div>
+      </div>
+      <div class="row-actions">
+        <span class="status-line" id="credsStatus"></span>
+        <button type="button" class="primary" id="saveCredsBtn">Save Credentials</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div>
+        <h2 class="card-title">2. Link Telegram Account</h2>
+        <p class="card-desc">Authorizes a dedicated local MTProto session in IndexedDB without touching Telegram Web tabs.</p>
+      </div>
+
+      <div class="account-box hidden" id="linkedBox">
+        <div class="account-meta">
+          <span class="account-name" id="linkedName">Linked Account</span>
+          <span class="account-sub" id="linkedSub"></span>
+        </div>
+        <button type="button" class="danger" id="logoutBtn">Log Out &amp; Clear Session</button>
+      </div>
+
+      <div id="authFlowBox">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab-btn active" id="tabQrBtn">QR Code (Fastest)</button>
+          <button type="button" class="tab-btn" id="tabPhoneBtn">Phone + Code</button>
+        </div>
+
+        <div id="qrModePanel" style="margin-top: 14px; display: flex; flex-direction: column; gap: 12px;">
+          <div class="qr-panel">
+            <div class="qr-frame" id="qrFrame">
+              <span class="qr-placeholder" id="qrPlaceholder">Click Generate QR Code</span>
+              <img id="qrImg" class="hidden" alt="Telegram Login QR Code">
+            </div>
+            <div class="qr-instructions">
+              <div>1. Open Telegram on your phone.</div>
+              <div>2. Go to Settings &gt; Devices &gt; Link Desktop Device.</div>
+              <div>3. Scan the QR code shown here.</div>
+              <div class="btn-group" style="margin-top: 4px;">
+                <button type="button" class="primary" id="startQrBtn">Generate QR Code</button>
+                <button type="button" class="hidden" id="cancelQrBtn">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="phoneModePanel" class="hidden" style="margin-top: 14px; display: flex; flex-direction: column; gap: 12px;">
+          <div class="field">
+            <label for="phoneInput">Phone Number (International Format)</label>
+            <div class="input-wrap">
+              <input type="text" id="phoneInput" placeholder="+919879879878" autocomplete="tel">
+              <button type="button" class="primary" id="sendCodeBtn">Send Code</button>
+            </div>
+          </div>
+          <div class="field hidden" id="codeField">
+            <label for="codeInput">Verification Code (Check Telegram App or SMS)</label>
+            <div class="input-wrap">
+              <input type="text" id="codeInput" placeholder="5-digit code" inputmode="numeric" autocomplete="one-time-code">
+              <button type="button" class="primary" id="verifyCodeBtn">Verify Code</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field hidden" id="passwordField" style="margin-top: 12px;">
+          <label for="passwordInput">Two-Step Verification (Cloud Password)</label>
+          <div class="input-wrap">
+            <input type="password" id="passwordInput" placeholder="Enter your Telegram 2FA password" autocomplete="current-password">
+            <button type="button" class="primary" id="submitPasswordBtn">Submit 2FA</button>
+            <button type="button" id="cancel2faBtn">Cancel</button>
+          </div>
+        </div>
+
+        <div class="status-line" id="authStatus" style="margin-top: 10px;"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div>
+        <h2 class="card-title">3. Test Direct @TrueCalleRobot Lookup</h2>
+        <p class="card-desc">Verifies end-to-end background MTProto query and the floating result card.</p>
+      </div>
+      <div class="input-wrap">
+        <input type="text" id="testPhoneInput" placeholder="e.g. 9879879878 or +919879879878">
+        <button type="button" class="primary" id="testLookupBtn">Run Test</button>
+      </div>
+    </section>
+  </div>
+
+  <script src="mtproto/qrcode.min.js"></script>
+  <script src="truecaller-popup.js"></script>
+  <script src="tg-setup.js"></script>
+</body>
+</html>

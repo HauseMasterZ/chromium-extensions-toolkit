@@ -16,8 +16,7 @@
     "alarms",
     "offscreen",
     "contextMenus",
-    "nativeMessaging",
-    "declarativeNetRequestWithHostAccess"
+    "nativeMessaging"
   ],
   "omnibox": {
     "keyword": "t"

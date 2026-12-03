@@ -204,6 +204,7 @@
         <div class="footer">
           <span class="meta" id="meta">Esc to close</span>
           <div class="actions">
+            <button type="button" class="btn" id="setup-btn" style="display:none">Setup MTProto</button>
             <a class="btn" id="open-link" href="https://web.telegram.org/k/#@TrueCalleRobot" target="_blank" rel="noopener noreferrer" style="display:none">Open Web K</a>
             <button type="button" class="btn" id="copy-btn" disabled>Copy</button>
           </div>
@@ -214,7 +215,20 @@
     shadow.getElementById('close-btn').addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (dotStateIsLoading()) {
+        chrome.runtime?.sendMessage?.({ action: 'tg_abort_lookup' }, () => {
+          if (chrome.runtime.lastError) return;
+        });
+      }
       removePopup();
+    });
+
+    shadow.getElementById('setup-btn').addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      chrome.runtime?.sendMessage?.({ action: 'open_tg_setup' }, () => {
+        if (chrome.runtime.lastError) return;
+      });
     });
 
     const copyBtn = shadow.getElementById('copy-btn');
@@ -238,10 +252,20 @@
 
     keydownHandler = (e) => {
       if (e.key === 'Escape') {
+        if (dotStateIsLoading()) {
+          chrome.runtime?.sendMessage?.({ action: 'tg_abort_lookup' }, () => {
+            if (chrome.runtime.lastError) return;
+          });
+        }
         removePopup();
       }
     };
     document.addEventListener('keydown', keydownHandler, true);
+
+    function dotStateIsLoading() {
+      const d = shadow.getElementById('dot');
+      return Boolean(d && d.classList.contains('loading'));
+    }
 
     (document.body || document.documentElement).appendChild(host);
     currentHost = host;
@@ -277,6 +301,7 @@
     const bodyEl = shadow.getElementById('body');
     const metaEl = shadow.getElementById('meta');
     const copyBtn = shadow.getElementById('copy-btn');
+    const setupBtn = shadow.getElementById('setup-btn');
     const openLink = shadow.getElementById('open-link');
 
     const status = payload.status || 'loading';
@@ -290,21 +315,25 @@
     if (status === 'loading') {
       lastResultText = '';
       bodyEl.textContent = payload.text || 'Searching @TrueCalleRobot...';
-      metaEl.textContent = payload.source === 'tab' ? 'Using active Web K' : 'Background lookup';
+      metaEl.textContent = 'MTProto lookup';
       copyBtn.disabled = true;
+      setupBtn.style.display = 'none';
       openLink.style.display = 'none';
     } else if (status === 'success') {
       lastResultText = payload.text || '';
       bodyEl.textContent = lastResultText || 'No result text returned.';
-      metaEl.textContent = payload.source === 'tab' ? 'Active Web K | Esc to close' : 'Done | Esc to close';
+      metaEl.textContent = 'MTProto | Esc to close';
       copyBtn.disabled = !lastResultText;
+      setupBtn.style.display = 'none';
       openLink.style.display = 'none';
     } else {
       lastResultText = '';
       bodyEl.textContent = payload.error || 'Lookup failed.';
       metaEl.textContent = 'Failed | Esc to close';
       copyBtn.disabled = true;
-      openLink.style.display = 'inline-block';
+      const needsSetup = Boolean(payload.needsSetup);
+      setupBtn.style.display = needsSetup ? 'inline-block' : 'none';
+      openLink.style.display = needsSetup ? 'none' : 'inline-block';
     }
   }
 

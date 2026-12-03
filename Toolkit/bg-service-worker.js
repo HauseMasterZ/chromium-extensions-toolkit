@@ -374,16 +374,17 @@ let offscreenCreationPromise = null;
 let offscreenCloseTimer = null;
 let activeOcrJobs = 0;
 let activeTelegramJobs = 0;
+let activeTelegramSetup = false;
 
 function refreshOffscreenIdleTimer() {
   if (offscreenCloseTimer) {
     clearTimeout(offscreenCloseTimer);
     offscreenCloseTimer = null;
   }
-  if (activeTelegramJobs > 0) return;
+  if (activeTelegramJobs > 0 || activeTelegramSetup) return;
   offscreenCloseTimer = setTimeout(() => {
     offscreenCloseTimer = null;
-    if (activeOcrJobs === 0 && activeTelegramJobs === 0) {
+    if (activeOcrJobs === 0 && activeTelegramJobs === 0 && !activeTelegramSetup) {
       closeOffscreenDocument();
     }
   }, 60000);
@@ -406,8 +407,8 @@ async function ensureOffscreenDocument() {
 
   offscreenCreationPromise = chrome.offscreen.createDocument({
     url: 'ocr-offscreen.html',
-    reasons: ['WORKERS', 'BLOBS', 'DOM_SCRAPING', 'IFRAME_SCRIPTING'],
-    justification: 'Run offline Tesseract.js WASM OCR engine and ephemeral background lookups'
+    reasons: ['WORKERS', 'BLOBS'],
+    justification: 'Run offline Tesseract.js WASM OCR engine and direct Telegram MTProto lookups'
   }).catch((err) => {
     if (!err?.message?.includes('Only a single offscreen document')) {
       console.error('Failed to create offscreen document:', err);
@@ -432,12 +433,9 @@ async function closeOffscreenDocument() {
 }
 
 // ============================================================================
-// Telegram Web K (@TrueCalleRobot) Ephemeral Lookup Orchestrator
+// Telegram MTProto (@TrueCalleRobot) Ephemeral Lookup Orchestrator
 // ============================================================================
 const TG_LOOKUP_TIMEOUT_MS = 15000;
-const TG_DNR_RULE_ID = 9001;
-const TG_RAF_SHIM_SCRIPT_ID = 'ctoolkit-tg-offscreen-raf-shim';
-const TG_AUTOMATION_SCRIPT_ID = 'ctoolkit-tg-offscreen-automation';
 const TG_BOT_USERNAME = 'TrueCalleRobot';
 
 let tgLookupSeq = 0;
@@ -457,75 +455,19 @@ function formatTruecallerPhoneQuery(rawInput) {
   return hasPlus ? ('+' + digits) : digits;
 }
 
-async function clearTelegramDnrRule() {
+async function openTelegramSetupPage() {
+  const targetUrl = chrome.runtime.getURL('tg-setup.html');
   try {
-    if (chrome.declarativeNetRequest?.updateSessionRules) {
-      await chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [TG_DNR_RULE_ID]
-      });
-    }
-  } catch {}
-}
-
-async function installTelegramDnrRule() {
-  if (!chrome.declarativeNetRequest?.updateSessionRules) {
-    throw new Error('declarativeNetRequest permission is unavailable.');
-  }
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [TG_DNR_RULE_ID],
-    addRules: [{
-      id: TG_DNR_RULE_ID,
-      priority: 1,
-      action: {
-        type: 'modifyHeaders',
-        responseHeaders: [
-          { header: 'x-frame-options', operation: 'remove' },
-          { header: 'content-security-policy', operation: 'remove' },
-          { header: 'content-security-policy-report-only', operation: 'remove' },
-          { header: 'x-webkit-csp', operation: 'remove' }
-        ]
-      },
-      condition: {
-        initiatorDomains: [chrome.runtime.id],
-        requestDomains: ['web.telegram.org'],
-        resourceTypes: ['sub_frame']
+    const existing = await chrome.tabs.query({ url: targetUrl });
+    if (existing && existing[0]?.id != null) {
+      await chrome.tabs.update(existing[0].id, { active: true });
+      if (existing[0].windowId != null) {
+        await chrome.windows.update(existing[0].windowId, { focused: true }).catch(() => {});
       }
-    }]
-  });
-}
-
-async function unregisterTelegramDynamicScripts() {
-  try {
-    if (chrome.scripting?.unregisterContentScripts) {
-      await chrome.scripting.unregisterContentScripts({
-        ids: [TG_RAF_SHIM_SCRIPT_ID, TG_AUTOMATION_SCRIPT_ID]
-      });
+      return;
     }
   } catch {}
-}
-
-async function registerTelegramDynamicScripts() {
-  await unregisterTelegramDynamicScripts();
-  await chrome.scripting.registerContentScripts([
-    {
-      id: TG_RAF_SHIM_SCRIPT_ID,
-      matches: ['https://web.telegram.org/k/*'],
-      js: ['tg-offscreen-raf-shim.js'],
-      runAt: 'document_start',
-      world: 'MAIN',
-      allFrames: true,
-      persistAcrossSessions: false
-    },
-    {
-      id: TG_AUTOMATION_SCRIPT_ID,
-      matches: ['https://web.telegram.org/k/*'],
-      js: ['tg-webk-automation.js'],
-      runAt: 'document_end',
-      world: 'ISOLATED',
-      allFrames: true,
-      persistAcrossSessions: false
-    }
-  ]);
+  await chrome.tabs.create({ url: targetUrl });
 }
 
 let latestTruecallerPopupPayload = null;
@@ -661,6 +603,98 @@ function abortActiveTelegramLookup() {
   current.abort('Superseded by a newer lookup.');
 }
 
+async function getStoredMtprotoCredentials() {
+  const res = await chrome.storage.local.get({
+    tgMtprotoApiId: 0,
+    tgMtprotoApiHash: '',
+    tgMtprotoAccount: null
+  });
+  return {
+    apiId: Number(res.tgMtprotoApiId || 0),
+    apiHash: String(res.tgMtprotoApiHash || '').trim(),
+    account: res.tgMtprotoAccount || null
+  };
+}
+
+function sendOffscreenMessage(message) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ target: 'offscreen', ...message }, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message || 'Offscreen worker error.' });
+          return;
+        }
+        resolve(resp || { ok: false, error: 'Empty offscreen response.' });
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err?.message || String(err) });
+    }
+  });
+}
+
+async function cleanupOffscreenIfIdle() {
+  if (activeTelegramJobs === 0 && activeOcrJobs === 0 && !activeTelegramSetup) {
+    await closeOffscreenDocument();
+  } else {
+    refreshOffscreenIdleTimer();
+  }
+}
+
+async function relayTgSetupAction(action, payload = {}, opts = {}) {
+  const { requireCreds = false, keepOpen = false, closeAfterIfIdle = false } = opts;
+  try {
+    let apiId = 0;
+    let apiHash = '';
+    if (requireCreds || action === 'TG_MTPROTO_STATUS' || action === 'TG_MTPROTO_LOGOUT') {
+      const creds = await getStoredMtprotoCredentials();
+      apiId = creds.apiId;
+      apiHash = creds.apiHash;
+      if (requireCreds && (!apiId || !apiHash)) {
+        return { ok: false, error: 'Enter and save your Telegram API ID and API Hash first.' };
+      }
+    }
+
+    if (action === 'TG_MTPROTO_AUTH_CANCEL') {
+      activeTelegramSetup = false;
+      const hasDoc = chrome.offscreen?.hasDocument ? await chrome.offscreen.hasDocument() : false;
+      if (hasDoc) {
+        await sendOffscreenMessage({ action });
+        await cleanupOffscreenIfIdle();
+      }
+      return { ok: true };
+    }
+
+    if (keepOpen) {
+      activeTelegramSetup = true;
+    }
+
+    await ensureOffscreenDocument();
+    const res = await sendOffscreenMessage({
+      action,
+      apiId,
+      apiHash,
+      ...payload
+    });
+
+    if (action === 'TG_MTPROTO_LOGOUT') {
+      activeTelegramSetup = false;
+      await chrome.storage.local.remove('tgMtprotoAccount').catch(() => {});
+    }
+
+    if (closeAfterIfIdle) {
+      await cleanupOffscreenIfIdle();
+    }
+
+    return res;
+  } catch (err) {
+    if (keepOpen) {
+      activeTelegramSetup = false;
+      await cleanupOffscreenIfIdle();
+    }
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
   const jobId = ++tgLookupSeq;
   const formattedPhone = formatTruecallerPhoneQuery(rawQuery);
@@ -669,12 +703,28 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
       jobId,
       phone: String(rawQuery || '').trim() || 'Invalid',
       status: 'error',
+      source: 'mtproto',
       error: 'Enter a valid phone number after t (e.g. t 9876543210).'
     });
     return;
   }
 
   abortActiveTelegramLookup();
+
+  const creds = await getStoredMtprotoCredentials();
+  if (!creds.apiId || !creds.apiHash || !creds.account) {
+    await presentTruecallerPopup(targetTabId, {
+      jobId,
+      phone: formattedPhone,
+      status: 'error',
+      source: 'mtproto',
+      needsSetup: true,
+      error: (!creds.apiId || !creds.apiHash)
+        ? 'Telegram MTProto is not configured. Click Setup MTProto to enter your API ID & Hash and link your account.'
+        : 'Telegram account is not linked yet. Click Setup MTProto to sign in via QR or phone code.'
+    });
+    return;
+  }
 
   const prevLifecycle = tgLifecyclePromise;
   let resolveCurrentLifecycle = null;
@@ -685,11 +735,9 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
   let timeoutId = null;
   let settled = false;
   let resolveJobPromise = null;
-  let activeReusedTabId = null;
   let usedOffscreen = false;
   let lastStage = 'initializing';
   let lastStageText = '';
-  let currentSource = 'offscreen';
 
   const setStage = (stage, stageText) => {
     if (settled || jobId !== tgLookupSeq) return;
@@ -700,7 +748,7 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
         jobId,
         phone: formattedPhone,
         status: 'loading',
-        source: currentSource,
+        source: 'mtproto',
         text: stageText
       }).catch(() => {});
     }
@@ -729,10 +777,9 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
       return lastStage;
     },
     setStage,
-    resolveOffscreenResult: (result) => finishJob(result),
     abort: (reason) => {
-      if (activeReusedTabId != null) {
-        chrome.tabs.sendMessage(activeReusedTabId, { action: 'tg_abort_tab_job' }, () => {
+      if (usedOffscreen) {
+        chrome.runtime.sendMessage({ target: 'offscreen', action: 'TG_MTPROTO_ABORT' }, () => {
           if (chrome.runtime.lastError) return;
         });
       }
@@ -748,7 +795,9 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
     await presentTruecallerPopup(targetTabId, {
       jobId,
       phone: formattedPhone,
-      status: 'loading'
+      status: 'loading',
+      source: 'mtproto',
+      text: `Searching @${TG_BOT_USERNAME}...`
     });
 
     await prevLifecycle.catch(() => {});
@@ -758,164 +807,52 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
     }
 
     timeoutId = setTimeout(() => {
+      if (usedOffscreen) {
+        chrome.runtime.sendMessage({ target: 'offscreen', action: 'TG_MTPROTO_ABORT' }, () => {
+          if (chrome.runtime.lastError) return;
+        });
+      }
       finishJob({
         ok: false,
         error: `Timed out waiting for @${TG_BOT_USERNAME} reply (${TG_LOOKUP_TIMEOUT_MS / 1000}s) [${lastStage}].`
       });
     }, TG_LOOKUP_TIMEOUT_MS);
 
-    const tgTabs = await chrome.tabs.query({ url: 'https://web.telegram.org/*' });
-    const liveWebKTab = tgTabs.find((t) => (
-      t &&
-      !t.discarded &&
-      !t.frozen &&
-      typeof t.id === 'number' &&
-      /^https:\/\/web\.telegram\.org\/k(?:\/|$|#|\?)/i.test(t.url || '')
-    ));
-
-    if (liveWebKTab) {
-      currentSource = 'tab';
-      activeReusedTabId = liveWebKTab.id;
-      setStage('using_active_tab', 'Connecting to open Telegram Web K tab...');
-
-      if (!liveWebKTab.active) {
-        await chrome.scripting.executeScript({
-          target: { tabId: liveWebKTab.id },
-          world: 'MAIN',
-          func: () => {
-            if (window.__ctoolkitTabRafBackup) return;
-            const origRaf = window.requestAnimationFrame;
-            const origCaf = window.cancelAnimationFrame;
-            const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') || Object.getOwnPropertyDescriptor(document, 'hidden');
-            const origVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') || Object.getOwnPropertyDescriptor(document, 'visibilityState');
-            const origHasFocus = document.hasFocus;
-            const frameMs = Math.round(1000 / 60);
-            const timers = new Map();
-            let seq = 0;
-
-            try { Object.defineProperty(document, 'hidden', { get: () => false, configurable: true }); } catch {}
-            try { Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true }); } catch {}
-            try { document.hasFocus = () => true; } catch {}
-            const swallowVis = (e) => e.stopImmediatePropagation();
-            document.addEventListener('visibilitychange', swallowVis, true);
-            window.addEventListener('visibilitychange', swallowVis, true);
-
-            window.requestAnimationFrame = (cb) => {
-              const id = ++seq;
-              const tId = setTimeout(() => {
-                timers.delete(id);
-                try { cb(performance.now()); } catch {}
-              }, frameMs);
-              timers.set(id, tId);
-              return id;
-            };
-            window.cancelAnimationFrame = (id) => {
-              const tId = timers.get(id);
-              if (tId !== undefined) {
-                clearTimeout(tId);
-                timers.delete(id);
-              }
-            };
-            window.__ctoolkitTabRafBackup = () => {
-              timers.forEach((tId) => clearTimeout(tId));
-              timers.clear();
-              document.removeEventListener('visibilitychange', swallowVis, true);
-              window.removeEventListener('visibilitychange', swallowVis, true);
-              if (origHiddenDesc) {
-                try { Object.defineProperty(document, 'hidden', origHiddenDesc); } catch {}
-              } else {
-                try { delete document.hidden; } catch {}
-              }
-              if (origVisDesc) {
-                try { Object.defineProperty(document, 'visibilityState', origVisDesc); } catch {}
-              } else {
-                try { delete document.visibilityState; } catch {}
-              }
-              try { document.hasFocus = origHasFocus; } catch {}
-              window.requestAnimationFrame = origRaf;
-              window.cancelAnimationFrame = origCaf;
-              delete window.__ctoolkitTabRafBackup;
-            };
-          }
-        }).catch(() => {});
-      }
-
-      await chrome.scripting.executeScript({
-        target: { tabId: liveWebKTab.id },
-        files: ['tg-webk-automation.js']
-      });
-
-      chrome.tabs.sendMessage(liveWebKTab.id, {
-        action: 'tg_run_tab_job',
-        jobId,
-        formattedPhone,
-        targetBot: TG_BOT_USERNAME
-      }, (resp) => {
-        if (chrome.runtime.lastError) {
-          finishJob({ ok: false, error: chrome.runtime.lastError.message || 'Failed to message active Web K tab.' });
-          return;
-        }
-        finishJob(resp || { ok: false, error: 'No response from Telegram Web tab.' });
-      });
-
-      const outcome = await jobPromise;
-      if (!outcome?.aborted && jobId === tgLookupSeq) {
-        await presentTruecallerPopup(targetTabId, {
-          jobId,
-          phone: formattedPhone,
-          status: outcome?.ok ? 'success' : 'error',
-          source: 'tab',
-          text: outcome?.text || '',
-          error: outcome?.error || ''
-        });
-      }
-      return;
-    }
-
-    // No awake Web K tab exists: run 100% invisible offscreen iframe & tear down immediately
     usedOffscreen = true;
-    currentSource = 'offscreen';
     activeTelegramJobs++;
     if (offscreenCloseTimer) {
       clearTimeout(offscreenCloseTimer);
       offscreenCloseTimer = null;
     }
 
-    setStage('offscreen_setup', 'Starting background Web K session...');
-
-    await Promise.all([
-      installTelegramDnrRule(),
-      registerTelegramDynamicScripts(),
-      ensureOffscreenDocument()
-    ]);
+    setStage('offscreen_init', 'Starting MTProto worker...');
+    await ensureOffscreenDocument();
 
     if (!settled) {
-      setStage('iframe_mounting', 'Loading Web K in background...');
-      const targetUrl = `https://web.telegram.org/k/#@${TG_BOT_USERNAME}`;
-      chrome.runtime.sendMessage({
-        target: 'offscreen',
-        action: 'TG_MOUNT_IFRAME',
-        url: targetUrl,
-        jobId
-      }, (mountRes) => {
-        if (chrome.runtime.lastError || !mountRes?.success) {
-          finishJob({
-            ok: false,
-            error: chrome.runtime.lastError?.message || mountRes?.error || 'Failed to launch background Telegram context.'
-          });
-        }
-      });
+      sendOffscreenMessage({
+        action: 'TG_MTPROTO_LOOKUP',
+        jobId,
+        apiId: creds.apiId,
+        apiHash: creds.apiHash,
+        formattedPhone,
+        targetBot: TG_BOT_USERNAME
+      }).then((res) => finishJob(res));
     }
 
     const outcome = await jobPromise;
+    if (outcome?.sessionInvalidated) {
+      await chrome.storage.local.remove('tgMtprotoAccount').catch(() => {});
+    }
+
     if (!outcome?.aborted && jobId === tgLookupSeq) {
       await presentTruecallerPopup(targetTabId, {
         jobId,
         phone: formattedPhone,
         status: outcome?.ok ? 'success' : 'error',
-        source: 'offscreen',
+        source: 'mtproto',
         text: outcome?.text || '',
-        error: outcome?.error || ''
+        error: outcome?.error || '',
+        needsSetup: Boolean(outcome?.needsSetup)
       });
     }
   } catch (err) {
@@ -925,7 +862,7 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
         jobId,
         phone: formattedPhone,
         status: 'error',
-        source: usedOffscreen ? 'offscreen' : 'tab',
+        source: 'mtproto',
         error: err?.message || String(err)
       });
     }
@@ -934,34 +871,9 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
       clearTimeout(timeoutId);
       timeoutId = null;
     }
-    if (activeReusedTabId != null) {
-      chrome.scripting.executeScript({
-        target: { tabId: activeReusedTabId },
-        world: 'MAIN',
-        func: () => {
-          if (typeof window.__ctoolkitTabRafBackup === 'function') {
-            window.__ctoolkitTabRafBackup();
-          }
-        }
-      }).catch(() => {});
-    }
     if (usedOffscreen) {
-      try {
-        await new Promise((resolve) => {
-          chrome.runtime.sendMessage({ target: 'offscreen', action: 'TG_UNMOUNT_IFRAME' }, () => {
-            if (chrome.runtime.lastError) {}
-            resolve();
-          });
-        });
-      } catch {}
-      await unregisterTelegramDynamicScripts();
-      await clearTelegramDnrRule();
       activeTelegramJobs = Math.max(0, activeTelegramJobs - 1);
-      if (activeTelegramJobs === 0 && activeOcrJobs === 0) {
-        await closeOffscreenDocument();
-      } else if (activeTelegramJobs === 0) {
-        refreshOffscreenIdleTimer();
-      }
+      await cleanupOffscreenIfIdle();
     }
     if (typeof resolveCurrentLifecycle === 'function') {
       resolveCurrentLifecycle();
@@ -972,7 +884,7 @@ async function runTruecallerTelegramLookup(rawQuery, targetTabId) {
 if (chrome.omnibox) {
   try {
     chrome.omnibox.setDefaultSuggestion({
-      description: 'Search phone number on @TrueCalleRobot (Telegram Web)'
+      description: 'Search phone number on @TrueCalleRobot (Telegram MTProto)'
     });
   } catch {}
   chrome.omnibox.onInputEntered.addListener(async (text) => {
@@ -2011,32 +1923,70 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       runTruecallerTelegramLookup(msg.rawQuery, sender?.tab?.id ?? null);
       sendResponse({ accepted: true });
       return false;
-    case 'tg_claim_offscreen_job':
-      if (activeTgLookup) {
-        activeTgLookup.setStage('automation_claimed', 'Connected to background Web K...');
-        sendResponse({
-          jobId: activeTgLookup.jobId,
-          formattedPhone: activeTgLookup.formattedPhone,
-          targetBot: activeTgLookup.targetBot
-        });
-      } else {
-        sendResponse(null);
-      }
-      return false;
     case 'tg_lookup_stage':
       if (activeTgLookup && (!msg.jobId || Number(msg.jobId) === activeTgLookup.jobId)) {
         activeTgLookup.setStage(msg.stage, msg.text);
       }
       sendResponse({ ack: true });
       return false;
-    case 'tg_offscreen_job_result':
-      if (activeTgLookup && Number(msg.jobId) === activeTgLookup.jobId && typeof activeTgLookup.resolveOffscreenResult === 'function') {
-        activeTgLookup.resolveOffscreenResult(msg.result || { ok: false, error: 'Empty offscreen response.' });
-      }
-      sendResponse({ ack: true });
+    case 'tg_abort_lookup':
+      abortActiveTelegramLookup();
+      sendResponse({ ok: true });
       return false;
     case 'tg_get_latest_popup_state':
       sendResponse({ payload: latestTruecallerPopupPayload });
+      return false;
+    case 'open_tg_setup':
+      openTelegramSetupPage().then(() => {
+        if (fallbackLookupWindowId != null && sender?.tab?.id === fallbackLookupTabId) {
+          chrome.windows.remove(fallbackLookupWindowId).catch(() => {});
+          fallbackLookupWindowId = null;
+          fallbackLookupTabId = null;
+        }
+        sendResponse({ ok: true });
+      }).catch(() => sendResponse({ ok: false }));
+      return true;
+    case 'tg_setup_status':
+      relayTgSetupAction('TG_MTPROTO_STATUS', {}, { closeAfterIfIdle: true })
+        .then((res) => sendResponse(res));
+      return true;
+    case 'tg_setup_start_qr':
+      relayTgSetupAction('TG_MTPROTO_AUTH_START_QR', { setupId: msg.setupId || 0 }, { requireCreds: true, keepOpen: true })
+        .then((res) => sendResponse(res));
+      return true;
+    case 'tg_setup_send_code':
+      relayTgSetupAction('TG_MTPROTO_AUTH_SEND_CODE', { setupId: msg.setupId || 0, phone: msg.phone }, { requireCreds: true, keepOpen: true })
+        .then((res) => sendResponse(res));
+      return true;
+    case 'tg_setup_verify_code':
+      relayTgSetupAction('TG_MTPROTO_AUTH_VERIFY_CODE', { code: msg.code })
+        .then((res) => sendResponse(res));
+      return true;
+    case 'tg_setup_submit_password':
+      relayTgSetupAction('TG_MTPROTO_AUTH_PASSWORD', { password: msg.password })
+        .then((res) => sendResponse(res));
+      return true;
+    case 'tg_setup_cancel':
+      relayTgSetupAction('TG_MTPROTO_AUTH_CANCEL')
+        .then((res) => sendResponse(res));
+      return true;
+    case 'tg_setup_logout':
+      relayTgSetupAction('TG_MTPROTO_LOGOUT', {}, { closeAfterIfIdle: true })
+        .then((res) => sendResponse(res));
+      return true;
+    case 'tg_setup_event':
+      if (msg.event === 'auth_success' && msg.user) {
+        chrome.storage.local.set({ tgMtprotoAccount: msg.user }).catch(() => {});
+        activeTelegramSetup = false;
+        cleanupOffscreenIfIdle();
+      } else if (msg.event === 'logged_out' || msg.event === 'auth_cancelled' || msg.event === 'auth_error') {
+        if (msg.event === 'logged_out') {
+          chrome.storage.local.remove('tgMtprotoAccount').catch(() => {});
+        }
+        activeTelegramSetup = false;
+        cleanupOffscreenIfIdle();
+      }
+      sendResponse({ ack: true });
       return false;
     case 'stop_telemetry_immediate':
       cancelHostTeardown();
