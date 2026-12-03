@@ -1623,12 +1623,11 @@ chrome.runtime.onInstalled.addListener(async () => {
     chrome.storage?.session?.remove('vcpFeatureMasks')?.catch?.(() => {});
   } catch {}
 
-  await clearTelegramDnrRule();
-  await unregisterTelegramDynamicScripts();
-
   try {
     const existing = await chrome.scripting.getRegisteredContentScripts();
-    const legacy = existing.map(s => s.id).filter(id => id === 'custom-seek');
+    const legacy = existing
+      .map(s => s.id)
+      .filter(id => id === 'custom-seek' || id === 'ctoolkit-tg-offscreen-raf-shim' || id === 'ctoolkit-tg-offscreen-automation');
     if (legacy.length) await chrome.scripting.unregisterContentScripts({ ids: legacy });
   } catch {}
 
@@ -1636,8 +1635,6 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  clearTelegramDnrRule();
-  unregisterTelegramDynamicScripts();
   rehydrateFeatureScripts();
 });
 
