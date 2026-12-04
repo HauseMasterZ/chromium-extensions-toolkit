@@ -422,6 +422,8 @@ const APIFY_API_BASE = 'https://api.apify.com/v2';
 const APIFY_ACTOR_PHONE_EXPERT = 'phone_expert~reverse-phone-lookup-truecaller-scraper';
 const APIFY_ACTOR_NEURALVERGE = 'neuralverge~neuralverge-phone-enrichment';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
+const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
+const PHONE_EXPERT_COOLDOWN_KEY = 'phoneExpertCooldown';
 
 let phoneLookupSeq = 0;
 let phonePopupUpdateSeq = 0;
@@ -459,9 +461,27 @@ function formatLookupPhoneQuery(rawInput) {
   return '+' + digits;
 }
 
-async function getApifyToken() {
-  const res = await chrome.storage.local.get({ apifyApiToken: '' });
-  return typeof res.apifyApiToken === 'string' ? res.apifyApiToken.trim() : '';
+async function getLookupAuthAndCooldown() {
+  const res = await chrome.storage.local.get({
+    apifyApiToken: '',
+    [PHONE_EXPERT_COOLDOWN_KEY]: null
+  });
+  const token = typeof res.apifyApiToken === 'string' ? res.apifyApiToken.trim() : '';
+  const summary = getTokenSummary(token);
+  const cd = res[PHONE_EXPERT_COOLDOWN_KEY];
+  const untilMs = (cd && cd.suffix === summary.suffix && Number(cd.untilMs) > Date.now())
+    ? Number(cd.untilMs)
+    : 0;
+  return { token, tokenSummary: summary, cooldownUntilMs: untilMs };
+}
+
+function savePhoneExpertCooldown(untilMs, suffix) {
+  if (!untilMs || untilMs <= Date.now()) return;
+  try {
+    chrome.storage.local.set({
+      [PHONE_EXPERT_COOLDOWN_KEY]: { untilMs, suffix: suffix || '' }
+    }).catch(() => {});
+  } catch {}
 }
 
 function getTokenSummary(token) {
@@ -470,6 +490,13 @@ function getTokenSummary(token) {
     configured: Boolean(t),
     suffix: t.length >= 4 ? t.slice(-4) : ''
   };
+}
+
+function isNewerPopupPayload(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  if (candidate.jobId !== current.jobId) return candidate.jobId > current.jobId;
+  return (candidate.seq || 0) >= (current.seq || 0);
 }
 
 function sendPhoneLookupMessageToTab(tabId, payload) {
@@ -492,9 +519,12 @@ function sendPhoneLookupMessageToTab(tabId, payload) {
 }
 
 async function presentFallbackLookupWindow(payload) {
-  latestPhonePopupPayload = payload;
+  if (isNewerPopupPayload(payload, latestPhonePopupPayload)) {
+    latestPhonePopupPayload = payload;
+  }
+  const activePayload = latestPhonePopupPayload || payload;
   if (fallbackLookupTabId != null) {
-    const ack = await sendPhoneLookupMessageToTab(fallbackLookupTabId, payload);
+    const ack = await sendPhoneLookupMessageToTab(fallbackLookupTabId, activePayload);
     if (ack && ack.shown) return;
     const existingTab = await chrome.tabs.get(fallbackLookupTabId).catch(() => null);
     if (existingTab) {
@@ -539,7 +569,12 @@ async function presentFallbackLookupWindow(payload) {
 
 async function presentPhoneLookupPopup(targetTabId, payload) {
   const stamped = { ...payload, seq: ++phonePopupUpdateSeq };
-  latestPhonePopupPayload = stamped;
+  if (isNewerPopupPayload(stamped, latestPhonePopupPayload)) {
+    latestPhonePopupPayload = stamped;
+  }
+  const toSend = (latestPhonePopupPayload && latestPhonePopupPayload.jobId === stamped.jobId)
+    ? latestPhonePopupPayload
+    : stamped;
 
   let tabId = targetTabId;
   if (tabId == null) {
@@ -547,7 +582,7 @@ async function presentPhoneLookupPopup(targetTabId, payload) {
     tabId = activeTab?.id ?? null;
   }
   if (tabId == null) {
-    await presentFallbackLookupWindow(stamped);
+    await presentFallbackLookupWindow(toSend);
     return;
   }
 
@@ -559,7 +594,7 @@ async function presentPhoneLookupPopup(targetTabId, payload) {
     const isWebPage = /^https?:\/\//i.test(rawUrl);
 
     if (!isOurExtensionTab && !isCustomNewTab && !isWebPage) {
-      await presentFallbackLookupWindow(stamped);
+      await presentFallbackLookupWindow(toSend);
       return;
     }
 
@@ -571,12 +606,12 @@ async function presentPhoneLookupPopup(targetTabId, payload) {
         });
       } catch (injectErr) {
         console.warn('Unified Toolkit: cannot inject lookup popup script, opening fallback window:', injectErr);
-        await presentFallbackLookupWindow(stamped);
+        await presentFallbackLookupWindow(toSend);
         return;
       }
     }
 
-    const ack = await sendPhoneLookupMessageToTab(tabId, stamped);
+    const ack = await sendPhoneLookupMessageToTab(tabId, toSend);
     if (ack && ack.shown) {
       if (fallbackLookupWindowId != null && tabId !== fallbackLookupTabId) {
         chrome.windows.remove(fallbackLookupWindowId).catch(() => {});
@@ -586,10 +621,10 @@ async function presentPhoneLookupPopup(targetTabId, payload) {
       return;
     }
 
-    await presentFallbackLookupWindow(stamped);
+    await presentFallbackLookupWindow(toSend);
   } catch (err) {
     console.warn('Unified Toolkit: lookup popup presentation error:', err);
-    await presentFallbackLookupWindow(stamped);
+    await presentFallbackLookupWindow(toSend);
   }
 }
 
@@ -614,10 +649,64 @@ function extractApifyHttpError(status, bodyText) {
   return { error: full, fatalAuthOrQuota };
 }
 
-async function runApifyActor(actorId, inputPayload, token, signal) {
+async function detectPhoneExpertActiveCooldown(token, tokenSuffix, signal) {
+  const now = Date.now();
+  const cutoff = now - PHONE_EXPERT_COOLDOWN_MS;
+  try {
+    const runsRes = await fetch(
+      `${APIFY_API_BASE}/acts/${APIFY_ACTOR_PHONE_EXPERT}/runs?desc=1&limit=1&status=SUCCEEDED`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal
+      }
+    );
+    const runsText = await runsRes.text();
+    if (!runsRes.ok) {
+      const errInfo = extractApifyHttpError(runsRes.status, runsText);
+      if (errInfo.fatalAuthOrQuota) {
+        return { active: false, fatalAuthOrQuota: true, httpStatus: runsRes.status, error: errInfo.error };
+      }
+      return { active: false };
+    }
+
+    const parsed = JSON.parse(runsText);
+    const newest = Array.isArray(parsed?.data?.items) ? parsed.data.items[0] : null;
+    const startedAtMs = Date.parse(newest?.startedAt || '');
+    if (!Number.isFinite(startedAtMs) || startedAtMs <= cutoff || !newest?.defaultDatasetId) {
+      return { active: false };
+    }
+
+    const dsRes = await fetch(
+      `${APIFY_API_BASE}/datasets/${encodeURIComponent(newest.defaultDatasetId)}/items?limit=1`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal
+      }
+    );
+    if (dsRes.ok) {
+      const dsItems = await dsRes.json().catch(() => null);
+      const first = Array.isArray(dsItems) ? dsItems[0] : null;
+      if (first?.status === 'succeeded') {
+        const untilMs = startedAtMs + PHONE_EXPERT_COOLDOWN_MS;
+        savePhoneExpertCooldown(untilMs, tokenSuffix);
+        return { active: true, untilMs };
+      }
+      if (first?.status === 'skipped') {
+        return { active: true };
+      }
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+  }
+  return { active: false };
+}
+
+async function runApifyActorSync(actorId, inputPayload, token, signal) {
   const startedAt = Date.now();
-  const runRes = await fetch(
-    `${APIFY_API_BASE}/acts/${actorId}/runs?waitForFinish=${PHONE_LOOKUP_WAIT_SECONDS}`,
+  const res = await fetch(
+    `${APIFY_API_BASE}/acts/${actorId}/run-sync-get-dataset-items?timeout=${PHONE_LOOKUP_WAIT_SECONDS}`,
     {
       method: 'POST',
       headers: {
@@ -629,66 +718,15 @@ async function runApifyActor(actorId, inputPayload, token, signal) {
     }
   );
 
-  const runText = await runRes.text();
-  if (!runRes.ok) {
-    const errInfo = extractApifyHttpError(runRes.status, runText);
-    return { ok: false, httpStatus: runRes.status, elapsedMs: Date.now() - startedAt, ...errInfo };
-  }
-
-  let runJson = null;
-  try {
-    runJson = JSON.parse(runText);
-  } catch {
-    return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Invalid JSON response from Apify.' };
-  }
-
-  const run = runJson?.data;
-  if (!run) {
-    return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Empty Apify run metadata.' };
-  }
-
-  if (run.status === 'RUNNING' || run.status === 'READY') {
-    fetch(`${APIFY_API_BASE}/actor-runs/${encodeURIComponent(run.id)}/abort`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` }
-    }).catch(() => {});
-    return {
-      ok: false,
-      timedOut: true,
-      elapsedMs: Date.now() - startedAt,
-      error: `Timed out after ${PHONE_LOOKUP_WAIT_SECONDS}s (${run.status}).`
-    };
-  }
-
-  if (run.status !== 'SUCCEEDED') {
-    return {
-      ok: false,
-      elapsedMs: Date.now() - startedAt,
-      error: run.statusMessage || `Actor run ${run.status || 'FAILED'}.`
-    };
-  }
-
-  if (!run.defaultDatasetId) {
-    return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Apify run returned no dataset ID.' };
-  }
-
-  const itemsRes = await fetch(
-    `${APIFY_API_BASE}/datasets/${encodeURIComponent(run.defaultDatasetId)}/items`,
-    {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${token}` },
-      signal
-    }
-  );
-  const itemsText = await itemsRes.text();
-  if (!itemsRes.ok) {
-    const errInfo = extractApifyHttpError(itemsRes.status, itemsText);
-    return { ok: false, httpStatus: itemsRes.status, elapsedMs: Date.now() - startedAt, ...errInfo };
+  const rawText = await res.text();
+  if (!res.ok) {
+    const errInfo = extractApifyHttpError(res.status, rawText);
+    return { ok: false, httpStatus: res.status, elapsedMs: Date.now() - startedAt, ...errInfo };
   }
 
   let items = [];
   try {
-    const parsedItems = JSON.parse(itemsText);
+    const parsedItems = JSON.parse(rawText);
     items = Array.isArray(parsedItems) ? parsedItems : [];
   } catch {
     return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Invalid dataset JSON from Apify.' };
@@ -826,8 +864,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     return;
   }
 
-  const token = await getApifyToken();
-  const tokenSummary = getTokenSummary(token);
+  const { token, tokenSummary, cooldownUntilMs } = await getLookupAuthAndCooldown();
   if (!token) {
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
@@ -848,71 +885,114 @@ async function startPhoneLookup(rawQuery, targetTabId) {
 
   const isStale = () => controller.signal.aborted || activePhoneLookup?.jobId !== jobId;
 
-  await presentPhoneLookupPopup(targetTabId, {
-    jobId,
-    phone: e164,
-    status: 'loading',
-    tokenConfigured: tokenSummary.configured,
-    tokenSuffix: tokenSummary.suffix,
-    meta: 'Truecaller (Apify) | Esc to cancel',
-    text: 'Querying Truecaller via Apify...'
-  });
-
-  try {
-    const tcRun = await runApifyActor(
-      APIFY_ACTOR_PHONE_EXPERT,
-      { phoneNumbers: [e164], maxWaitSeconds: PHONE_LOOKUP_WAIT_SECONDS },
-      token,
-      controller.signal
-    );
-    if (isStale()) return;
-
-    let failoverReason = '';
-    if (tcRun.ok) {
-      const outcome = formatPhoneExpertOutcome(tcRun.items[0]);
-      if (outcome.matched) {
-        const sec = (tcRun.elapsedMs / 1000).toFixed(1);
-        await presentPhoneLookupPopup(targetTabId, {
-          jobId,
-          phone: e164,
-          status: 'success',
-          tokenConfigured: tokenSummary.configured,
-          tokenSuffix: tokenSummary.suffix,
-          meta: `Truecaller | ${sec}s | Esc to close`,
-          text: outcome.text
-        });
-        return;
-      }
-      failoverReason = outcome.reason;
-    } else {
-      if (tcRun.fatalAuthOrQuota) {
-        await presentPhoneLookupPopup(targetTabId, {
-          jobId,
-          phone: e164,
-          status: 'error',
-          needsSetup: tcRun.fatalAuthOrQuota,
-          tokenConfigured: tokenSummary.configured,
-          tokenSuffix: tokenSummary.suffix,
-          meta: 'Token error | Esc to close',
-          error: `Truecaller lookup failed (${tcRun.error}). Rotate your Apify API token below.`
-        });
-        return;
-      }
-      failoverReason = tcRun.error;
-    }
-
-    await presentPhoneLookupPopup(targetTabId, {
+  const showFallbackLoading = (text) => {
+    presentPhoneLookupPopup(targetTabId, {
       jobId,
       phone: e164,
       status: 'loading',
       tokenConfigured: tokenSummary.configured,
       tokenSuffix: tokenSummary.suffix,
-      meta: 'Failover: NeuralVerge | Esc to cancel',
-      text: `${failoverReason}. Checking NeuralVerge fallback...`
-    });
-    if (isStale()) return;
+      meta: 'NeuralVerge (Truecaller 1/hr cap) | Esc to cancel',
+      text
+    }).catch(() => {});
+  };
 
-    const nvRun = await runApifyActor(
+  try {
+    let failoverReason = '';
+
+    if (cooldownUntilMs > Date.now()) {
+      failoverReason = 'Truecaller skipped (1/hr free plan limit)';
+      showFallbackLoading('Truecaller 1/hr limit active. Querying NeuralVerge...');
+    } else {
+      presentPhoneLookupPopup(targetTabId, {
+        jobId,
+        phone: e164,
+        status: 'loading',
+        tokenConfigured: tokenSummary.configured,
+        tokenSuffix: tokenSummary.suffix,
+        meta: 'Truecaller (Apify) | Esc to cancel',
+        text: 'Querying Truecaller via Apify...'
+      }).catch(() => {});
+
+      const remoteCd = await detectPhoneExpertActiveCooldown(token, tokenSummary.suffix, controller.signal);
+      if (isStale()) return;
+
+      if (remoteCd.fatalAuthOrQuota) {
+        await presentPhoneLookupPopup(targetTabId, {
+          jobId,
+          phone: e164,
+          status: 'error',
+          needsSetup: true,
+          tokenConfigured: tokenSummary.configured,
+          tokenSuffix: tokenSummary.suffix,
+          meta: 'Token error | Esc to close',
+          error: `Truecaller lookup failed (${remoteCd.error}). Rotate your Apify API token below.`
+        });
+        return;
+      }
+
+      if (remoteCd.active) {
+        failoverReason = 'Truecaller skipped (1/hr free plan limit)';
+        showFallbackLoading('Truecaller 1/hr limit detected. Querying NeuralVerge...');
+      } else {
+        const tcRun = await runApifyActorSync(
+          APIFY_ACTOR_PHONE_EXPERT,
+          { phoneNumbers: [e164], maxWaitSeconds: PHONE_LOOKUP_WAIT_SECONDS },
+          token,
+          controller.signal
+        );
+        if (isStale()) return;
+
+        if (tcRun.ok) {
+          const firstItem = tcRun.items[0];
+          if (firstItem && (firstItem.status === 'succeeded' || firstItem.status === 'skipped')) {
+            savePhoneExpertCooldown(Date.now() + PHONE_EXPERT_COOLDOWN_MS, tokenSummary.suffix);
+          }
+          const outcome = formatPhoneExpertOutcome(firstItem);
+          if (outcome.matched) {
+            const sec = (tcRun.elapsedMs / 1000).toFixed(1);
+            await presentPhoneLookupPopup(targetTabId, {
+              jobId,
+              phone: e164,
+              status: 'success',
+              tokenConfigured: tokenSummary.configured,
+              tokenSuffix: tokenSummary.suffix,
+              meta: `Truecaller | ${sec}s | Esc to close`,
+              text: outcome.text
+            });
+            return;
+          }
+          failoverReason = outcome.reason;
+        } else {
+          if (tcRun.fatalAuthOrQuota) {
+            await presentPhoneLookupPopup(targetTabId, {
+              jobId,
+              phone: e164,
+              status: 'error',
+              needsSetup: tcRun.fatalAuthOrQuota,
+              tokenConfigured: tokenSummary.configured,
+              tokenSuffix: tokenSummary.suffix,
+              meta: 'Token error | Esc to close',
+              error: `Truecaller lookup failed (${tcRun.error}). Rotate your Apify API token below.`
+            });
+            return;
+          }
+          failoverReason = tcRun.error;
+        }
+
+        presentPhoneLookupPopup(targetTabId, {
+          jobId,
+          phone: e164,
+          status: 'loading',
+          tokenConfigured: tokenSummary.configured,
+          tokenSuffix: tokenSummary.suffix,
+          meta: 'Failover: NeuralVerge | Esc to cancel',
+          text: `${failoverReason}. Querying NeuralVerge...`
+        }).catch(() => {});
+      }
+    }
+
+    const nvRun = await runApifyActorSync(
       APIFY_ACTOR_NEURALVERGE,
       { phone: e164 },
       token,
@@ -2028,9 +2108,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ payload: latestPhonePopupPayload });
       return false;
     case 'get_apify_token_status':
-      getApifyToken()
-        .then(token => {
-          try { sendResponse(getTokenSummary(token)); } catch {}
+      getLookupAuthAndCooldown()
+        .then(({ tokenSummary }) => {
+          try { sendResponse(tokenSummary); } catch {}
         })
         .catch(() => {
           try { sendResponse({ configured: false, suffix: '' }); } catch {}
@@ -2042,6 +2122,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: 'Token cannot be empty.' });
         return false;
       }
+      chrome.storage.local.remove(PHONE_EXPERT_COOLDOWN_KEY).catch(() => {});
       chrome.storage.local.set({ apifyApiToken: nextToken })
         .then(() => {
           try { sendResponse({ ok: true, ...getTokenSummary(nextToken) }); } catch {}
@@ -2052,7 +2133,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true;
     }
     case 'clear_apify_token':
-      chrome.storage.local.remove('apifyApiToken')
+      chrome.storage.local.remove(['apifyApiToken', PHONE_EXPERT_COOLDOWN_KEY])
         .then(() => {
           try { sendResponse({ ok: true, configured: false, suffix: '' }); } catch {}
         })
