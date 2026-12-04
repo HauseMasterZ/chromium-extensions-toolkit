@@ -18,9 +18,13 @@
     "contextMenus",
     "nativeMessaging"
   ],
+  "omnibox": {
+    "keyword": "t"
+  },
   "host_permissions": [
     "<all_urls>",
-    "https://suggestqueries.google.com/*"
+    "https://suggestqueries.google.com/*",
+    "https://api.apify.com/*"
   ],
   "background": {
     "service_worker": "bg-service-worker.js"

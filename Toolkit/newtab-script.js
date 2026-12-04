@@ -32,6 +32,26 @@ document.getElementById('link-r').addEventListener('click', () => openTabGroup(
     ]
 ));
 
+const lookupSearchFormEl = document.querySelector('.search-container');
+const lookupSearchInputEl = lookupSearchFormEl ? lookupSearchFormEl.querySelector('input[name="q"]') : null;
+if (lookupSearchFormEl && lookupSearchInputEl) {
+    lookupSearchFormEl.addEventListener('submit', (e) => {
+        const raw = (lookupSearchInputEl.value || '').trim();
+        const match = /^t\s+(.+)$/i.exec(raw);
+        if (!match) return;
+        e.preventDefault();
+        const query = match[1].trim();
+        if (!query) return;
+        lookupSearchInputEl.value = '';
+        chrome.runtime.sendMessage(
+            { action: 'phone_lookup_start', rawQuery: query },
+            () => {
+                if (chrome.runtime.lastError) return;
+            }
+        );
+    });
+}
+
 // Time and Weather Logic
 const timeEl = document.getElementById('time');
 const weatherEl = document.getElementById('weather');
@@ -1388,6 +1408,10 @@ function triggerBlackout() {
     // Instantly strip cooldown timer to reset and remove all background daemons
     lastMouseQueryTime = 0;
     lastKeyboardQueryTime = 0;
+
+    if (window.__ctoolkitPhoneLookupPopup?.close) {
+        window.__ctoolkitPhoneLookupPopup.close();
+    }
 
     stopTelemetryStream();
 

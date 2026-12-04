@@ -597,5 +597,70 @@
     btnEditShortcuts?.addEventListener('click', () => {
       chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
     });
+
+    const apifyTokenInput = document.getElementById('apifyTokenInput');
+    const apifyTokenStatus = document.getElementById('apifyTokenStatus');
+    const btnSaveApifyToken = document.getElementById('btnSaveApifyToken');
+    const btnClearApifyToken = document.getElementById('btnClearApifyToken');
+
+    const applyTokenStatusUi = (res) => {
+      const configured = Boolean(res?.configured);
+      const suffix = typeof res?.suffix === 'string' ? res.suffix : '';
+      if (apifyTokenStatus) {
+        apifyTokenStatus.textContent = configured ? (suffix ? `Saved (...${suffix})` : 'Saved') : 'Not configured';
+        apifyTokenStatus.classList.toggle('ok', configured);
+      }
+      if (btnClearApifyToken) {
+        btnClearApifyToken.disabled = !configured;
+      }
+      if (apifyTokenInput) {
+        apifyTokenInput.placeholder = configured ? 'Paste new token to replace' : 'apify_api_...';
+      }
+    };
+
+    chrome.runtime.sendMessage({ action: 'get_apify_token_status' }, (res) => {
+      if (chrome.runtime.lastError) return;
+      applyTokenStatusUi(res);
+    });
+
+    const saveApifyToken = () => {
+      const raw = (apifyTokenInput?.value || '').trim();
+      if (!raw) {
+        if (apifyTokenStatus) {
+          apifyTokenStatus.textContent = 'Enter token first';
+          apifyTokenStatus.classList.remove('ok');
+        }
+        return;
+      }
+      if (btnSaveApifyToken) btnSaveApifyToken.disabled = true;
+      chrome.runtime.sendMessage({ action: 'set_apify_token', token: raw }, (res) => {
+        if (btnSaveApifyToken) btnSaveApifyToken.disabled = false;
+        if (chrome.runtime.lastError) return;
+        if (res?.ok) {
+          if (apifyTokenInput) apifyTokenInput.value = '';
+          applyTokenStatusUi(res);
+        } else if (apifyTokenStatus) {
+          apifyTokenStatus.textContent = res?.error || 'Save failed';
+          apifyTokenStatus.classList.remove('ok');
+        }
+      });
+    };
+
+    btnSaveApifyToken?.addEventListener('click', saveApifyToken);
+    apifyTokenInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveApifyToken();
+      }
+    });
+
+    btnClearApifyToken?.addEventListener('click', () => {
+      if (btnClearApifyToken) btnClearApifyToken.disabled = true;
+      chrome.runtime.sendMessage({ action: 'clear_apify_token' }, (res) => {
+        if (chrome.runtime.lastError) return;
+        if (apifyTokenInput) apifyTokenInput.value = '';
+        applyTokenStatusUi(res || { configured: false });
+      });
+    });
   });
 })();

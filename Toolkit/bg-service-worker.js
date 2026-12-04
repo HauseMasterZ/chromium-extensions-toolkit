@@ -415,6 +415,561 @@ async function closeOffscreenDocument() {
   } catch {}
 }
 
+// ============================================================================
+// Caller Lookup Orchestrator (Apify: phone_expert Truecaller -> neuralverge)
+// ============================================================================
+const APIFY_API_BASE = 'https://api.apify.com/v2';
+const APIFY_ACTOR_PHONE_EXPERT = 'phone_expert~reverse-phone-lookup-truecaller-scraper';
+const APIFY_ACTOR_NEURALVERGE = 'neuralverge~neuralverge-phone-enrichment';
+const PHONE_LOOKUP_WAIT_SECONDS = 60;
+
+let phoneLookupSeq = 0;
+let phonePopupUpdateSeq = 0;
+let activePhoneLookup = null;
+let latestPhonePopupPayload = null;
+let fallbackLookupWindowId = null;
+let fallbackLookupTabId = null;
+let fallbackLookupCreatingPromise = null;
+
+if (chrome.windows && chrome.windows.onRemoved) {
+  chrome.windows.onRemoved.addListener((windowId) => {
+    if (windowId === fallbackLookupWindowId) {
+      fallbackLookupWindowId = null;
+      fallbackLookupTabId = null;
+    }
+  });
+}
+
+function formatLookupPhoneQuery(rawInput) {
+  let s = String(rawInput || '').trim();
+  if (!s) return '';
+  s = s.replace(/^t\s+/i, '').trim();
+  const hasPlus = s.startsWith('+');
+  const digits = s.replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (!hasPlus && /^0\d{10}$/.test(digits)) {
+    return '+91' + digits.slice(1);
+  }
+  if (!hasPlus && /^\d{10}$/.test(digits)) {
+    return '+91' + digits;
+  }
+  if (digits.length < 7 || digits.length > 15 || digits[0] === '0') {
+    return '';
+  }
+  return '+' + digits;
+}
+
+async function getApifyToken() {
+  const res = await chrome.storage.local.get({ apifyApiToken: '' });
+  return typeof res.apifyApiToken === 'string' ? res.apifyApiToken.trim() : '';
+}
+
+function getTokenSummary(token) {
+  const t = typeof token === 'string' ? token.trim() : '';
+  return {
+    configured: Boolean(t),
+    suffix: t.length >= 4 ? t.slice(-4) : ''
+  };
+}
+
+function sendPhoneLookupMessageToTab(tabId, payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, {
+        action: 'phone_lookup_popup_update',
+        payload
+      }, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(resp || null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function presentFallbackLookupWindow(payload) {
+  latestPhonePopupPayload = payload;
+  if (fallbackLookupTabId != null) {
+    const ack = await sendPhoneLookupMessageToTab(fallbackLookupTabId, payload);
+    if (ack && ack.shown) return;
+    const existingTab = await chrome.tabs.get(fallbackLookupTabId).catch(() => null);
+    if (existingTab) {
+      if (existingTab.windowId != null) {
+        chrome.windows.update(existingTab.windowId, { focused: true }).catch(() => {});
+      }
+      return;
+    }
+    fallbackLookupWindowId = null;
+    fallbackLookupTabId = null;
+  }
+
+  if (fallbackLookupCreatingPromise) {
+    await fallbackLookupCreatingPromise;
+    if (fallbackLookupTabId != null && latestPhonePopupPayload) {
+      await sendPhoneLookupMessageToTab(fallbackLookupTabId, latestPhonePopupPayload);
+    }
+    return;
+  }
+
+  fallbackLookupCreatingPromise = (async () => {
+    try {
+      const win = await chrome.windows.create({
+        url: chrome.runtime.getURL('phone-lookup-window.html'),
+        type: 'popup',
+        focused: true
+      });
+      fallbackLookupWindowId = win?.id ?? null;
+      fallbackLookupTabId = win?.tabs?.[0]?.id ?? null;
+      if (fallbackLookupTabId != null && latestPhonePopupPayload) {
+        await sendPhoneLookupMessageToTab(fallbackLookupTabId, latestPhonePopupPayload);
+      }
+    } catch (err) {
+      console.warn('Unified Toolkit: failed to open fallback lookup popup window:', err);
+    } finally {
+      fallbackLookupCreatingPromise = null;
+    }
+  })();
+
+  await fallbackLookupCreatingPromise;
+}
+
+async function presentPhoneLookupPopup(targetTabId, payload) {
+  const stamped = { ...payload, seq: ++phonePopupUpdateSeq };
+  latestPhonePopupPayload = stamped;
+
+  let tabId = targetTabId;
+  if (tabId == null) {
+    const activeTab = await getActiveTab();
+    tabId = activeTab?.id ?? null;
+  }
+  if (tabId == null) {
+    await presentFallbackLookupWindow(stamped);
+    return;
+  }
+
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const rawUrl = tab?.url || tab?.pendingUrl || '';
+    const isOurExtensionTab = rawUrl.startsWith(chrome.runtime.getURL(''));
+    const isCustomNewTab = rawUrl === 'chrome://newtab/' || rawUrl === 'helium://newtab/' || rawUrl === 'about:newtab' || rawUrl.includes('newtab-page.html');
+    const isWebPage = /^https?:\/\//i.test(rawUrl);
+
+    if (!isOurExtensionTab && !isCustomNewTab && !isWebPage) {
+      await presentFallbackLookupWindow(stamped);
+      return;
+    }
+
+    if (isWebPage) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ['phone-lookup-popup.js']
+        });
+      } catch (injectErr) {
+        console.warn('Unified Toolkit: cannot inject lookup popup script, opening fallback window:', injectErr);
+        await presentFallbackLookupWindow(stamped);
+        return;
+      }
+    }
+
+    const ack = await sendPhoneLookupMessageToTab(tabId, stamped);
+    if (ack && ack.shown) {
+      if (fallbackLookupWindowId != null && tabId !== fallbackLookupTabId) {
+        chrome.windows.remove(fallbackLookupWindowId).catch(() => {});
+        fallbackLookupWindowId = null;
+        fallbackLookupTabId = null;
+      }
+      return;
+    }
+
+    await presentFallbackLookupWindow(stamped);
+  } catch (err) {
+    console.warn('Unified Toolkit: lookup popup presentation error:', err);
+    await presentFallbackLookupWindow(stamped);
+  }
+}
+
+function abortActivePhoneLookup(targetJobId = 0) {
+  if (!activePhoneLookup) return;
+  if (targetJobId && activePhoneLookup.jobId !== targetJobId) return;
+  const current = activePhoneLookup;
+  activePhoneLookup = null;
+  try {
+    current.controller.abort();
+  } catch {}
+}
+
+function extractApifyHttpError(status, bodyText) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {}
+  const msg = (parsed?.error?.message || parsed?.message || bodyText || '').trim();
+  const full = msg ? `HTTP ${status}: ${msg}` : `HTTP ${status}`;
+  const fatalAuthOrQuota = status === 401 || status === 402 || (status === 403 && /monthly usage|usage limit|credit|token|disabled/i.test(full));
+  return { error: full, fatalAuthOrQuota };
+}
+
+async function runApifyActor(actorId, inputPayload, token, signal) {
+  const startedAt = Date.now();
+  const runRes = await fetch(
+    `${APIFY_API_BASE}/acts/${actorId}/runs?waitForFinish=${PHONE_LOOKUP_WAIT_SECONDS}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(inputPayload),
+      signal
+    }
+  );
+
+  const runText = await runRes.text();
+  if (!runRes.ok) {
+    const errInfo = extractApifyHttpError(runRes.status, runText);
+    return { ok: false, httpStatus: runRes.status, elapsedMs: Date.now() - startedAt, ...errInfo };
+  }
+
+  let runJson = null;
+  try {
+    runJson = JSON.parse(runText);
+  } catch {
+    return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Invalid JSON response from Apify.' };
+  }
+
+  const run = runJson?.data;
+  if (!run) {
+    return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Empty Apify run metadata.' };
+  }
+
+  if (run.status === 'RUNNING' || run.status === 'READY') {
+    fetch(`${APIFY_API_BASE}/actor-runs/${encodeURIComponent(run.id)}/abort`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    }).catch(() => {});
+    return {
+      ok: false,
+      timedOut: true,
+      elapsedMs: Date.now() - startedAt,
+      error: `Timed out after ${PHONE_LOOKUP_WAIT_SECONDS}s (${run.status}).`
+    };
+  }
+
+  if (run.status !== 'SUCCEEDED') {
+    return {
+      ok: false,
+      elapsedMs: Date.now() - startedAt,
+      error: run.statusMessage || `Actor run ${run.status || 'FAILED'}.`
+    };
+  }
+
+  if (!run.defaultDatasetId) {
+    return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Apify run returned no dataset ID.' };
+  }
+
+  const itemsRes = await fetch(
+    `${APIFY_API_BASE}/datasets/${encodeURIComponent(run.defaultDatasetId)}/items`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      signal
+    }
+  );
+  const itemsText = await itemsRes.text();
+  if (!itemsRes.ok) {
+    const errInfo = extractApifyHttpError(itemsRes.status, itemsText);
+    return { ok: false, httpStatus: itemsRes.status, elapsedMs: Date.now() - startedAt, ...errInfo };
+  }
+
+  let items = [];
+  try {
+    const parsedItems = JSON.parse(itemsText);
+    items = Array.isArray(parsedItems) ? parsedItems : [];
+  } catch {
+    return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Invalid dataset JSON from Apify.' };
+  }
+
+  return { ok: true, items, elapsedMs: Date.now() - startedAt };
+}
+
+function formatPhoneExpertOutcome(item) {
+  if (!item || typeof item !== 'object') {
+    return { matched: false, reason: 'Truecaller returned no dataset item.' };
+  }
+  if (item.status && item.status !== 'succeeded') {
+    const reason = item.status === 'skipped'
+      ? 'Truecaller skipped (1/hr free plan limit or max charge reached)'
+      : `Truecaller status: ${item.status}${item.error ? ` (${item.error})` : ''}`;
+    return { matched: false, reason };
+  }
+
+  const entry = Array.isArray(item.result) && item.result.length > 0 && item.result[0] ? item.result[0] : {};
+  const primaryName = (item.name || entry.name || '').trim();
+  const phoneMeta = Array.isArray(entry.phones) && entry.phones[0] ? entry.phones[0] : null;
+  const addrMeta = Array.isArray(entry.addresses) && entry.addresses[0] ? entry.addresses[0] : null;
+  const internetAddrs = Array.isArray(entry.internetAddresses) ? entry.internetAddresses : [];
+  const tags = Array.isArray(entry.tags) ? entry.tags.filter(Boolean) : [];
+
+  if (!item.found && !primaryName && !phoneMeta?.carrier && internetAddrs.length === 0) {
+    return { matched: false, reason: 'No Truecaller record found' };
+  }
+
+  const lines = [];
+  if (primaryName) lines.push(`Name: ${primaryName}`);
+  if (phoneMeta?.carrier || phoneMeta?.numberType) {
+    const parts = [phoneMeta.carrier, phoneMeta.numberType].filter(Boolean);
+    lines.push(`Carrier: ${parts.join(' | ')}`);
+  }
+  if (addrMeta) {
+    const locParts = [];
+    for (const part of [addrMeta.city, addrMeta.area, addrMeta.address, addrMeta.countryCode]) {
+      const clean = typeof part === 'string' ? part.trim() : '';
+      if (clean && !locParts.includes(clean)) locParts.push(clean);
+    }
+    if (locParts.length > 0) lines.push(`Location: ${locParts.join(', ')}`);
+  }
+  if (internetAddrs.length > 0) {
+    const formatted = internetAddrs
+      .filter(a => a && a.id)
+      .map(a => a.service ? `${a.service}: ${a.id}` : a.id);
+    if (formatted.length > 0) lines.push(`Linked: ${formatted.join(', ')}`);
+  }
+  if (tags.length > 0) lines.push(`Tags: ${tags.join(', ')}`);
+  if (entry.about) lines.push(`About: ${entry.about}`);
+  if (entry.gender && entry.gender !== 'UNKNOWN') lines.push(`Gender: ${entry.gender}`);
+  if (entry.isFraud || (typeof phoneMeta?.spamScore === 'number' && phoneMeta.spamScore > 0)) {
+    const spamInfo = [
+      entry.isFraud ? 'Fraud flagged' : null,
+      typeof phoneMeta?.spamScore === 'number' ? `Spam score ${phoneMeta.spamScore}` : null,
+      phoneMeta?.spamType || null
+    ].filter(Boolean);
+    lines.push(`Spam: ${spamInfo.join(' | ')}`);
+  }
+  if (typeof entry.score === 'number') {
+    lines.push(`Confidence: ${entry.score}`);
+  }
+  lines.push(`Source: ${item.cached ? 'Truecaller (cached)' : 'Truecaller (live)'}`);
+
+  return { matched: lines.length > 1 || Boolean(primaryName), text: lines.join('\n') };
+}
+
+function formatNeuralvergeOutcome(item, failoverReason) {
+  if (!item || typeof item !== 'object' || item.found === false) {
+    const msg = item?.message ? `NeuralVerge: ${item.message}` : 'NeuralVerge found no match.';
+    return {
+      matched: false,
+      error: failoverReason ? `${failoverReason}. ${msg}` : msg
+    };
+  }
+
+  const lines = [];
+  if (failoverReason) {
+    lines.push(`[Failover: ${failoverReason}]`);
+  }
+
+  const names = Array.isArray(item.full_names) ? item.full_names.filter(Boolean) : [];
+  if (names.length > 0) lines.push(`Name: ${names.join(' / ')}`);
+
+  if (item.company || item.position) {
+    const work = item.position && item.company
+      ? `${item.position} at ${item.company}`
+      : (item.company || item.position);
+    lines.push(`Work: ${work}`);
+  }
+  if (item.operator) lines.push(`Operator: ${item.operator}`);
+
+  const locs = Array.isArray(item.locations) ? item.locations : [];
+  if (locs.length > 0) {
+    const locStrings = locs
+      .map(l => [l?.city, l?.state, l?.country].filter(Boolean).join(', '))
+      .filter(Boolean);
+    if (locStrings.length > 0) lines.push(`Location: ${locStrings.join(' | ')}`);
+  }
+
+  const emails = Array.isArray(item.emails) ? item.emails.filter(Boolean) : [];
+  if (emails.length > 0) lines.push(`Emails: ${emails.join(', ')}`);
+
+  const socials = [
+    item.linkedin_profile ? `LinkedIn: ${item.linkedin_profile}` : '',
+    item.x_profile ? `X: ${item.x_profile}` : '',
+    item.telegram_username ? `Telegram: @${String(item.telegram_username).replace(/^@/, '')}` : ''
+  ].filter(Boolean);
+  if (socials.length > 0) lines.push(...socials);
+
+  if (item.gender) lines.push(`Gender: ${item.gender}`);
+  if (item.date_of_birth) lines.push(`DOB: ${item.date_of_birth}`);
+
+  const hasIdentity = names.length > 0 || Boolean(item.company) || Boolean(item.operator) || emails.length > 0 || socials.length > 0 || locs.length > 0;
+  if (!hasIdentity) {
+    return {
+      matched: false,
+      error: failoverReason ? `${failoverReason}. NeuralVerge found no caller details.` : 'NeuralVerge found no caller details.'
+    };
+  }
+
+  lines.push('Source: NeuralVerge');
+  return { matched: true, text: lines.join('\n') };
+}
+
+async function startPhoneLookup(rawQuery, targetTabId) {
+  const jobId = ++phoneLookupSeq;
+  const e164 = formatLookupPhoneQuery(rawQuery);
+  if (!e164) {
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: String(rawQuery || '').trim() || 'Invalid',
+      status: 'error',
+      meta: 'Invalid input | Esc to close',
+      error: 'Enter a valid phone number after t (e.g. t 9876543210 or t +12025550100).'
+    });
+    return;
+  }
+
+  const token = await getApifyToken();
+  if (!token) {
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: e164,
+      status: 'error',
+      meta: 'Setup needed | Esc to close',
+      error: 'Apify API token not configured. Open the Unified Toolkit popup and save your Apify token under Caller Lookup (t).'
+    });
+    return;
+  }
+
+  abortActivePhoneLookup();
+  const controller = new AbortController();
+  activePhoneLookup = { jobId, controller };
+
+  const isStale = () => controller.signal.aborted || activePhoneLookup?.jobId !== jobId;
+
+  await presentPhoneLookupPopup(targetTabId, {
+    jobId,
+    phone: e164,
+    status: 'loading',
+    meta: 'Truecaller (Apify) | Esc to cancel',
+    text: 'Querying Truecaller via Apify...'
+  });
+
+  try {
+    const tcRun = await runApifyActor(
+      APIFY_ACTOR_PHONE_EXPERT,
+      { phoneNumbers: [e164], maxWaitSeconds: PHONE_LOOKUP_WAIT_SECONDS },
+      token,
+      controller.signal
+    );
+    if (isStale()) return;
+
+    let failoverReason = '';
+    if (tcRun.ok) {
+      const outcome = formatPhoneExpertOutcome(tcRun.items[0]);
+      if (outcome.matched) {
+        const sec = (tcRun.elapsedMs / 1000).toFixed(1);
+        await presentPhoneLookupPopup(targetTabId, {
+          jobId,
+          phone: e164,
+          status: 'success',
+          meta: `Truecaller | ${sec}s | Esc to close`,
+          text: outcome.text
+        });
+        return;
+      }
+      failoverReason = outcome.reason;
+    } else {
+      if (tcRun.fatalAuthOrQuota) {
+        await presentPhoneLookupPopup(targetTabId, {
+          jobId,
+          phone: e164,
+          status: 'error',
+          meta: 'Apify error | Esc to close',
+          error: `Truecaller lookup failed (${tcRun.error}).`
+        });
+        return;
+      }
+      failoverReason = tcRun.error;
+    }
+
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: e164,
+      status: 'loading',
+      meta: 'Failover: NeuralVerge | Esc to cancel',
+      text: `${failoverReason}. Checking NeuralVerge fallback...`
+    });
+    if (isStale()) return;
+
+    const nvRun = await runApifyActor(
+      APIFY_ACTOR_NEURALVERGE,
+      { phone: e164 },
+      token,
+      controller.signal
+    );
+    if (isStale()) return;
+
+    if (!nvRun.ok) {
+      await presentPhoneLookupPopup(targetTabId, {
+        jobId,
+        phone: e164,
+        status: 'error',
+        meta: 'Failed | Esc to close',
+        error: `${failoverReason}\nNeuralVerge failed: ${nvRun.error}`
+      });
+      return;
+    }
+
+    const nvOutcome = formatNeuralvergeOutcome(nvRun.items[0], failoverReason);
+    if (!nvOutcome.matched) {
+      await presentPhoneLookupPopup(targetTabId, {
+        jobId,
+        phone: e164,
+        status: 'error',
+        meta: 'No match | Esc to close',
+        error: nvOutcome.error
+      });
+      return;
+    }
+
+    const sec = (nvRun.elapsedMs / 1000).toFixed(1);
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: e164,
+      status: 'success',
+      meta: `NeuralVerge | ${sec}s | Esc to close`,
+      text: nvOutcome.text
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError' || isStale()) return;
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: e164,
+      status: 'error',
+      meta: 'Network error | Esc to close',
+      error: err?.message || 'Lookup request failed.'
+    });
+  } finally {
+    if (activePhoneLookup?.jobId === jobId) {
+      activePhoneLookup = null;
+    }
+  }
+}
+
+if (chrome.omnibox) {
+  try {
+    chrome.omnibox.setDefaultSuggestion({
+      description: 'Caller Lookup via Apify (Truecaller + NeuralVerge)'
+    });
+  } catch {}
+  chrome.omnibox.onInputEntered.addListener(async (text) => {
+    const activeTab = await getActiveTab();
+    startPhoneLookup(text, activeTab?.id ?? null);
+  });
+}
+
 function resolvePasteUrl(input) {
   if (!input) return null;
   const str = input.trim();
@@ -1440,6 +1995,50 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       stopNativeTelemetry();
       sendResponse({ success: true });
       break;
+    case 'phone_lookup_start':
+      startPhoneLookup(msg.rawQuery, sender?.tab?.id ?? null);
+      sendResponse({ ok: true });
+      return false;
+    case 'phone_lookup_abort':
+      abortActivePhoneLookup(Number(msg.jobId || 0));
+      sendResponse({ ok: true });
+      return false;
+    case 'phone_lookup_get_latest':
+      sendResponse({ payload: latestPhonePopupPayload });
+      return false;
+    case 'get_apify_token_status':
+      getApifyToken()
+        .then(token => {
+          try { sendResponse(getTokenSummary(token)); } catch {}
+        })
+        .catch(() => {
+          try { sendResponse({ configured: false, suffix: '' }); } catch {}
+        });
+      return true;
+    case 'set_apify_token': {
+      const nextToken = typeof msg.token === 'string' ? msg.token.trim() : '';
+      if (!nextToken) {
+        sendResponse({ ok: false, error: 'Token cannot be empty.' });
+        return false;
+      }
+      chrome.storage.local.set({ apifyApiToken: nextToken })
+        .then(() => {
+          try { sendResponse({ ok: true, ...getTokenSummary(nextToken) }); } catch {}
+        })
+        .catch(err => {
+          try { sendResponse({ ok: false, error: err?.message || 'Storage write failed.' }); } catch {}
+        });
+      return true;
+    }
+    case 'clear_apify_token':
+      chrome.storage.local.remove('apifyApiToken')
+        .then(() => {
+          try { sendResponse({ ok: true, configured: false, suffix: '' }); } catch {}
+        })
+        .catch(() => {
+          try { sendResponse({ ok: false, configured: false, suffix: '' }); } catch {}
+        });
+      return true;
   }
 });
 
