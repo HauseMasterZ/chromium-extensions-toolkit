@@ -361,81 +361,6 @@
             font-weight: 500;
             user-select: none;
         }
-
-        /* Caller Lookup Token Card */
-        .token-status {
-            font-size: 10.5px;
-            text-transform: none;
-            letter-spacing: normal;
-            color: var(--text-secondary);
-            font-weight: 500;
-        }
-
-        .token-status.ok {
-            color: #30d158;
-        }
-
-        .token-row {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-        }
-
-        .token-input {
-            flex: 1;
-            min-width: 0;
-            background: var(--toggle-bg);
-            border: 1px solid var(--border-color);
-            border-radius: 6px;
-            padding: 6px 8px;
-            color: var(--text-main);
-            font-size: 11.5px;
-            outline: none;
-            transition: border-color 0.2s, background-color 0.2s;
-        }
-
-        .token-input:focus {
-            border-color: var(--accent-color);
-            background: #252528;
-        }
-
-        .token-input::placeholder {
-            color: var(--text-secondary);
-            opacity: 0.7;
-        }
-
-        .token-btn {
-            background: var(--toggle-bg);
-            border: 1px solid var(--border-color);
-            color: var(--text-main);
-            border-radius: 6px;
-            padding: 6px 9px;
-            font-size: 11px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: background-color 0.2s, border-color 0.2s, opacity 0.2s;
-            flex-shrink: 0;
-        }
-
-        .token-btn:hover:not(:disabled) {
-            background: #48484a;
-        }
-
-        .token-btn.primary {
-            background: var(--accent-color);
-            border-color: var(--accent-color);
-            color: #ffffff;
-        }
-
-        .token-btn.primary:hover:not(:disabled) {
-            background: var(--accent-hover);
-            border-color: var(--accent-hover);
-        }
-
-        .token-btn:disabled {
-            opacity: 0.45;
-            cursor: default;
-        }
     </style>
 </head>
 <body>
@@ -540,20 +465,6 @@
         </div>
         <div class="card" id="displaysContainer" style="gap: 10px; padding: 12px 14px;">
             <div style="font-size: 11.5px; color: var(--text-secondary);">Detecting displays...</div>
-        </div>
-    </div>
-
-    <div>
-        <div class="section-header">
-            <span>Caller Lookup (t)</span>
-            <span id="apifyTokenStatus" class="token-status">Checking...</span>
-        </div>
-        <div class="card" style="gap: 8px; padding: 12px 14px;">
-            <div class="token-row">
-                <input type="password" id="apifyTokenInput" class="token-input" placeholder="apify_api_..." autocomplete="off" spellcheck="false">
-                <button type="button" id="btnSaveApifyToken" class="token-btn primary">Save</button>
-                <button type="button" id="btnClearApifyToken" class="token-btn" disabled>Clear</button>
-            </div>
         </div>
     </div>
 

@@ -831,13 +831,17 @@ async function startPhoneLookup(rawQuery, targetTabId) {
   }
 
   const token = await getApifyToken();
+  const tokenSummary = getTokenSummary(token);
   if (!token) {
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
       phone: e164,
-      status: 'error',
-      meta: 'Setup needed | Esc to close',
-      error: 'Apify API token not configured. Open the Unified Toolkit popup and save your Apify token under Caller Lookup (t).'
+      status: 'setup',
+      needsSetup: true,
+      tokenConfigured: false,
+      tokenSuffix: '',
+      meta: 'Token required | Esc to close',
+      error: 'Paste your Apify API token below (from console.apify.com > Settings > API & Integrations).'
     });
     return;
   }
@@ -852,6 +856,8 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     jobId,
     phone: e164,
     status: 'loading',
+    tokenConfigured: tokenSummary.configured,
+    tokenSuffix: tokenSummary.suffix,
     meta: 'Truecaller (Apify) | Esc to cancel',
     text: 'Querying Truecaller via Apify...'
   });
@@ -874,6 +880,8 @@ async function startPhoneLookup(rawQuery, targetTabId) {
           jobId,
           phone: e164,
           status: 'success',
+          tokenConfigured: tokenSummary.configured,
+          tokenSuffix: tokenSummary.suffix,
           meta: `Truecaller | ${sec}s | Esc to close`,
           text: outcome.text
         });
@@ -886,6 +894,9 @@ async function startPhoneLookup(rawQuery, targetTabId) {
           jobId,
           phone: e164,
           status: 'error',
+          needsSetup: tcRun.httpStatus === 401,
+          tokenConfigured: tokenSummary.configured,
+          tokenSuffix: tokenSummary.suffix,
           meta: 'Apify error | Esc to close',
           error: `Truecaller lookup failed (${tcRun.error}).`
         });
@@ -898,6 +909,8 @@ async function startPhoneLookup(rawQuery, targetTabId) {
       jobId,
       phone: e164,
       status: 'loading',
+      tokenConfigured: tokenSummary.configured,
+      tokenSuffix: tokenSummary.suffix,
       meta: 'Failover: NeuralVerge | Esc to cancel',
       text: `${failoverReason}. Checking NeuralVerge fallback...`
     });
@@ -916,6 +929,9 @@ async function startPhoneLookup(rawQuery, targetTabId) {
         jobId,
         phone: e164,
         status: 'error',
+        needsSetup: nvRun.httpStatus === 401,
+        tokenConfigured: tokenSummary.configured,
+        tokenSuffix: tokenSummary.suffix,
         meta: 'Failed | Esc to close',
         error: `${failoverReason}\nNeuralVerge failed: ${nvRun.error}`
       });
@@ -928,6 +944,8 @@ async function startPhoneLookup(rawQuery, targetTabId) {
         jobId,
         phone: e164,
         status: 'error',
+        tokenConfigured: tokenSummary.configured,
+        tokenSuffix: tokenSummary.suffix,
         meta: 'No match | Esc to close',
         error: nvOutcome.error
       });
@@ -939,6 +957,8 @@ async function startPhoneLookup(rawQuery, targetTabId) {
       jobId,
       phone: e164,
       status: 'success',
+      tokenConfigured: tokenSummary.configured,
+      tokenSuffix: tokenSummary.suffix,
       meta: `NeuralVerge | ${sec}s | Esc to close`,
       text: nvOutcome.text
     });
