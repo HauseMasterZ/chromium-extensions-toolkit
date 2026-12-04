@@ -18,9 +18,6 @@
     "contextMenus",
     "nativeMessaging"
   ],
-  "omnibox": {
-    "keyword": "t"
-  },
   "host_permissions": [
     "<all_urls>",
     "https://suggestqueries.google.com/*"

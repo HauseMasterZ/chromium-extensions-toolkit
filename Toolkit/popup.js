@@ -8,8 +8,6 @@
     const toggleCustomSeek = document.getElementById('toggleCustomSeek');
     const toggleDefaultZoom = document.getElementById('toggleDefaultZoom');
     const displaysContainer = document.getElementById('displaysContainer');
-    const btnTgSetup = document.getElementById('btnTgSetup');
-    const tgSetupSummary = document.getElementById('tgSetupSummary');
 
     const storageDefaults = {
       featureAutoCopy: true,
@@ -20,10 +18,7 @@
       featurePasteGo: true,
       featureDefaultZoom: true,
       cachedDisplays: [],
-      displaysZoomConfig: {},
-      tgMtprotoApiId: 0,
-      tgMtprotoApiHash: '',
-      tgMtprotoAccount: null
+      displaysZoomConfig: {}
     };
 
     // Parallelize tab resolution, local storage rehydration, and session telemetry
@@ -598,33 +593,6 @@
         }
       });
     }
-
-    if (tgSetupSummary) {
-      const hasApiCreds = Boolean(storageRes.tgMtprotoApiId && storageRes.tgMtprotoApiHash);
-      const acct = storageRes.tgMtprotoAccount;
-      if (hasApiCreds && acct) {
-        const handle = acct.username ? ` (@${acct.username})` : '';
-        tgSetupSummary.textContent = `MTProto: ${acct.displayName || 'Connected'}${handle}`;
-        tgSetupSummary.style.color = '#34d399';
-        if (btnTgSetup) btnTgSetup.textContent = 'Manage';
-      } else if (hasApiCreds) {
-        tgSetupSummary.textContent = 'API saved - Link Telegram account';
-        tgSetupSummary.style.color = '#fbbf24';
-        if (btnTgSetup) btnTgSetup.textContent = 'Link Account';
-      } else {
-        tgSetupSummary.textContent = 'MTProto not configured';
-        tgSetupSummary.style.color = 'var(--text-secondary)';
-        if (btnTgSetup) btnTgSetup.textContent = 'Setup';
-      }
-    }
-
-    btnTgSetup?.addEventListener('click', () => {
-      chrome.runtime.sendMessage({ action: 'open_tg_setup' }, () => {
-        if (chrome.runtime.lastError) {
-          chrome.tabs.create({ url: chrome.runtime.getURL('tg-setup.html') });
-        }
-      });
-    });
 
     btnEditShortcuts?.addEventListener('click', () => {
       chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
