@@ -768,10 +768,6 @@ function formatNeuralvergeOutcome(item, failoverReason) {
   }
 
   const lines = [];
-  if (failoverReason) {
-    lines.push(`[Failover: ${failoverReason}]`);
-  }
-
   const names = Array.isArray(item.full_names) ? item.full_names.filter(Boolean) : [];
   if (names.length > 0) lines.push(`Name: ${names.join(' / ')}`);
 
@@ -955,13 +951,16 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     }
 
     const sec = (nvRun.elapsedMs / 1000).toFixed(1);
+    const metaLabel = /1\/hr/i.test(failoverReason)
+      ? `NeuralVerge (Truecaller 1/hr cap) | ${sec}s | Esc to close`
+      : `NeuralVerge | ${sec}s | Esc to close`;
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
       phone: e164,
       status: 'success',
       tokenConfigured: tokenSummary.configured,
       tokenSuffix: tokenSummary.suffix,
-      meta: `NeuralVerge | ${sec}s | Esc to close`,
+      meta: metaLabel,
       text: nvOutcome.text
     });
   } catch (err) {

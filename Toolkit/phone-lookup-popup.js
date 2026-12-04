@@ -82,7 +82,7 @@
 
     const host = document.createElement('div');
     host.id = HOST_ID;
-    host.style.cssText = 'all: initial; position: fixed; top: 18px; right: 18px; z-index: 2147483647; pointer-events: auto;';
+    host.style.cssText = 'all: initial; position: fixed; top: 18px; right: 18px; z-index: 2147483647; pointer-events: auto; font-family: Arial, sans-serif;';
 
     const shadow = host.attachShadow({ mode: 'open' });
     shadow.innerHTML = `
@@ -91,11 +91,9 @@
           all: initial;
           font-family: Arial, sans-serif;
         }
-        * {
+        .card, .card * {
           box-sizing: border-box;
-        }
-        button, input {
-          font-family: inherit;
+          font-family: Arial, sans-serif;
         }
         .card {
           width: 360px;
