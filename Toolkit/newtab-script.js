@@ -1735,7 +1735,7 @@ async function sendAtkFarDistanceCommand(device, targetVal) {
         );
         return true;
     } catch (err) {
-        console.warn('[CToolkit] SetFarDistance cmd 0x16 failed:', err);
+        console.debug('[CToolkit] SetFarDistance cmd 0x16 timeout/error:', err);
         return false;
     }
 }
@@ -1788,7 +1788,7 @@ function scheduleAtkFarDistanceRetry(targetVal, attempt, syncGen) {
                 }
             }
         } catch (err) {
-            console.warn('[CToolkit] SetFarDistance retry failed:', err);
+            console.debug('[CToolkit] SetFarDistance retry attempt failed:', err);
         } finally {
             if (pairedAtkDevice && pairedAtkDevice.opened) {
                 try { await pairedAtkDevice.close(); } catch {}
@@ -2285,14 +2285,10 @@ async function switchAtkConfig(targetConfig) {
         try {
             await sendAtkHidCommand(pairedAtkDevice, ATK_CMD_SET_CONFIG, 0, 1, [finalTarget], 400);
         } catch (err) {
-            console.warn('[CToolkit] SetCurrentConfig cmd 15 sent:', err);
+            console.debug('[CToolkit] SetCurrentConfig cmd 15 timeout/error:', err);
         }
 
-        // Immediately enforce FarDistanceMode (cmd: 0x16, addr: 0, len: 10, payload: [targetFar])
-        // Only Cfg 2 (index 1) enables Long Range; all other configs preemptively disable it.
-        const farWriteOk = await sendAtkFarDistanceCommand(pairedAtkDevice, targetFar);
-
-        // Synchronous read-back verification (cmd: 14 / 0x0E)
+        // Synchronous read-back verification (cmd: 14 / 0x0E) lets profile/rate switch settle before cmd 0x16
         try {
             const cfgResp = await sendAtkHidCommand(pairedAtkDevice, ATK_CMD_GET_CONFIG, 0, 0, null, 250);
             if (cfgResp && cfgResp.byteLength >= 6) {
@@ -2304,15 +2300,14 @@ async function switchAtkConfig(targetConfig) {
             mouseState.config = finalTarget;
         }
 
-        // Verify applied FarDistanceMode (cmd: 0x17)
+        // Enforce FarDistanceMode (cmd: 0x16, addr: 0, len: 10) for switched config & verify via cmd 0x17
         const expectedFarAfterSwitch = getExpectedAtkFarDistance(mouseState.config);
-        const farActual = await readAtkFarDistance(pairedAtkDevice);
-        if (farActual !== null) {
-            mouseState.farDistance = farActual === 1;
-            farVerified = farActual === expectedFarAfterSwitch;
-        } else {
-            farVerified = farWriteOk;
+        mouseState.farDistance = expectedFarAfterSwitch === 1;
+        const farWriteRes = await writeAtkFarDistanceOnce(pairedAtkDevice, expectedFarAfterSwitch);
+        if (farWriteRes.actual !== null) {
+            mouseState.farDistance = farWriteRes.actual === 1;
         }
+        farVerified = farWriteRes.ok;
 
         // Refresh polling rate, stage & DPI for the newly switched profile (cmd: 8)
         let activeStage = 0;
@@ -2345,7 +2340,7 @@ async function switchAtkConfig(targetConfig) {
         lastMouseQueryTime = Date.now();
         try { localStorage.setItem('atkMouseConfig', String(mouseState.config)); } catch {}
     } catch (e) {
-        console.warn('[CToolkit] Failed to switch mouse config:', e);
+        console.debug('[CToolkit] Failed to switch mouse config:', e);
         mouseState.config = finalTarget;
         farVerified = false;
     } finally {
@@ -2409,7 +2404,7 @@ async function toggleAtkFarDistance() {
         mouseState.isPaired = true;
         lastMouseQueryTime = Date.now();
     } catch (err) {
-        console.warn('[CToolkit] Failed to toggle Long Range mode:', err);
+        console.debug('[CToolkit] Failed to toggle Long Range mode:', err);
     } finally {
         if (pairedAtkDevice && pairedAtkDevice.opened) {
             try { await pairedAtkDevice.close(); } catch {}
