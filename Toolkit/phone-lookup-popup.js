@@ -10,15 +10,26 @@
   let activeSeq = 0;
   let lastResultText = '';
   let lastPhoneText = '';
+  let isCurrentlyLoading = false;
   let tokenPanelOpen = false;
   let tokenConfigured = false;
   let tokenSuffix = '';
   let keydownHandler = null;
+  let outsidePointerHandler = null;
+  let outsideAttachRaf = 0;
 
   function removePopup() {
+    if (outsideAttachRaf) {
+      cancelAnimationFrame(outsideAttachRaf);
+      outsideAttachRaf = 0;
+    }
     if (keydownHandler) {
       document.removeEventListener('keydown', keydownHandler, true);
       keydownHandler = null;
+    }
+    if (outsidePointerHandler) {
+      document.removeEventListener('pointerdown', outsidePointerHandler, true);
+      outsidePointerHandler = null;
     }
     if (currentHost && currentHost.isConnected) {
       currentHost.remove();
@@ -27,37 +38,38 @@
     if (orphan) orphan.remove();
     currentHost = null;
     currentShadow = null;
+    isCurrentlyLoading = false;
     tokenPanelOpen = false;
   }
 
-  function refreshTokenSection(shadow) {
+  function refreshTokenSection(shadow, isRetry) {
     const tokenSection = shadow.getElementById('token-section');
     const tokenStatus = shadow.getElementById('token-status');
     const tokenInput = shadow.getElementById('token-input');
     const tokenSaveBtn = shadow.getElementById('token-save-btn');
     const tokenClearBtn = shadow.getElementById('token-clear-btn');
-    const tokenToggleBtn = shadow.getElementById('token-toggle-btn');
 
     if (tokenSection) {
       tokenSection.style.display = tokenPanelOpen ? 'flex' : 'none';
     }
     if (tokenStatus) {
       tokenStatus.textContent = tokenConfigured
-        ? (tokenSuffix ? `Saved (...${tokenSuffix})` : 'Saved')
+        ? (tokenSuffix ? `Current key (...${tokenSuffix}) expired or unauthorized` : 'Current key expired or unauthorized')
         : 'Apify API token not configured';
-      tokenStatus.className = `token-status ${tokenConfigured ? 'ok' : ''}`;
+      tokenStatus.className = 'token-status';
     }
     if (tokenInput) {
-      tokenInput.placeholder = tokenConfigured ? 'Paste new apify_api_... token' : 'apify_api_...';
+      tokenInput.placeholder = tokenConfigured ? 'Paste replacement apify_api_... token' : 'apify_api_...';
     }
     if (tokenSaveBtn) {
-      tokenSaveBtn.textContent = lastPhoneText && /^[\+\d]/.test(lastPhoneText) ? 'Save & Search' : 'Save';
+      if (lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
+        tokenSaveBtn.textContent = isRetry ? 'Save & Retry' : 'Save & Search';
+      } else {
+        tokenSaveBtn.textContent = 'Save';
+      }
     }
     if (tokenClearBtn) {
       tokenClearBtn.style.display = tokenConfigured ? 'inline-block' : 'none';
-    }
-    if (tokenToggleBtn) {
-      tokenToggleBtn.textContent = tokenPanelOpen ? 'Hide Key' : 'Key';
     }
   }
 
@@ -77,10 +89,13 @@
       <style>
         :host {
           all: initial;
-          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          font-family: Arial, sans-serif;
         }
         * {
           box-sizing: border-box;
+        }
+        button, input {
+          font-family: inherit;
         }
         .card {
           width: 360px;
@@ -95,11 +110,6 @@
           overflow: hidden;
           font-size: 13px;
           line-height: 1.45;
-          animation: popIn 0.14s cubic-bezier(0.16, 1, 0.3, 1);
-        }
-        @keyframes popIn {
-          from { opacity: 0; transform: translateY(-6px) scale(0.98); }
-          to { opacity: 1; transform: translateY(0) scale(1); }
         }
         .header {
           display: flex;
@@ -115,27 +125,6 @@
           align-items: center;
           gap: 8px;
           min-width: 0;
-        }
-        .dot {
-          width: 7px;
-          height: 7px;
-          border-radius: 50%;
-          flex-shrink: 0;
-          background: #94a3b8;
-        }
-        .dot.loading {
-          background: #ff3333;
-          animation: pulse 1s ease-in-out infinite;
-        }
-        .dot.success {
-          background: #22c55e;
-        }
-        .dot.error, .dot.setup {
-          background: #ef4444;
-        }
-        @keyframes pulse {
-          0%, 100% { opacity: 1; transform: scale(1); }
-          50% { opacity: 0.4; transform: scale(0.85); }
         }
         .title {
           font-size: 12px;
@@ -197,9 +186,6 @@
         .token-status {
           font-size: 11px;
           color: #94a3b8;
-        }
-        .token-status.ok {
-          color: #4ade80;
         }
         .token-status.err {
           color: #fca5a5;
@@ -281,7 +267,6 @@
       <div class="card" role="dialog" aria-label="Caller Lookup">
         <div class="header">
           <div class="title-wrap">
-            <span class="dot loading" id="dot"></span>
             <span class="title">Caller Lookup</span>
             <span class="phone-pill" id="phone"></span>
           </div>
@@ -299,26 +284,21 @@
         <div class="footer">
           <span class="meta" id="meta">Apify lookup</span>
           <div class="actions">
-            <button type="button" class="btn" id="token-toggle-btn">Key</button>
             <button type="button" class="btn" id="copy-btn" disabled>Copy</button>
           </div>
         </div>
       </div>
     `;
 
-    const dotEl = shadow.getElementById('dot');
     const closeBtn = shadow.getElementById('close-btn');
     const copyBtn = shadow.getElementById('copy-btn');
-    const tokenToggleBtn = shadow.getElementById('token-toggle-btn');
     const tokenInput = shadow.getElementById('token-input');
     const tokenSaveBtn = shadow.getElementById('token-save-btn');
     const tokenClearBtn = shadow.getElementById('token-clear-btn');
     const tokenStatus = shadow.getElementById('token-status');
 
-    const isLoading = () => Boolean(dotEl && dotEl.classList.contains('loading'));
-
     const cancelAndClose = () => {
-      if (isLoading()) {
+      if (isCurrentlyLoading) {
         try {
           chrome.runtime?.sendMessage?.({ action: 'phone_lookup_abort', jobId: activeJobId }, () => {
             if (chrome.runtime.lastError) return;
@@ -329,24 +309,6 @@
     };
 
     closeBtn.addEventListener('click', cancelAndClose);
-
-    tokenToggleBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      tokenPanelOpen = !tokenPanelOpen;
-      refreshTokenSection(shadow);
-      if (tokenPanelOpen) {
-        chrome.runtime?.sendMessage?.({ action: 'get_apify_token_status' }, (res) => {
-          if (chrome.runtime.lastError) return;
-          if (res) {
-            tokenConfigured = Boolean(res.configured);
-            tokenSuffix = typeof res.suffix === 'string' ? res.suffix : '';
-            refreshTokenSection(shadow);
-          }
-          requestAnimationFrame(() => tokenInput?.focus());
-        });
-      }
-    });
 
     const saveToken = () => {
       const raw = (tokenInput?.value || '').trim();
@@ -372,14 +334,12 @@
         tokenConfigured = true;
         tokenSuffix = typeof res.suffix === 'string' ? res.suffix : '';
         if (tokenInput) tokenInput.value = '';
+        tokenPanelOpen = false;
+        refreshTokenSection(shadow, false);
         if (lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
-          tokenPanelOpen = false;
-          refreshTokenSection(shadow);
           chrome.runtime?.sendMessage?.({ action: 'phone_lookup_start', rawQuery: lastPhoneText }, () => {
             if (chrome.runtime.lastError) return;
           });
-        } else {
-          refreshTokenSection(shadow);
         }
       });
     };
@@ -408,7 +368,7 @@
         tokenConfigured = Boolean(res?.configured);
         tokenSuffix = '';
         if (tokenInput) tokenInput.value = '';
-        refreshTokenSection(shadow);
+        refreshTokenSection(shadow, false);
         requestAnimationFrame(() => tokenInput?.focus());
       });
     });
@@ -439,6 +399,20 @@
       }
     };
     document.addEventListener('keydown', keydownHandler, true);
+
+    outsidePointerHandler = (e) => {
+      if (!currentHost || !currentHost.isConnected) return;
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+      if (!path.includes(currentHost)) {
+        cancelAndClose();
+      }
+    };
+    outsideAttachRaf = requestAnimationFrame(() => {
+      outsideAttachRaf = 0;
+      if (outsidePointerHandler) {
+        document.addEventListener('pointerdown', outsidePointerHandler, true);
+      }
+    });
 
     (document.body || document.documentElement).appendChild(host);
     currentHost = host;
@@ -472,7 +446,6 @@
     if (incomingSeq) activeSeq = incomingSeq;
 
     const shadow = ensurePopupMounted();
-    const dot = shadow.getElementById('dot');
     const phoneEl = shadow.getElementById('phone');
     const bodyEl = shadow.getElementById('body');
     const metaEl = shadow.getElementById('meta');
@@ -480,6 +453,7 @@
     const tokenInput = shadow.getElementById('token-input');
 
     const status = payload.status || 'loading';
+    isCurrentlyLoading = status === 'loading';
     lastPhoneText = payload.phone || '';
     phoneEl.textContent = lastPhoneText || 'Lookup';
 
@@ -490,17 +464,17 @@
       tokenSuffix = payload.tokenSuffix;
     }
 
-    dot.className = `dot ${status}`;
     bodyEl.className = `body ${status}`;
     copyBtn.textContent = 'Copy';
 
-    if (status === 'setup' || payload.needsSetup) {
+    const showTokenPrompt = status === 'setup' || Boolean(payload.needsSetup);
+    if (showTokenPrompt) {
       lastResultText = '';
       bodyEl.textContent = payload.error || 'Enter your Apify API token below (Settings > API & Integrations on console.apify.com).';
       metaEl.textContent = payload.meta || 'Token required | Esc to close';
       copyBtn.disabled = true;
       tokenPanelOpen = true;
-      refreshTokenSection(shadow);
+      refreshTokenSection(shadow, status === 'error');
       requestAnimationFrame(() => tokenInput?.focus());
     } else if (status === 'loading') {
       lastResultText = '';
@@ -508,26 +482,29 @@
       metaEl.textContent = payload.meta || 'Apify lookup';
       copyBtn.disabled = true;
       tokenPanelOpen = false;
-      refreshTokenSection(shadow);
+      refreshTokenSection(shadow, false);
     } else if (status === 'success') {
       lastResultText = payload.text || '';
       bodyEl.textContent = lastResultText || 'No result details returned.';
       metaEl.textContent = payload.meta || 'Esc to close';
       copyBtn.disabled = !lastResultText;
       tokenPanelOpen = false;
-      refreshTokenSection(shadow);
+      refreshTokenSection(shadow, false);
     } else {
       lastResultText = '';
       bodyEl.textContent = payload.error || 'Lookup failed.';
       metaEl.textContent = payload.meta || 'Failed | Esc to close';
       copyBtn.disabled = true;
-      refreshTokenSection(shadow);
+      tokenPanelOpen = false;
+      refreshTokenSection(shadow, false);
     }
   }
 
   window.__ctoolkitPhoneLookupPopup = {
     show,
-    close: removePopup
+    close: removePopup,
+    isLoading: () => isCurrentlyLoading,
+    isTokenPromptOpen: () => tokenPanelOpen
   };
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage && !window.__ctoolkitPhoneLookupListenerAttached) {

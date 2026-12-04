@@ -894,11 +894,11 @@ async function startPhoneLookup(rawQuery, targetTabId) {
           jobId,
           phone: e164,
           status: 'error',
-          needsSetup: tcRun.httpStatus === 401,
+          needsSetup: tcRun.fatalAuthOrQuota,
           tokenConfigured: tokenSummary.configured,
           tokenSuffix: tokenSummary.suffix,
-          meta: 'Apify error | Esc to close',
-          error: `Truecaller lookup failed (${tcRun.error}).`
+          meta: 'Token error | Esc to close',
+          error: `Truecaller lookup failed (${tcRun.error}). Rotate your Apify API token below.`
         });
         return;
       }
@@ -929,11 +929,13 @@ async function startPhoneLookup(rawQuery, targetTabId) {
         jobId,
         phone: e164,
         status: 'error',
-        needsSetup: nvRun.httpStatus === 401,
+        needsSetup: nvRun.fatalAuthOrQuota,
         tokenConfigured: tokenSummary.configured,
         tokenSuffix: tokenSummary.suffix,
-        meta: 'Failed | Esc to close',
-        error: `${failoverReason}\nNeuralVerge failed: ${nvRun.error}`
+        meta: nvRun.fatalAuthOrQuota ? 'Token error | Esc to close' : 'Failed | Esc to close',
+        error: nvRun.fatalAuthOrQuota
+          ? `${failoverReason}\nNeuralVerge failed (${nvRun.error}). Rotate your Apify API token below.`
+          : `${failoverReason}\nNeuralVerge failed: ${nvRun.error}`
       });
       return;
     }
