@@ -416,14 +416,18 @@ async function closeOffscreenDocument() {
 }
 
 // ============================================================================
-// Caller Lookup Orchestrator (Apify: phone_expert Truecaller -> neuralverge)
+// Caller Lookup Orchestrator (Truecaller -> NeuralVerge -> WhatsApp / Telegram / Web)
 // ============================================================================
 const APIFY_API_BASE = 'https://api.apify.com/v2';
 const APIFY_ACTOR_PHONE_EXPERT = 'phone_expert~reverse-phone-lookup-truecaller-scraper';
 const APIFY_ACTOR_NEURALVERGE = 'neuralverge~neuralverge-phone-enrichment';
+const APIFY_ACTOR_WHATSAPP = 'apivault_labs~whatsapp-data-lookup';
+const APIFY_ACTOR_TELEGRAM = 'agentx~telegram-info-scraper';
+const APIFY_ACTOR_WEB_BUSINESS = 'automation-lab~business-reverse-phone-lookup';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
 const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
 const PHONE_EXPERT_COOLDOWN_KEY = 'phoneExpertCooldown';
+const NEURALVERGE_QUOTA_KEY = 'neuralvergeMonthlyQuota';
 
 let phoneLookupSeq = 0;
 let phonePopupUpdateSeq = 0;
@@ -461,10 +465,15 @@ function formatLookupPhoneQuery(rawInput) {
   return '+' + digits;
 }
 
+function getUtcMonthKey() {
+  return new Date().toISOString().slice(0, 7);
+}
+
 async function getLookupAuthAndCooldown() {
   const res = await chrome.storage.local.get({
     apifyApiToken: '',
-    [PHONE_EXPERT_COOLDOWN_KEY]: null
+    [PHONE_EXPERT_COOLDOWN_KEY]: null,
+    [NEURALVERGE_QUOTA_KEY]: null
   });
   const token = typeof res.apifyApiToken === 'string' ? res.apifyApiToken.trim() : '';
   const summary = getTokenSummary(token);
@@ -472,7 +481,14 @@ async function getLookupAuthAndCooldown() {
   const untilMs = (cd && cd.suffix === summary.suffix && Number(cd.untilMs) > Date.now())
     ? Number(cd.untilMs)
     : 0;
-  return { token, tokenSummary: summary, cooldownUntilMs: untilMs };
+  const nvQ = res[NEURALVERGE_QUOTA_KEY];
+  const nvExhausted = Boolean(
+    nvQ &&
+    nvQ.suffix === summary.suffix &&
+    nvQ.month === getUtcMonthKey() &&
+    nvQ.exhausted === true
+  );
+  return { token, tokenSummary: summary, cooldownUntilMs: untilMs, nvExhausted };
 }
 
 function savePhoneExpertCooldown(untilMs, suffix) {
@@ -480,6 +496,14 @@ function savePhoneExpertCooldown(untilMs, suffix) {
   try {
     chrome.storage.local.set({
       [PHONE_EXPERT_COOLDOWN_KEY]: { untilMs, suffix: suffix || '' }
+    }).catch(() => {});
+  } catch {}
+}
+
+function saveNeuralvergeMonthlyExhausted(suffix) {
+  try {
+    chrome.storage.local.set({
+      [NEURALVERGE_QUOTA_KEY]: { suffix: suffix || '', month: getUtcMonthKey(), exhausted: true }
     }).catch(() => {});
   } catch {}
 }
@@ -638,6 +662,11 @@ function abortActivePhoneLookup(targetJobId = 0) {
   } catch {}
 }
 
+function isActorFreePlanLimitText(text) {
+  return /5\s*time|calendar month|free\s*plan\s*limit|free\s*plan.{0,40}started|hourly limit/i.test(String(text || '')) &&
+    !/monthly usage limit/i.test(String(text || ''));
+}
+
 function extractApifyHttpError(status, bodyText) {
   let parsed = null;
   try {
@@ -645,33 +674,45 @@ function extractApifyHttpError(status, bodyText) {
   } catch {}
   const msg = (parsed?.error?.message || parsed?.message || bodyText || '').trim();
   const full = msg ? `HTTP ${status}: ${msg}` : `HTTP ${status}`;
-  const fatalAuthOrQuota = status === 401 || status === 402 || (status === 403 && /monthly usage|usage limit|credit|token|disabled/i.test(full));
-  return { error: full, fatalAuthOrQuota };
+  const isActorLimit = isActorFreePlanLimitText(full);
+  const fatalAuthOrQuota = !isActorLimit && (
+    status === 401 ||
+    status === 402 ||
+    (status === 403 && /monthly usage|usage limit|credit|token|disabled/i.test(full))
+  );
+  return { error: full, fatalAuthOrQuota, isActorLimit };
+}
+
+async function fetchLatestActorRun(actorId, token, signal, statusFilter = '') {
+  const qs = statusFilter ? `desc=1&limit=1&status=${encodeURIComponent(statusFilter)}` : 'desc=1&limit=1';
+  const runsRes = await fetch(`${APIFY_API_BASE}/acts/${actorId}/runs?${qs}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+    signal
+  });
+  const runsText = await runsRes.text();
+  if (!runsRes.ok) {
+    const errInfo = extractApifyHttpError(runsRes.status, runsText);
+    return { run: null, ...errInfo };
+  }
+  const parsed = JSON.parse(runsText);
+  const newest = Array.isArray(parsed?.data?.items) ? parsed.data.items[0] : null;
+  return { run: newest, fatalAuthOrQuota: false, error: '' };
 }
 
 async function detectPhoneExpertActiveCooldown(token, tokenSuffix, signal) {
   const now = Date.now();
   const cutoff = now - PHONE_EXPERT_COOLDOWN_MS;
   try {
-    const runsRes = await fetch(
-      `${APIFY_API_BASE}/acts/${APIFY_ACTOR_PHONE_EXPERT}/runs?desc=1&limit=1&status=SUCCEEDED`,
-      {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
-        signal
-      }
+    const { run: newest, fatalAuthOrQuota, error } = await fetchLatestActorRun(
+      APIFY_ACTOR_PHONE_EXPERT,
+      token,
+      signal,
+      'SUCCEEDED'
     );
-    const runsText = await runsRes.text();
-    if (!runsRes.ok) {
-      const errInfo = extractApifyHttpError(runsRes.status, runsText);
-      if (errInfo.fatalAuthOrQuota) {
-        return { active: false, fatalAuthOrQuota: true, httpStatus: runsRes.status, error: errInfo.error };
-      }
-      return { active: false };
+    if (fatalAuthOrQuota) {
+      return { active: false, fatalAuthOrQuota: true, error };
     }
-
-    const parsed = JSON.parse(runsText);
-    const newest = Array.isArray(parsed?.data?.items) ? parsed.data.items[0] : null;
     const startedAtMs = Date.parse(newest?.startedAt || '');
     if (!Number.isFinite(startedAtMs) || startedAtMs <= cutoff || !newest?.defaultDatasetId) {
       return { active: false };
@@ -703,20 +744,55 @@ async function detectPhoneExpertActiveCooldown(token, tokenSuffix, signal) {
   return { active: false };
 }
 
+async function detectNeuralvergeRemoteExhausted(token, tokenSuffix, signal) {
+  try {
+    const { run, fatalAuthOrQuota, error } = await fetchLatestActorRun(
+      APIFY_ACTOR_NEURALVERGE,
+      token,
+      signal
+    );
+    if (fatalAuthOrQuota) {
+      return { exhausted: false, fatalAuthOrQuota: true, error };
+    }
+    if (run && String(run.startedAt || '').slice(0, 7) === getUtcMonthKey()) {
+      const msg = `${run.statusMessage || ''} ${run.exitMessage || ''}`;
+      if (isActorFreePlanLimitText(msg)) {
+        saveNeuralvergeMonthlyExhausted(tokenSuffix);
+        return { exhausted: true };
+      }
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+  }
+  return { exhausted: false };
+}
+
 async function runApifyActorSync(actorId, inputPayload, token, signal) {
   const startedAt = Date.now();
-  const res = await fetch(
-    `${APIFY_API_BASE}/acts/${actorId}/run-sync-get-dataset-items?timeout=${PHONE_LOOKUP_WAIT_SECONDS}`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(inputPayload),
-      signal
-    }
-  );
+  let res;
+  try {
+    res = await fetch(
+      `${APIFY_API_BASE}/acts/${actorId}/run-sync-get-dataset-items?timeout=${PHONE_LOOKUP_WAIT_SECONDS}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(inputPayload),
+        signal
+      }
+    );
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    return {
+      ok: false,
+      fatalAuthOrQuota: false,
+      isActorLimit: false,
+      elapsedMs: Date.now() - startedAt,
+      error: err?.message || 'Network request failed.'
+    };
+  }
 
   const rawText = await res.text();
   if (!res.ok) {
@@ -850,6 +926,154 @@ function formatNeuralvergeOutcome(item, failoverReason) {
   return { matched: true, text: lines.join('\n') };
 }
 
+function formatWhatsappOutcome(item) {
+  if (!item || typeof item !== 'object') {
+    return { hasIdentity: false, hasPartial: false, lines: [], reason: 'WhatsApp returned no data.' };
+  }
+  const verified = String(item.verifiedName || '').trim();
+  const bizName = String(item.businessName || '').trim();
+  const dispName = String(item.displayName || '').trim();
+  const primaryName = verified || bizName || dispName;
+
+  const lines = [];
+  if (primaryName) {
+    lines.push(item.isBusiness ? `Business: ${primaryName}` : `Name: ${primaryName}`);
+    if (bizName && bizName.toLowerCase() !== primaryName.toLowerCase()) {
+      lines.push(`Business Name: ${bizName}`);
+    }
+    if (dispName && dispName.toLowerCase() !== primaryName.toLowerCase() && dispName.toLowerCase() !== bizName.toLowerCase()) {
+      lines.push(`Display Name: ${dispName}`);
+    }
+  }
+  if (item.businessCategory) lines.push(`Category: ${String(item.businessCategory).trim()}`);
+
+  const onWa = item.onWhatsApp === true ? 'Registered' : (item.onWhatsApp === false ? 'Not registered' : '');
+  const waLabel = item.isBusiness ? `${onWa ? onWa + ' ' : ''}(Business)` : onWa;
+  if (waLabel) lines.push(`WhatsApp: ${waLabel.trim()}`);
+
+  const about = String(item.about || '').trim();
+  if (about) lines.push(`About: ${about}`);
+
+  if (item.businessEmail) lines.push(`Email: ${String(item.businessEmail).trim()}`);
+  if (item.businessWebsite) lines.push(`Website: ${String(item.businessWebsite).trim()}`);
+  if (item.businessAddress) lines.push(`Address: ${String(item.businessAddress).trim()}`);
+
+  const carrierParts = [
+    item.carrier ? String(item.carrier).trim() : '',
+    item.lineType ? String(item.lineType).trim() : '',
+    item.country ? String(item.country).trim() : ''
+  ].filter(Boolean);
+  if (carrierParts.length > 0) lines.push(`Carrier: ${carrierParts.join(' | ')}`);
+  if (item.profilePhotoUrl) lines.push(`Photo: ${String(item.profilePhotoUrl).trim()}`);
+
+  return {
+    hasIdentity: Boolean(primaryName),
+    hasPartial: lines.length > 0,
+    lines,
+    reason: item.onWhatsApp === false ? 'Not on WhatsApp' : 'No WhatsApp business name'
+  };
+}
+
+function formatTelegramOutcome(item) {
+  if (!item || typeof item !== 'object' || item.status === 'not_found') {
+    return { matched: false, lines: [], reason: 'No public Telegram profile found' };
+  }
+  const fullName = [item.first_name, item.last_name]
+    .map(v => String(v || '').trim())
+    .filter(Boolean)
+    .join(' ') || String(item.title || '').trim();
+  const rawUser = String(item.username || (Array.isArray(item.usernames) ? item.usernames[0] : '') || '').trim();
+  const handle = rawUser ? `@${rawUser.replace(/^@/, '')}` : '';
+  const bio = String(item.description || '').trim();
+  const flags = Array.isArray(item.flags) ? item.flags.filter(Boolean) : [];
+  const lastSeen = String(item.last_seen || '').trim();
+
+  if (!fullName && !handle && !bio && item.status !== 'success') {
+    return { matched: false, lines: [], reason: 'Telegram privacy restricts phone lookup' };
+  }
+
+  const lines = [];
+  if (fullName) lines.push(`Name: ${fullName}`);
+  if (handle) lines.push(`Telegram: ${handle}${lastSeen ? ` (${lastSeen})` : ''}`);
+  else if (lastSeen) lines.push(`Telegram Last Seen: ${lastSeen}`);
+  if (bio) lines.push(`Bio: ${bio}`);
+  if (flags.length > 0) lines.push(`Flags: ${flags.join(', ')}`);
+  if (item.photo_url) lines.push(`Telegram Photo: ${String(item.photo_url).trim()}`);
+
+  const matched = Boolean(fullName || handle || bio);
+  return {
+    matched,
+    lines,
+    reason: matched ? '' : 'Telegram privacy restricts phone lookup'
+  };
+}
+
+function formatWebBusinessOutcome(item) {
+  if (!item || typeof item !== 'object') {
+    return { matched: false, lines: [], reason: 'No public web business match' };
+  }
+  const status = String(item.lookupStatus || '').trim();
+  if (status !== 'matched' && status !== 'possible_match') {
+    return {
+      matched: false,
+      lines: [],
+      reason: status === 'error'
+        ? (item.errorMessage || 'Web directory search error')
+        : 'No public web business match'
+    };
+  }
+
+  const bizName = String(item.businessName || '').trim();
+  const srcTitle = String(item.sourceTitle || '').trim();
+  const lines = [];
+  if (bizName) {
+    lines.push(`Business: ${bizName}`);
+  } else if (srcTitle) {
+    lines.push(`Web Match: ${srcTitle}`);
+  }
+  if (item.category) lines.push(`Category: ${String(item.category).trim()}`);
+  if (item.website) lines.push(`Website: ${String(item.website).trim()}`);
+  if (item.address) lines.push(`Address: ${String(item.address).trim()}`);
+  if (item.sourceUrl && (!item.website || String(item.sourceUrl).trim() !== String(item.website).trim())) {
+    lines.push(`Web Link: ${String(item.sourceUrl).trim()}`);
+  }
+  if (typeof item.confidence === 'number') {
+    lines.push(`Confidence: ${item.confidence.toFixed(2)}`);
+  }
+
+  const matched = lines.length > 0;
+  return {
+    matched,
+    lines,
+    reason: matched ? '' : 'No public web business match'
+  };
+}
+
+function buildCombinedFallbackResult(tgOutcome, webOutcome, waOutcome) {
+  const combinedLines = [];
+  const sources = [];
+  if (tgOutcome.matched) {
+    combinedLines.push(...tgOutcome.lines);
+    sources.push('Telegram');
+  }
+  if (webOutcome.matched) {
+    combinedLines.push(...webOutcome.lines);
+    sources.push('Web Directory');
+  }
+  if (waOutcome.hasPartial) {
+    combinedLines.push(...waOutcome.lines);
+    sources.push('WhatsApp');
+  }
+  if (combinedLines.length === 0) {
+    return null;
+  }
+  combinedLines.push(`Source: ${sources.join(' + ')}`);
+  return {
+    sourceLabel: sources.join(' + '),
+    text: combinedLines.join('\n')
+  };
+}
+
 async function startPhoneLookup(rawQuery, targetTabId) {
   const jobId = ++phoneLookupSeq;
   const e164 = formatLookupPhoneQuery(rawQuery);
@@ -864,7 +1088,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     return;
   }
 
-  const { token, tokenSummary, cooldownUntilMs } = await getLookupAuthAndCooldown();
+  const { token, tokenSummary, cooldownUntilMs, nvExhausted } = await getLookupAuthAndCooldown();
   if (!token) {
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
@@ -882,58 +1106,55 @@ async function startPhoneLookup(rawQuery, targetTabId) {
   abortActivePhoneLookup();
   const controller = new AbortController();
   activePhoneLookup = { jobId, controller };
+  const lookupStartedAt = Date.now();
 
   const isStale = () => controller.signal.aborted || activePhoneLookup?.jobId !== jobId;
 
-  const showFallbackLoading = (text) => {
+  const pushLoading = (meta, text) => {
     presentPhoneLookupPopup(targetTabId, {
       jobId,
       phone: e164,
       status: 'loading',
       tokenConfigured: tokenSummary.configured,
       tokenSuffix: tokenSummary.suffix,
-      meta: 'NeuralVerge (Truecaller 1/hr cap) | Esc to cancel',
+      meta,
       text
     }).catch(() => {});
   };
 
-  try {
-    let failoverReason = '';
+  const pushTokenError = (sourceName, errMsg) => presentPhoneLookupPopup(targetTabId, {
+    jobId,
+    phone: e164,
+    status: 'error',
+    needsSetup: true,
+    tokenConfigured: tokenSummary.configured,
+    tokenSuffix: tokenSummary.suffix,
+    meta: 'Token error | Esc to close',
+    error: `${sourceName} lookup failed (${errMsg}). Rotate your Apify API token below.`
+  });
 
+  try {
+    const missReasons = [];
+    let tcHitFreeCap = false;
+
+    // Tier 1: Truecaller (phone_expert)
     if (cooldownUntilMs > Date.now()) {
-      failoverReason = 'Truecaller skipped (1/hr free plan limit)';
-      showFallbackLoading('Truecaller 1/hr limit active. Querying NeuralVerge...');
+      tcHitFreeCap = true;
+      missReasons.push('Truecaller skipped (1/hr free plan limit)');
     } else {
-      presentPhoneLookupPopup(targetTabId, {
-        jobId,
-        phone: e164,
-        status: 'loading',
-        tokenConfigured: tokenSummary.configured,
-        tokenSuffix: tokenSummary.suffix,
-        meta: 'Truecaller (Apify) | Esc to cancel',
-        text: 'Querying Truecaller via Apify...'
-      }).catch(() => {});
+      pushLoading('Truecaller (Apify) | Esc to cancel', 'Querying Truecaller via Apify...');
 
       const remoteCd = await detectPhoneExpertActiveCooldown(token, tokenSummary.suffix, controller.signal);
       if (isStale()) return;
 
       if (remoteCd.fatalAuthOrQuota) {
-        await presentPhoneLookupPopup(targetTabId, {
-          jobId,
-          phone: e164,
-          status: 'error',
-          needsSetup: true,
-          tokenConfigured: tokenSummary.configured,
-          tokenSuffix: tokenSummary.suffix,
-          meta: 'Token error | Esc to close',
-          error: `Truecaller lookup failed (${remoteCd.error}). Rotate your Apify API token below.`
-        });
+        await pushTokenError('Truecaller', remoteCd.error);
         return;
       }
 
       if (remoteCd.active) {
-        failoverReason = 'Truecaller skipped (1/hr free plan limit)';
-        showFallbackLoading('Truecaller 1/hr limit detected. Querying NeuralVerge...');
+        tcHitFreeCap = true;
+        missReasons.push('Truecaller skipped (1/hr free plan limit)');
       } else {
         const tcRun = await runApifyActorSync(
           APIFY_ACTOR_PHONE_EXPERT,
@@ -962,86 +1183,176 @@ async function startPhoneLookup(rawQuery, targetTabId) {
             });
             return;
           }
-          failoverReason = outcome.reason;
+          tcHitFreeCap = /1\/hr/i.test(outcome.reason);
+          missReasons.push(outcome.reason);
         } else {
           if (tcRun.fatalAuthOrQuota) {
-            await presentPhoneLookupPopup(targetTabId, {
-              jobId,
-              phone: e164,
-              status: 'error',
-              needsSetup: tcRun.fatalAuthOrQuota,
-              tokenConfigured: tokenSummary.configured,
-              tokenSuffix: tokenSummary.suffix,
-              meta: 'Token error | Esc to close',
-              error: `Truecaller lookup failed (${tcRun.error}). Rotate your Apify API token below.`
-            });
+            await pushTokenError('Truecaller', tcRun.error);
             return;
           }
-          failoverReason = tcRun.error;
+          missReasons.push(tcRun.error);
         }
-
-        presentPhoneLookupPopup(targetTabId, {
-          jobId,
-          phone: e164,
-          status: 'loading',
-          tokenConfigured: tokenSummary.configured,
-          tokenSuffix: tokenSummary.suffix,
-          meta: 'Failover: NeuralVerge | Esc to cancel',
-          text: `${failoverReason}. Querying NeuralVerge...`
-        }).catch(() => {});
       }
     }
 
-    const nvRun = await runApifyActorSync(
-      APIFY_ACTOR_NEURALVERGE,
-      { phone: e164 },
+    // Tier 2: NeuralVerge (5 runs/month Free plan limit)
+    if (nvExhausted) {
+      missReasons.push('NeuralVerge skipped (5/mo free plan limit)');
+    } else {
+      pushLoading(
+        tcHitFreeCap ? 'NeuralVerge (Truecaller 1/hr cap) | Esc to cancel' : 'Failover: NeuralVerge | Esc to cancel',
+        `${missReasons[missReasons.length - 1] || 'Trying fallback'}. Querying NeuralVerge...`
+      );
+
+      const remoteNv = await detectNeuralvergeRemoteExhausted(token, tokenSummary.suffix, controller.signal);
+      if (isStale()) return;
+
+      if (remoteNv.fatalAuthOrQuota) {
+        await pushTokenError('NeuralVerge', remoteNv.error);
+        return;
+      }
+
+      if (remoteNv.exhausted) {
+        missReasons.push('NeuralVerge skipped (5/mo free plan limit)');
+      } else {
+        const nvRun = await runApifyActorSync(
+          APIFY_ACTOR_NEURALVERGE,
+          { phone: e164 },
+          token,
+          controller.signal
+        );
+        if (isStale()) return;
+
+        if (nvRun.ok) {
+          const nvOutcome = formatNeuralvergeOutcome(nvRun.items[0], '');
+          if (nvOutcome.matched) {
+            const sec = (nvRun.elapsedMs / 1000).toFixed(1);
+            const metaLabel = tcHitFreeCap
+              ? `NeuralVerge (Truecaller 1/hr cap) | ${sec}s | Esc to close`
+              : `NeuralVerge | ${sec}s | Esc to close`;
+            await presentPhoneLookupPopup(targetTabId, {
+              jobId,
+              phone: e164,
+              status: 'success',
+              tokenConfigured: tokenSummary.configured,
+              tokenSuffix: tokenSummary.suffix,
+              meta: metaLabel,
+              text: nvOutcome.text
+            });
+            return;
+          }
+          if (isActorFreePlanLimitText(nvOutcome.error)) {
+            saveNeuralvergeMonthlyExhausted(tokenSummary.suffix);
+            missReasons.push('NeuralVerge (5/mo free plan limit)');
+          } else if (nvRun.items.length === 0) {
+            const postNv = await detectNeuralvergeRemoteExhausted(token, tokenSummary.suffix, controller.signal);
+            if (isStale()) return;
+            missReasons.push(postNv.exhausted ? 'NeuralVerge (5/mo free plan limit)' : nvOutcome.error);
+          } else {
+            missReasons.push(nvOutcome.error);
+          }
+        } else {
+          if (nvRun.fatalAuthOrQuota) {
+            await pushTokenError('NeuralVerge', `${missReasons.join('; ')} | ${nvRun.error}`);
+            return;
+          }
+          if (nvRun.isActorLimit || isActorFreePlanLimitText(nvRun.error)) {
+            saveNeuralvergeMonthlyExhausted(tokenSummary.suffix);
+            missReasons.push('NeuralVerge (5/mo free plan limit)');
+          } else {
+            missReasons.push(`NeuralVerge: ${nvRun.error}`);
+          }
+        }
+      }
+    }
+
+    // Tier 3a: WhatsApp Business + Status + Carrier (apivault_labs, fastest/cheapest Tier 3)
+    pushLoading('Failover: WhatsApp | Esc to cancel', 'Checking WhatsApp & carrier...');
+    const waRun = await runApifyActorSync(
+      APIFY_ACTOR_WHATSAPP,
+      { phoneNumbers: [e164], businessEnrichment: true, concurrency: 1 },
       token,
       controller.signal
     );
     if (isStale()) return;
 
-    if (!nvRun.ok) {
+    if (!waRun.ok && waRun.fatalAuthOrQuota) {
+      await pushTokenError('WhatsApp', waRun.error);
+      return;
+    }
+
+    const waOutcome = waRun.ok
+      ? formatWhatsappOutcome(waRun.items[0])
+      : { hasIdentity: false, hasPartial: false, lines: [], reason: `WhatsApp: ${waRun.error}` };
+
+    if (waOutcome.hasIdentity) {
+      const sec = ((Date.now() - lookupStartedAt) / 1000).toFixed(1);
       await presentPhoneLookupPopup(targetTabId, {
         jobId,
         phone: e164,
-        status: 'error',
-        needsSetup: nvRun.fatalAuthOrQuota,
+        status: 'success',
         tokenConfigured: tokenSummary.configured,
         tokenSuffix: tokenSummary.suffix,
-        meta: nvRun.fatalAuthOrQuota ? 'Token error | Esc to close' : 'Failed | Esc to close',
-        error: nvRun.fatalAuthOrQuota
-          ? `${failoverReason}\nNeuralVerge failed (${nvRun.error}). Rotate your Apify API token below.`
-          : `${failoverReason}\nNeuralVerge failed: ${nvRun.error}`
+        meta: `WhatsApp | ${sec}s | Esc to close`,
+        text: [...waOutcome.lines, 'Source: WhatsApp'].join('\n')
       });
       return;
     }
 
-    const nvOutcome = formatNeuralvergeOutcome(nvRun.items[0], failoverReason);
-    if (!nvOutcome.matched) {
+    // Tier 3b: Parallel Telegram (agentx) + Web Business Index (automation-lab)
+    pushLoading(
+      'Failover: Telegram + Web | Esc to cancel',
+      'Checking Telegram profile & public web directories...'
+    );
+
+    const [tgRun, webRun] = await Promise.all([
+      runApifyActorSync(APIFY_ACTOR_TELEGRAM, { telegram_url: [e164] }, token, controller.signal),
+      runApifyActorSync(
+        APIFY_ACTOR_WEB_BUSINESS,
+        { phoneNumbers: [e164], maxItems: 1, maxCandidatesPerPhone: 3 },
+        token,
+        controller.signal
+      )
+    ]);
+    if (isStale()) return;
+
+    if ((!tgRun.ok && tgRun.fatalAuthOrQuota) || (!webRun.ok && webRun.fatalAuthOrQuota)) {
+      const authErr = (!tgRun.ok && tgRun.fatalAuthOrQuota) ? tgRun.error : webRun.error;
+      await pushTokenError('Telegram/Web', authErr);
+      return;
+    }
+
+    const tgOutcome = tgRun.ok
+      ? formatTelegramOutcome(tgRun.items[0])
+      : { matched: false, lines: [], reason: `Telegram: ${tgRun.error}` };
+    const webOutcome = webRun.ok
+      ? formatWebBusinessOutcome(webRun.items[0])
+      : { matched: false, lines: [], reason: `Web Directory: ${webRun.error}` };
+
+    const merged = buildCombinedFallbackResult(tgOutcome, webOutcome, waOutcome);
+    if (merged) {
+      const sec = ((Date.now() - lookupStartedAt) / 1000).toFixed(1);
       await presentPhoneLookupPopup(targetTabId, {
         jobId,
         phone: e164,
-        status: 'error',
+        status: 'success',
         tokenConfigured: tokenSummary.configured,
         tokenSuffix: tokenSummary.suffix,
-        meta: 'No match | Esc to close',
-        error: nvOutcome.error
+        meta: `${merged.sourceLabel} | ${sec}s | Esc to close`,
+        text: merged.text
       });
       return;
     }
 
-    const sec = (nvRun.elapsedMs / 1000).toFixed(1);
-    const metaLabel = /1\/hr/i.test(failoverReason)
-      ? `NeuralVerge (Truecaller 1/hr cap) | ${sec}s | Esc to close`
-      : `NeuralVerge | ${sec}s | Esc to close`;
+    missReasons.push(waOutcome.reason, tgOutcome.reason, webOutcome.reason);
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
       phone: e164,
-      status: 'success',
+      status: 'error',
       tokenConfigured: tokenSummary.configured,
       tokenSuffix: tokenSummary.suffix,
-      meta: metaLabel,
-      text: nvOutcome.text
+      meta: 'No match | Esc to close',
+      error: missReasons.filter(Boolean).join('\n')
     });
   } catch (err) {
     if (err?.name === 'AbortError' || isStale()) return;
@@ -1062,7 +1373,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
 if (chrome.omnibox) {
   try {
     chrome.omnibox.setDefaultSuggestion({
-      description: 'Caller Lookup via Apify (Truecaller + NeuralVerge)'
+      description: 'Caller Lookup via Apify (Truecaller + NeuralVerge + WhatsApp + Telegram + Web)'
     });
   } catch {}
   chrome.omnibox.onInputEntered.addListener(async (text) => {
@@ -2122,7 +2433,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: 'Token cannot be empty.' });
         return false;
       }
-      chrome.storage.local.remove(PHONE_EXPERT_COOLDOWN_KEY).catch(() => {});
+      chrome.storage.local.remove([PHONE_EXPERT_COOLDOWN_KEY, NEURALVERGE_QUOTA_KEY]).catch(() => {});
       chrome.storage.local.set({ apifyApiToken: nextToken })
         .then(() => {
           try { sendResponse({ ok: true, ...getTokenSummary(nextToken) }); } catch {}
@@ -2133,7 +2444,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true;
     }
     case 'clear_apify_token':
-      chrome.storage.local.remove(['apifyApiToken', PHONE_EXPERT_COOLDOWN_KEY])
+      chrome.storage.local.remove(['apifyApiToken', PHONE_EXPERT_COOLDOWN_KEY, NEURALVERGE_QUOTA_KEY])
         .then(() => {
           try { sendResponse({ ok: true, configured: false, suffix: '' }); } catch {}
         })

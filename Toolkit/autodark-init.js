@@ -45,7 +45,51 @@
     // Safety watchdog: guarantee pre-paint veil removal within 350ms even if external CDN fetches stall
     setTimeout(triggerReady, 350);
 
+    function normalizeDeprecatedCss(cssText) {
+        if (typeof cssText !== 'string' || !/anchors-visible/i.test(cssText)) return cssText;
+        return cssText.replace(/(position-visibility\s*:\s*)anchors-visible\b/gi, '$1anchor-visible');
+    }
+
+    function installCssDeprecationGuard() {
+        if (window.__CTOOLKIT_CSS_GUARD__) return;
+        window.__CTOOLKIT_CSS_GUARD__ = true;
+
+        if (typeof CSSStyleSheet !== 'undefined' && CSSStyleSheet.prototype) {
+            const origInsertRule = CSSStyleSheet.prototype.insertRule;
+            if (typeof origInsertRule === 'function') {
+                CSSStyleSheet.prototype.insertRule = function(rule, index) {
+                    return origInsertRule.call(this, normalizeDeprecatedCss(rule), index);
+                };
+            }
+            const origReplaceSync = CSSStyleSheet.prototype.replaceSync;
+            if (typeof origReplaceSync === 'function') {
+                CSSStyleSheet.prototype.replaceSync = function(text) {
+                    return origReplaceSync.call(this, normalizeDeprecatedCss(text));
+                };
+            }
+            const origReplace = CSSStyleSheet.prototype.replace;
+            if (typeof origReplace === 'function') {
+                CSSStyleSheet.prototype.replace = function(text) {
+                    return origReplace.call(this, normalizeDeprecatedCss(text));
+                };
+            }
+        }
+
+        if (typeof CSSStyleDeclaration !== 'undefined' && CSSStyleDeclaration.prototype) {
+            const origSetProperty = CSSStyleDeclaration.prototype.setProperty;
+            if (typeof origSetProperty === 'function') {
+                CSSStyleDeclaration.prototype.setProperty = function(prop, val, priority) {
+                    const nextVal = (typeof prop === 'string' && prop.toLowerCase() === 'position-visibility' && typeof val === 'string')
+                        ? val.replace(/\banchors-visible\b/gi, 'anchor-visible')
+                        : val;
+                    return origSetProperty.call(this, prop, nextVal, priority);
+                };
+            }
+        }
+    }
+
     function initDarkReader() {
+        installCssDeprecationGuard();
         if (typeof DarkReader !== 'undefined') {
             DarkReader.setFetchMethod(url => {
                 if (localCssCache.has(url)) {
@@ -61,8 +105,9 @@
                         activeFetches = Math.max(0, activeFetches - 1);
                         markReady();
                         if (cssText) {
-                            localCssCache.set(url, cssText);
-                            resolve(new Response(cssText, { headers: { 'Content-Type': 'text/css' } }));
+                            const cleanCss = normalizeDeprecatedCss(cssText);
+                            localCssCache.set(url, cleanCss);
+                            resolve(new Response(cleanCss, { headers: { 'Content-Type': 'text/css' } }));
                         } else {
                             resolve(new Response('', { headers: { 'Content-Type': 'text/css' } }));
                         }
