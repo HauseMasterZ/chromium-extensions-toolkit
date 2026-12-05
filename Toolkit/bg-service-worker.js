@@ -426,8 +426,11 @@ const APIFY_ACTOR_TELEGRAM = 'agentx~telegram-info-scraper';
 const APIFY_ACTOR_WEB_BUSINESS = 'automation-lab~business-reverse-phone-lookup';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
 const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
+const LEGACY_APIFY_TOKEN_KEY = 'apifyApiToken';
 const PHONE_EXPERT_COOLDOWN_KEY = 'phoneExpertCooldown';
 const NEURALVERGE_QUOTA_KEY = 'neuralvergeMonthlyQuota';
+const APIFY_TOKENS_KEY = 'apifyApiTokens';
+const APIFY_TOKEN_STATES_KEY = 'apifyTokenStates';
 
 let phoneLookupSeq = 0;
 let phonePopupUpdateSeq = 0;
@@ -444,6 +447,11 @@ if (chrome.windows && chrome.windows.onRemoved) {
       fallbackLookupTabId = null;
     }
   });
+}
+
+function isTokenManagerQuery(rawInput) {
+  const s = String(rawInput || '').trim().replace(/^t\s+/i, '').trim();
+  return /^(keys|tokens)$/i.test(s);
 }
 
 function formatLookupPhoneQuery(rawInput) {
@@ -469,43 +477,47 @@ function getUtcMonthKey() {
   return new Date().toISOString().slice(0, 7);
 }
 
-async function getLookupAuthAndCooldown() {
-  const res = await chrome.storage.local.get({
-    apifyApiToken: '',
-    [PHONE_EXPERT_COOLDOWN_KEY]: null,
-    [NEURALVERGE_QUOTA_KEY]: null
-  });
-  const token = typeof res.apifyApiToken === 'string' ? res.apifyApiToken.trim() : '';
-  const summary = getTokenSummary(token);
-  const cd = res[PHONE_EXPERT_COOLDOWN_KEY];
-  const untilMs = (cd && cd.suffix === summary.suffix && Number(cd.untilMs) > Date.now())
-    ? Number(cd.untilMs)
-    : 0;
-  const nvQ = res[NEURALVERGE_QUOTA_KEY];
-  const nvExhausted = Boolean(
-    nvQ &&
-    nvQ.suffix === summary.suffix &&
-    nvQ.month === getUtcMonthKey() &&
-    nvQ.exhausted === true
-  );
-  return { token, tokenSummary: summary, cooldownUntilMs: untilMs, nvExhausted };
+let tokenPoolTaskQueue = Promise.resolve();
+
+function queueTokenPoolTask(taskFn) {
+  const next = tokenPoolTaskQueue.then(taskFn, taskFn);
+  tokenPoolTaskQueue = next.catch(() => {});
+  return next;
 }
 
-function savePhoneExpertCooldown(untilMs, suffix) {
-  if (!untilMs || untilMs <= Date.now()) return;
-  try {
-    chrome.storage.local.set({
-      [PHONE_EXPERT_COOLDOWN_KEY]: { untilMs, suffix: suffix || '' }
-    }).catch(() => {});
-  } catch {}
+function createEmptyTokenState() {
+  return {
+    tcCooldownUntilMs: 0,
+    nvExhaustedMonth: null,
+    accountQuotaMonth: null,
+    invalid: false,
+    lastUsedAt: 0
+  };
 }
 
-function saveNeuralvergeMonthlyExhausted(suffix) {
-  try {
-    chrome.storage.local.set({
-      [NEURALVERGE_QUOTA_KEY]: { suffix: suffix || '', month: getUtcMonthKey(), exhausted: true }
-    }).catch(() => {});
-  } catch {}
+function normalizeTokenState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    tcCooldownUntilMs: Number(src.tcCooldownUntilMs) || 0,
+    nvExhaustedMonth: typeof src.nvExhaustedMonth === 'string' ? src.nvExhaustedMonth : null,
+    accountQuotaMonth: typeof src.accountQuotaMonth === 'string' ? src.accountQuotaMonth : null,
+    invalid: Boolean(src.invalid),
+    lastUsedAt: Number(src.lastUsedAt) || 0
+  };
+}
+
+function parseApifyTokenBatch(rawInput) {
+  const parts = String(rawInput || '')
+    .split(/[\s,]+/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  return [...new Set(parts)];
+}
+
+async function computeTokenId(token) {
+  const bytes = new TextEncoder().encode(String(token || ''));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
 }
 
 function getTokenSummary(token) {
@@ -514,6 +526,249 @@ function getTokenSummary(token) {
     configured: Boolean(t),
     suffix: t.length >= 4 ? t.slice(-4) : ''
   };
+}
+
+async function readAndMigratePoolUnsafe() {
+  const res = await chrome.storage.local.get({
+    [APIFY_TOKENS_KEY]: null,
+    [APIFY_TOKEN_STATES_KEY]: {},
+    [LEGACY_APIFY_TOKEN_KEY]: '',
+    [PHONE_EXPERT_COOLDOWN_KEY]: null,
+    [NEURALVERGE_QUOTA_KEY]: null
+  });
+
+  let tokens = Array.isArray(res[APIFY_TOKENS_KEY])
+    ? [...new Set(res[APIFY_TOKENS_KEY].map(t => (typeof t === 'string' ? t.trim() : '')).filter(Boolean))]
+    : null;
+  const states = (res[APIFY_TOKEN_STATES_KEY] && typeof res[APIFY_TOKEN_STATES_KEY] === 'object')
+    ? { ...res[APIFY_TOKEN_STATES_KEY] }
+    : {};
+
+  if (!tokens) {
+    const legacyToken = typeof res[LEGACY_APIFY_TOKEN_KEY] === 'string'
+      ? res[LEGACY_APIFY_TOKEN_KEY].trim()
+      : '';
+    tokens = legacyToken ? [legacyToken] : [];
+    if (legacyToken) {
+      const legacyId = await computeTokenId(legacyToken);
+      const legacySummary = getTokenSummary(legacyToken);
+      const migratedState = createEmptyTokenState();
+      const cd = res[PHONE_EXPERT_COOLDOWN_KEY];
+      if (cd && cd.suffix === legacySummary.suffix && Number(cd.untilMs) > Date.now()) {
+        migratedState.tcCooldownUntilMs = Number(cd.untilMs);
+      }
+      const nvQ = res[NEURALVERGE_QUOTA_KEY];
+      if (nvQ && nvQ.suffix === legacySummary.suffix && nvQ.month === getUtcMonthKey() && nvQ.exhausted === true) {
+        migratedState.nvExhaustedMonth = nvQ.month;
+      }
+      states[legacyId] = migratedState;
+    }
+    await chrome.storage.local.set({
+      [APIFY_TOKENS_KEY]: tokens,
+      [APIFY_TOKEN_STATES_KEY]: states
+    });
+    await chrome.storage.local.remove([
+      LEGACY_APIFY_TOKEN_KEY,
+      PHONE_EXPERT_COOLDOWN_KEY,
+      NEURALVERGE_QUOTA_KEY
+    ]).catch(() => {});
+  }
+
+  const entries = await Promise.all(tokens.map(async (token, idx) => {
+    const id = await computeTokenId(token);
+    return {
+      token,
+      id,
+      index: idx + 1,
+      suffix: getTokenSummary(token).suffix,
+      state: normalizeTokenState(states[id])
+    };
+  }));
+
+  return { tokens, entries, states };
+}
+
+function loadTokenPool() {
+  return queueTokenPoolTask(() => readAndMigratePoolUnsafe());
+}
+
+function patchTokenStateById(tokenId, patch) {
+  if (!tokenId || !patch || typeof patch !== 'object') return Promise.resolve();
+  return queueTokenPoolTask(async () => {
+    const { entries, states } = await readAndMigratePoolUnsafe();
+    const target = entries.find(e => e.id === tokenId);
+    if (!target) return;
+    states[tokenId] = {
+      ...target.state,
+      ...patch
+    };
+    await chrome.storage.local.set({ [APIFY_TOKEN_STATES_KEY]: states });
+  }).catch(() => {});
+}
+
+function buildSanitizedPoolSummary(entries, now = Date.now()) {
+  const currentMonth = getUtcMonthKey();
+  const msPerMin = 60 * 1000;
+  const tokens = entries.map((entry) => {
+    const invalid = Boolean(entry.state.invalid);
+    const quotaExhausted = entry.state.accountQuotaMonth === currentMonth;
+    const baseEligible = !invalid && !quotaExhausted;
+    const tcCooldownUntilMs = entry.state.tcCooldownUntilMs > now ? entry.state.tcCooldownUntilMs : 0;
+    const tcRemainingMin = tcCooldownUntilMs > 0 ? Math.max(1, Math.ceil((tcCooldownUntilMs - now) / msPerMin)) : 0;
+    const nvExhausted = entry.state.nvExhaustedMonth === currentMonth;
+
+    let stateKind = 'ok';
+    let stateLabel = 'Ready';
+    if (invalid) {
+      stateKind = 'error';
+      stateLabel = 'Invalid (401)';
+    } else if (quotaExhausted) {
+      stateKind = 'error';
+      stateLabel = 'Quota exhausted';
+    } else if (tcCooldownUntilMs > 0 && nvExhausted) {
+      stateKind = 'warn';
+      stateLabel = `TC ${tcRemainingMin}m | NV full`;
+    } else if (tcCooldownUntilMs > 0) {
+      stateKind = 'warn';
+      stateLabel = `TC cooldown ${tcRemainingMin}m`;
+    } else if (nvExhausted) {
+      stateKind = 'warn';
+      stateLabel = 'NV monthly full';
+    }
+
+    return {
+      id: entry.id,
+      index: entry.index,
+      suffix: entry.suffix,
+      stateKind,
+      stateLabel,
+      invalid,
+      quotaExhausted,
+      tcCooldownUntilMs,
+      tcRemainingMin,
+      nvExhausted,
+      tcReady: baseEligible && tcCooldownUntilMs === 0,
+      nvReady: baseEligible && !nvExhausted,
+      tier3Ready: baseEligible
+    };
+  });
+
+  return {
+    configured: tokens.length > 0,
+    totalCount: tokens.length,
+    activeCount: tokens.filter(t => t.tier3Ready).length,
+    tcReadyCount: tokens.filter(t => t.tcReady).length,
+    nvReadyCount: tokens.filter(t => t.nvReady).length,
+    suffix: tokens[0]?.suffix || '',
+    tokens
+  };
+}
+
+function syncSetupPopupPayload(summary) {
+  if (!latestPhonePopupPayload?.needsSetup) return;
+  latestPhonePopupPayload = {
+    ...latestPhonePopupPayload,
+    tokenPool: summary,
+    tokenConfigured: summary.configured,
+    tokenSuffix: summary.suffix
+  };
+}
+
+function addTokensToPool(rawInput) {
+  const parsed = parseApifyTokenBatch(rawInput);
+  if (parsed.length === 0) {
+    return Promise.resolve({ ok: false, error: 'Enter one or more Apify tokens.' });
+  }
+  return queueTokenPoolTask(async () => {
+    const { tokens, states } = await readAndMigratePoolUnsafe();
+    const existingSet = new Set(tokens);
+    const nextTokens = [...tokens];
+    const nextStates = { ...states };
+    let addedCount = 0;
+
+    for (const token of parsed) {
+      const id = await computeTokenId(token);
+      if (existingSet.has(token)) {
+        // Re-adding a previously rejected or quota-capped key clears billing/auth locks while keeping actor cooldowns
+        nextStates[id] = {
+          ...normalizeTokenState(nextStates[id]),
+          invalid: false,
+          accountQuotaMonth: null
+        };
+      } else {
+        existingSet.add(token);
+        nextTokens.push(token);
+        nextStates[id] = createEmptyTokenState();
+        addedCount += 1;
+      }
+    }
+
+    await chrome.storage.local.set({
+      [APIFY_TOKENS_KEY]: nextTokens,
+      [APIFY_TOKEN_STATES_KEY]: nextStates
+    });
+    const refreshed = await readAndMigratePoolUnsafe();
+    const summary = buildSanitizedPoolSummary(refreshed.entries);
+    syncSetupPopupPayload(summary);
+    return {
+      ok: true,
+      addedCount,
+      ...summary
+    };
+  });
+}
+
+function removeTokenFromPool(tokenId) {
+  const targetId = typeof tokenId === 'string' ? tokenId.trim() : '';
+  return queueTokenPoolTask(async () => {
+    const { entries, states } = await readAndMigratePoolUnsafe();
+    const keptEntries = entries.filter(e => e.id !== targetId);
+    const nextTokens = keptEntries.map(e => e.token);
+    const nextStates = {};
+    for (const entry of keptEntries) {
+      nextStates[entry.id] = states[entry.id] || entry.state;
+    }
+    await chrome.storage.local.set({
+      [APIFY_TOKENS_KEY]: nextTokens,
+      [APIFY_TOKEN_STATES_KEY]: nextStates
+    });
+    const refreshed = await readAndMigratePoolUnsafe();
+    const summary = buildSanitizedPoolSummary(refreshed.entries);
+    syncSetupPopupPayload(summary);
+    return {
+      ok: true,
+      ...summary
+    };
+  });
+}
+
+function clearTokenPool() {
+  return queueTokenPoolTask(async () => {
+    await chrome.storage.local.set({
+      [APIFY_TOKENS_KEY]: [],
+      [APIFY_TOKEN_STATES_KEY]: {}
+    });
+    await chrome.storage.local.remove([
+      LEGACY_APIFY_TOKEN_KEY,
+      PHONE_EXPERT_COOLDOWN_KEY,
+      NEURALVERGE_QUOTA_KEY
+    ]).catch(() => {});
+    const summary = buildSanitizedPoolSummary([]);
+    syncSetupPopupPayload(summary);
+    return {
+      ok: true,
+      ...summary
+    };
+  });
+}
+
+function getBaseEligibleEntries(entries) {
+  const month = getUtcMonthKey();
+  return entries.filter(e => !e.state.invalid && e.state.accountQuotaMonth !== month);
+}
+
+function sortByLru(entries) {
+  return [...entries].sort((a, b) => (a.state.lastUsedAt || 0) - (b.state.lastUsedAt || 0) || a.index - b.index);
 }
 
 function isNewerPopupPayload(candidate, current) {
@@ -680,7 +935,7 @@ function extractApifyHttpError(status, bodyText) {
     status === 402 ||
     (status === 403 && /monthly usage|usage limit|credit|token|disabled/i.test(full))
   );
-  return { error: full, fatalAuthOrQuota, isActorLimit };
+  return { error: full, httpStatus: status, fatalAuthOrQuota, isActorLimit };
 }
 
 async function fetchLatestActorRun(actorId, token, signal, statusFilter = '') {
@@ -697,21 +952,21 @@ async function fetchLatestActorRun(actorId, token, signal, statusFilter = '') {
   }
   const parsed = JSON.parse(runsText);
   const newest = Array.isArray(parsed?.data?.items) ? parsed.data.items[0] : null;
-  return { run: newest, fatalAuthOrQuota: false, error: '' };
+  return { run: newest, httpStatus: runsRes.status, fatalAuthOrQuota: false, error: '' };
 }
 
-async function detectPhoneExpertActiveCooldown(token, tokenSuffix, signal) {
+async function detectPhoneExpertActiveCooldown(token, onCooldownDetected, signal) {
   const now = Date.now();
   const cutoff = now - PHONE_EXPERT_COOLDOWN_MS;
   try {
-    const { run: newest, fatalAuthOrQuota, error } = await fetchLatestActorRun(
+    const { run: newest, fatalAuthOrQuota, httpStatus, error } = await fetchLatestActorRun(
       APIFY_ACTOR_PHONE_EXPERT,
       token,
       signal,
       'SUCCEEDED'
     );
     if (fatalAuthOrQuota) {
-      return { active: false, fatalAuthOrQuota: true, error };
+      return { active: false, fatalAuthOrQuota: true, httpStatus, error };
     }
     const startedAtMs = Date.parse(newest?.startedAt || '');
     if (!Number.isFinite(startedAtMs) || startedAtMs <= cutoff || !newest?.defaultDatasetId) {
@@ -729,13 +984,10 @@ async function detectPhoneExpertActiveCooldown(token, tokenSuffix, signal) {
     if (dsRes.ok) {
       const dsItems = await dsRes.json().catch(() => null);
       const first = Array.isArray(dsItems) ? dsItems[0] : null;
-      if (first?.status === 'succeeded') {
-        const untilMs = startedAtMs + PHONE_EXPERT_COOLDOWN_MS;
-        savePhoneExpertCooldown(untilMs, tokenSuffix);
+      const untilMs = startedAtMs + PHONE_EXPERT_COOLDOWN_MS;
+      if (first?.status === 'succeeded' || first?.status === 'skipped') {
+        if (typeof onCooldownDetected === 'function') onCooldownDetected(untilMs);
         return { active: true, untilMs };
-      }
-      if (first?.status === 'skipped') {
-        return { active: true };
       }
     }
   } catch (err) {
@@ -744,20 +996,20 @@ async function detectPhoneExpertActiveCooldown(token, tokenSuffix, signal) {
   return { active: false };
 }
 
-async function detectNeuralvergeRemoteExhausted(token, tokenSuffix, signal) {
+async function detectNeuralvergeRemoteExhausted(token, onExhaustedDetected, signal) {
   try {
-    const { run, fatalAuthOrQuota, error } = await fetchLatestActorRun(
+    const { run, fatalAuthOrQuota, httpStatus, error } = await fetchLatestActorRun(
       APIFY_ACTOR_NEURALVERGE,
       token,
       signal
     );
     if (fatalAuthOrQuota) {
-      return { exhausted: false, fatalAuthOrQuota: true, error };
+      return { exhausted: false, fatalAuthOrQuota: true, httpStatus, error };
     }
     if (run && String(run.startedAt || '').slice(0, 7) === getUtcMonthKey()) {
       const msg = `${run.statusMessage || ''} ${run.exitMessage || ''}`;
       if (isActorFreePlanLimitText(msg)) {
-        saveNeuralvergeMonthlyExhausted(tokenSuffix);
+        if (typeof onExhaustedDetected === 'function') onExhaustedDetected();
         return { exhausted: true };
       }
     }
@@ -1074,8 +1326,52 @@ function buildCombinedFallbackResult(tgOutcome, webOutcome, waOutcome) {
   };
 }
 
+async function runActorWithPoolFailover(actorId, inputPayload, candidates, signal, markUsed, markFatal) {
+  let lastFatalErr = '';
+  for (const entry of candidates) {
+    if (getBaseEligibleEntries([entry]).length === 0) continue;
+    markUsed(entry);
+    const run = await runApifyActorSync(actorId, inputPayload, entry.token, signal);
+    if (run.ok) {
+      return { run, allFatalAuthOrQuota: false, fatalError: '' };
+    }
+    if (run.fatalAuthOrQuota) {
+      markFatal(entry, run);
+      lastFatalErr = run.error;
+      continue;
+    }
+    return { run, allFatalAuthOrQuota: false, fatalError: '' };
+  }
+  return {
+    run: { ok: false, fatalAuthOrQuota: true, error: lastFatalErr || 'No valid Apify tokens remain.' },
+    allFatalAuthOrQuota: true,
+    fatalError: lastFatalErr || 'No valid Apify tokens remain.'
+  };
+}
+
 async function startPhoneLookup(rawQuery, targetTabId) {
   const jobId = ++phoneLookupSeq;
+  if (isTokenManagerQuery(rawQuery)) {
+    abortActivePhoneLookup();
+    const pool = await loadTokenPool();
+    const tokenPool = buildSanitizedPoolSummary(pool.entries);
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: 'Keys',
+      status: 'setup',
+      needsSetup: true,
+      manageOnly: true,
+      tokenPool,
+      tokenConfigured: tokenPool.configured,
+      tokenSuffix: tokenPool.suffix,
+      meta: `${tokenPool.activeCount}/${tokenPool.totalCount} active | Esc to close`,
+      error: tokenPool.configured
+        ? 'Manage pooled Apify tokens below. Paste key(s) or remove exhausted accounts.'
+        : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).'
+    });
+    return;
+  }
+
   const e164 = formatLookupPhoneQuery(rawQuery);
   if (!e164) {
     await presentPhoneLookupPopup(targetTabId, {
@@ -1088,17 +1384,25 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     return;
   }
 
-  const { token, tokenSummary, cooldownUntilMs, nvExhausted } = await getLookupAuthAndCooldown();
-  if (!token) {
+  const pool = await loadTokenPool();
+  const entries = pool.entries;
+  const initialSummary = buildSanitizedPoolSummary(entries);
+  const initialEligible = getBaseEligibleEntries(entries);
+
+  if (initialEligible.length === 0) {
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
       phone: e164,
       status: 'setup',
       needsSetup: true,
-      tokenConfigured: false,
-      tokenSuffix: '',
-      meta: 'Token required | Esc to close',
-      error: 'Paste your Apify API token below (from console.apify.com > Settings > API & Integrations).'
+      manageOnly: false,
+      tokenPool: initialSummary,
+      tokenConfigured: initialSummary.configured,
+      tokenSuffix: initialSummary.suffix,
+      meta: initialSummary.configured ? 'Keys exhausted | Esc to close' : 'Token required | Esc to close',
+      error: initialSummary.configured
+        ? 'All stored Apify tokens are invalid or quota-exhausted. Add a valid key below.'
+        : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).'
     });
     return;
   }
@@ -1110,56 +1414,106 @@ async function startPhoneLookup(rawQuery, targetTabId) {
 
   const isStale = () => controller.signal.aborted || activePhoneLookup?.jobId !== jobId;
 
+  const markEntryUsed = (entry) => {
+    const now = Date.now();
+    entry.state.lastUsedAt = now;
+    patchTokenStateById(entry.id, { lastUsedAt: now });
+  };
+  const markEntryTcCooldown = (entry, untilMs) => {
+    if (!untilMs || untilMs <= Date.now()) return;
+    entry.state.tcCooldownUntilMs = untilMs;
+    patchTokenStateById(entry.id, { tcCooldownUntilMs: untilMs });
+  };
+  const markEntryNvExhausted = (entry) => {
+    const month = getUtcMonthKey();
+    entry.state.nvExhaustedMonth = month;
+    patchTokenStateById(entry.id, { nvExhaustedMonth: month });
+  };
+  const markEntryFatalAuthOrQuota = (entry, errInfo) => {
+    const msg = String(errInfo?.error || '');
+    const isInvalid = errInfo?.httpStatus === 401 ||
+      (errInfo?.httpStatus === 403 && /token.*invalid|unauthorized|disabled/i.test(msg));
+    if (isInvalid) {
+      entry.state.invalid = true;
+      patchTokenStateById(entry.id, { invalid: true });
+    } else {
+      const month = getUtcMonthKey();
+      entry.state.accountQuotaMonth = month;
+      patchTokenStateById(entry.id, { accountQuotaMonth: month });
+    }
+  };
+
   const pushLoading = (meta, text) => {
     presentPhoneLookupPopup(targetTabId, {
       jobId,
       phone: e164,
       status: 'loading',
-      tokenConfigured: tokenSummary.configured,
-      tokenSuffix: tokenSummary.suffix,
       meta,
       text
     }).catch(() => {});
   };
 
-  const pushTokenError = (sourceName, errMsg) => presentPhoneLookupPopup(targetTabId, {
-    jobId,
-    phone: e164,
-    status: 'error',
-    needsSetup: true,
-    tokenConfigured: tokenSummary.configured,
-    tokenSuffix: tokenSummary.suffix,
-    meta: 'Token error | Esc to close',
-    error: `${sourceName} lookup failed (${errMsg}). Rotate your Apify API token below.`
-  });
+  const pushTokenError = async (sourceName, errMsg) => {
+    await queueTokenPoolTask(() => Promise.resolve());
+    const tokenPool = buildSanitizedPoolSummary(entries);
+    return presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: e164,
+      status: 'error',
+      needsSetup: true,
+      manageOnly: false,
+      tokenPool,
+      tokenConfigured: tokenPool.configured,
+      tokenSuffix: tokenPool.suffix,
+      meta: 'Keys exhausted | Esc to close',
+      error: `${sourceName} lookup failed (${errMsg}). Add or replace Apify token(s) below.`
+    });
+  };
 
   try {
     const missReasons = [];
     let tcHitFreeCap = false;
+    let lastFatalError = '';
 
-    // Tier 1: Truecaller (phone_expert)
-    if (cooldownUntilMs > Date.now()) {
+    // Tier 1: Truecaller (phone_expert, rotating across keys not in 1/hr cooldown)
+    const now = Date.now();
+    const tcCandidates = sortByLru(
+      getBaseEligibleEntries(entries).filter(e => !(e.state.tcCooldownUntilMs > now))
+    );
+
+    if (tcCandidates.length === 0) {
       tcHitFreeCap = true;
-      missReasons.push('Truecaller skipped (1/hr free plan limit)');
+      missReasons.push('Truecaller skipped (1/hr free plan limit on all pooled keys)');
     } else {
       pushLoading('Truecaller (Apify) | Esc to cancel', 'Querying Truecaller via Apify...');
+      let tcCleanOutcome = false;
 
-      const remoteCd = await detectPhoneExpertActiveCooldown(token, tokenSummary.suffix, controller.signal);
-      if (isStale()) return;
+      for (let i = 0; i < tcCandidates.length; i += 1) {
+        const entry = tcCandidates[i];
+        if (isStale()) return;
 
-      if (remoteCd.fatalAuthOrQuota) {
-        await pushTokenError('Truecaller', remoteCd.error);
-        return;
-      }
+        const remoteCd = await detectPhoneExpertActiveCooldown(
+          entry.token,
+          untilMs => markEntryTcCooldown(entry, untilMs),
+          controller.signal
+        );
+        if (isStale()) return;
 
-      if (remoteCd.active) {
-        tcHitFreeCap = true;
-        missReasons.push('Truecaller skipped (1/hr free plan limit)');
-      } else {
+        if (remoteCd.fatalAuthOrQuota) {
+          markEntryFatalAuthOrQuota(entry, remoteCd);
+          lastFatalError = remoteCd.error;
+          continue;
+        }
+        if (remoteCd.active) {
+          tcHitFreeCap = true;
+          continue;
+        }
+
+        markEntryUsed(entry);
         const tcRun = await runApifyActorSync(
           APIFY_ACTOR_PHONE_EXPERT,
           { phoneNumbers: [e164], maxWaitSeconds: PHONE_LOOKUP_WAIT_SECONDS },
-          token,
+          entry.token,
           controller.signal
         );
         if (isStale()) return;
@@ -1167,7 +1521,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
         if (tcRun.ok) {
           const firstItem = tcRun.items[0];
           if (firstItem && (firstItem.status === 'succeeded' || firstItem.status === 'skipped')) {
-            savePhoneExpertCooldown(Date.now() + PHONE_EXPERT_COOLDOWN_MS, tokenSummary.suffix);
+            markEntryTcCooldown(entry, Date.now() + PHONE_EXPERT_COOLDOWN_MS);
           }
           const outcome = formatPhoneExpertOutcome(firstItem);
           if (outcome.matched) {
@@ -1176,49 +1530,83 @@ async function startPhoneLookup(rawQuery, targetTabId) {
               jobId,
               phone: e164,
               status: 'success',
-              tokenConfigured: tokenSummary.configured,
-              tokenSuffix: tokenSummary.suffix,
               meta: `Truecaller | ${sec}s | Esc to close`,
               text: outcome.text
             });
             return;
           }
-          tcHitFreeCap = /1\/hr/i.test(outcome.reason);
+          const skippedByCap = firstItem?.status === 'skipped' || /1\/hr/i.test(outcome.reason);
+          if (skippedByCap) {
+            tcHitFreeCap = true;
+            continue;
+          }
+          tcCleanOutcome = true;
           missReasons.push(outcome.reason);
+          break;
         } else {
           if (tcRun.fatalAuthOrQuota) {
-            await pushTokenError('Truecaller', tcRun.error);
-            return;
+            markEntryFatalAuthOrQuota(entry, tcRun);
+            lastFatalError = tcRun.error;
+            continue;
           }
+          tcCleanOutcome = true;
           missReasons.push(tcRun.error);
+          break;
         }
+      }
+
+      if (!tcCleanOutcome && tcHitFreeCap) {
+        missReasons.push('Truecaller skipped (1/hr free plan limit on all checked keys)');
       }
     }
 
-    // Tier 2: NeuralVerge (5 runs/month Free plan limit)
-    if (nvExhausted) {
-      missReasons.push('NeuralVerge skipped (5/mo free plan limit)');
+    if (getBaseEligibleEntries(entries).length === 0) {
+      await pushTokenError('Truecaller', lastFatalError || 'All pooled keys exhausted.');
+      return;
+    }
+
+    // Tier 2: NeuralVerge (5 runs/month Free plan limit, rotating across keys with monthly quota left)
+    const currentMonth = getUtcMonthKey();
+    const nvCandidates = sortByLru(
+      getBaseEligibleEntries(entries).filter(e => e.state.nvExhaustedMonth !== currentMonth)
+    );
+
+    if (nvCandidates.length === 0) {
+      missReasons.push('NeuralVerge skipped (5/mo free plan limit on all pooled keys)');
     } else {
       pushLoading(
         tcHitFreeCap ? 'NeuralVerge (Truecaller 1/hr cap) | Esc to cancel' : 'Failover: NeuralVerge | Esc to cancel',
         `${missReasons[missReasons.length - 1] || 'Trying fallback'}. Querying NeuralVerge...`
       );
+      let nvSawCap = false;
+      let nvCleanOutcome = false;
 
-      const remoteNv = await detectNeuralvergeRemoteExhausted(token, tokenSummary.suffix, controller.signal);
-      if (isStale()) return;
+      for (let i = 0; i < nvCandidates.length; i += 1) {
+        const entry = nvCandidates[i];
+        if (isStale()) return;
 
-      if (remoteNv.fatalAuthOrQuota) {
-        await pushTokenError('NeuralVerge', remoteNv.error);
-        return;
-      }
+        const remoteNv = await detectNeuralvergeRemoteExhausted(
+          entry.token,
+          () => markEntryNvExhausted(entry),
+          controller.signal
+        );
+        if (isStale()) return;
 
-      if (remoteNv.exhausted) {
-        missReasons.push('NeuralVerge skipped (5/mo free plan limit)');
-      } else {
+        if (remoteNv.fatalAuthOrQuota) {
+          markEntryFatalAuthOrQuota(entry, remoteNv);
+          lastFatalError = remoteNv.error;
+          continue;
+        }
+        if (remoteNv.exhausted) {
+          nvSawCap = true;
+          continue;
+        }
+
+        markEntryUsed(entry);
         const nvRun = await runApifyActorSync(
           APIFY_ACTOR_NEURALVERGE,
           { phone: e164 },
-          token,
+          entry.token,
           controller.signal
         );
         if (isStale()) return;
@@ -1234,53 +1622,77 @@ async function startPhoneLookup(rawQuery, targetTabId) {
               jobId,
               phone: e164,
               status: 'success',
-              tokenConfigured: tokenSummary.configured,
-              tokenSuffix: tokenSummary.suffix,
               meta: metaLabel,
               text: nvOutcome.text
             });
             return;
           }
           if (isActorFreePlanLimitText(nvOutcome.error)) {
-            saveNeuralvergeMonthlyExhausted(tokenSummary.suffix);
-            missReasons.push('NeuralVerge (5/mo free plan limit)');
-          } else if (nvRun.items.length === 0) {
-            const postNv = await detectNeuralvergeRemoteExhausted(token, tokenSummary.suffix, controller.signal);
-            if (isStale()) return;
-            missReasons.push(postNv.exhausted ? 'NeuralVerge (5/mo free plan limit)' : nvOutcome.error);
-          } else {
-            missReasons.push(nvOutcome.error);
+            markEntryNvExhausted(entry);
+            nvSawCap = true;
+            continue;
           }
+          if (nvRun.items.length === 0) {
+            const postNv = await detectNeuralvergeRemoteExhausted(
+              entry.token,
+              () => markEntryNvExhausted(entry),
+              controller.signal
+            );
+            if (isStale()) return;
+            if (postNv.exhausted) {
+              nvSawCap = true;
+              continue;
+            }
+          }
+          nvCleanOutcome = true;
+          missReasons.push(nvOutcome.error);
+          break;
         } else {
           if (nvRun.fatalAuthOrQuota) {
-            await pushTokenError('NeuralVerge', `${missReasons.join('; ')} | ${nvRun.error}`);
-            return;
+            markEntryFatalAuthOrQuota(entry, nvRun);
+            lastFatalError = nvRun.error;
+            continue;
           }
           if (nvRun.isActorLimit || isActorFreePlanLimitText(nvRun.error)) {
-            saveNeuralvergeMonthlyExhausted(tokenSummary.suffix);
-            missReasons.push('NeuralVerge (5/mo free plan limit)');
-          } else {
-            missReasons.push(`NeuralVerge: ${nvRun.error}`);
+            markEntryNvExhausted(entry);
+            nvSawCap = true;
+            continue;
           }
+          nvCleanOutcome = true;
+          missReasons.push(`NeuralVerge: ${nvRun.error}`);
+          break;
         }
+      }
+
+      if (!nvCleanOutcome && nvSawCap) {
+        missReasons.push('NeuralVerge (5/mo free plan limit on all checked keys)');
       }
     }
 
-    // Tier 3a: WhatsApp Business + Status + Carrier (apivault_labs, fastest/cheapest Tier 3)
-    pushLoading('Failover: WhatsApp | Esc to cancel', 'Checking WhatsApp & carrier...');
-    const waRun = await runApifyActorSync(
-      APIFY_ACTOR_WHATSAPP,
-      { phoneNumbers: [e164], businessEnrichment: true, concurrency: 1 },
-      token,
-      controller.signal
-    );
-    if (isStale()) return;
-
-    if (!waRun.ok && waRun.fatalAuthOrQuota) {
-      await pushTokenError('WhatsApp', waRun.error);
+    const tier3Candidates = sortByLru(getBaseEligibleEntries(entries));
+    if (tier3Candidates.length === 0) {
+      await pushTokenError('NeuralVerge', `${missReasons.join('; ')} | ${lastFatalError || 'All pooled keys exhausted.'}`);
       return;
     }
 
+    // Tier 3a: WhatsApp Business + Status + Carrier (apivault_labs, LRU across pool)
+    pushLoading('Failover: WhatsApp | Esc to cancel', 'Checking WhatsApp & carrier...');
+    const waAttempt = await runActorWithPoolFailover(
+      APIFY_ACTOR_WHATSAPP,
+      { phoneNumbers: [e164], businessEnrichment: true, concurrency: 1 },
+      tier3Candidates,
+      controller.signal,
+      markEntryUsed,
+      markEntryFatalAuthOrQuota
+    );
+    if (isStale()) return;
+
+    if (waAttempt.allFatalAuthOrQuota || getBaseEligibleEntries(entries).length === 0) {
+      await pushTokenError('WhatsApp', waAttempt.fatalError || waAttempt.run.error);
+      return;
+    }
+
+    const waRun = waAttempt.run;
     const waOutcome = waRun.ok
       ? formatWhatsappOutcome(waRun.items[0])
       : { hasIdentity: false, hasPartial: false, lines: [], reason: `WhatsApp: ${waRun.error}` };
@@ -1291,8 +1703,6 @@ async function startPhoneLookup(rawQuery, targetTabId) {
         jobId,
         phone: e164,
         status: 'success',
-        tokenConfigured: tokenSummary.configured,
-        tokenSuffix: tokenSummary.suffix,
         meta: `WhatsApp | ${sec}s | Esc to close`,
         text: [...waOutcome.lines, 'Source: WhatsApp'].join('\n')
       });
@@ -1305,23 +1715,43 @@ async function startPhoneLookup(rawQuery, targetTabId) {
       'Checking Telegram profile & public web directories...'
     );
 
-    const [tgRun, webRun] = await Promise.all([
-      runApifyActorSync(APIFY_ACTOR_TELEGRAM, { telegram_url: [e164] }, token, controller.signal),
-      runApifyActorSync(
+    const tier3bCandidates = sortByLru(getBaseEligibleEntries(entries));
+    const webCandidates = tier3bCandidates.length > 1
+      ? [...tier3bCandidates.slice(1), tier3bCandidates[0]]
+      : tier3bCandidates;
+
+    const [tgAttempt, webAttempt] = await Promise.all([
+      runActorWithPoolFailover(
+        APIFY_ACTOR_TELEGRAM,
+        { telegram_url: [e164] },
+        tier3bCandidates,
+        controller.signal,
+        markEntryUsed,
+        markEntryFatalAuthOrQuota
+      ),
+      runActorWithPoolFailover(
         APIFY_ACTOR_WEB_BUSINESS,
         { phoneNumbers: [e164], maxItems: 1, maxCandidatesPerPhone: 3 },
-        token,
-        controller.signal
+        webCandidates,
+        controller.signal,
+        markEntryUsed,
+        markEntryFatalAuthOrQuota
       )
     ]);
     if (isStale()) return;
 
-    if ((!tgRun.ok && tgRun.fatalAuthOrQuota) || (!webRun.ok && webRun.fatalAuthOrQuota)) {
-      const authErr = (!tgRun.ok && tgRun.fatalAuthOrQuota) ? tgRun.error : webRun.error;
+    if (
+      tgAttempt.allFatalAuthOrQuota ||
+      webAttempt.allFatalAuthOrQuota ||
+      getBaseEligibleEntries(entries).length === 0
+    ) {
+      const authErr = tgAttempt.fatalError || webAttempt.fatalError || lastFatalError || 'All pooled keys exhausted.';
       await pushTokenError('Telegram/Web', authErr);
       return;
     }
 
+    const tgRun = tgAttempt.run;
+    const webRun = webAttempt.run;
     const tgOutcome = tgRun.ok
       ? formatTelegramOutcome(tgRun.items[0])
       : { matched: false, lines: [], reason: `Telegram: ${tgRun.error}` };
@@ -1336,8 +1766,6 @@ async function startPhoneLookup(rawQuery, targetTabId) {
         jobId,
         phone: e164,
         status: 'success',
-        tokenConfigured: tokenSummary.configured,
-        tokenSuffix: tokenSummary.suffix,
         meta: `${merged.sourceLabel} | ${sec}s | Esc to close`,
         text: merged.text
       });
@@ -1349,8 +1777,6 @@ async function startPhoneLookup(rawQuery, targetTabId) {
       jobId,
       phone: e164,
       status: 'error',
-      tokenConfigured: tokenSummary.configured,
-      tokenSuffix: tokenSummary.suffix,
       meta: 'No match | Esc to close',
       error: missReasons.filter(Boolean).join('\n')
     });
@@ -2419,37 +2845,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ payload: latestPhonePopupPayload });
       return false;
     case 'get_apify_token_status':
-      getLookupAuthAndCooldown()
-        .then(({ tokenSummary }) => {
-          try { sendResponse(tokenSummary); } catch {}
+      loadTokenPool()
+        .then((pool) => {
+          try { sendResponse({ ok: true, ...buildSanitizedPoolSummary(pool.entries) }); } catch {}
         })
         .catch(() => {
-          try { sendResponse({ configured: false, suffix: '' }); } catch {}
+          try { sendResponse({ ok: false, configured: false, totalCount: 0, activeCount: 0, tokens: [] }); } catch {}
         });
       return true;
-    case 'set_apify_token': {
-      const nextToken = typeof msg.token === 'string' ? msg.token.trim() : '';
-      if (!nextToken) {
-        sendResponse({ ok: false, error: 'Token cannot be empty.' });
-        return false;
-      }
-      chrome.storage.local.remove([PHONE_EXPERT_COOLDOWN_KEY, NEURALVERGE_QUOTA_KEY]).catch(() => {});
-      chrome.storage.local.set({ apifyApiToken: nextToken })
-        .then(() => {
-          try { sendResponse({ ok: true, ...getTokenSummary(nextToken) }); } catch {}
+    case 'add_apify_tokens':
+    case 'set_apify_token':
+      addTokensToPool(msg.rawTokens ?? msg.token ?? '')
+        .then((result) => {
+          try { sendResponse(result); } catch {}
         })
-        .catch(err => {
+        .catch((err) => {
           try { sendResponse({ ok: false, error: err?.message || 'Storage write failed.' }); } catch {}
         });
       return true;
-    }
+    case 'remove_apify_token':
+      removeTokenFromPool(msg.tokenId)
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Token removal failed.' }); } catch {}
+        });
+      return true;
+    case 'clear_apify_tokens':
     case 'clear_apify_token':
-      chrome.storage.local.remove(['apifyApiToken', PHONE_EXPERT_COOLDOWN_KEY, NEURALVERGE_QUOTA_KEY])
-        .then(() => {
-          try { sendResponse({ ok: true, configured: false, suffix: '' }); } catch {}
+      clearTokenPool()
+        .then((result) => {
+          try { sendResponse(result); } catch {}
         })
         .catch(() => {
-          try { sendResponse({ ok: false, configured: false, suffix: '' }); } catch {}
+          try { sendResponse({ ok: false, configured: false, totalCount: 0, activeCount: 0, tokens: [] }); } catch {}
         });
       return true;
   }

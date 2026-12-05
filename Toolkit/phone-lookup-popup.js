@@ -12,11 +12,25 @@
   let lastPhoneText = '';
   let isCurrentlyLoading = false;
   let tokenPanelOpen = false;
-  let tokenConfigured = false;
-  let tokenSuffix = '';
+  let tokenManageOnly = false;
+  let tokenPoolState = normalizeTokenPoolState(null);
   let keydownHandler = null;
   let outsidePointerHandler = null;
   let outsideAttachRaf = 0;
+
+  function normalizeTokenPoolState(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const tokens = Array.isArray(src.tokens) ? src.tokens : [];
+    return {
+      configured: Boolean(src.configured ?? tokens.length > 0),
+      totalCount: Number(src.totalCount ?? tokens.length) || 0,
+      activeCount: Number(src.activeCount ?? tokens.filter(t => t.tier3Ready).length) || 0,
+      tcReadyCount: Number(src.tcReadyCount ?? tokens.filter(t => t.tcReady).length) || 0,
+      nvReadyCount: Number(src.nvReadyCount ?? tokens.filter(t => t.nvReady).length) || 0,
+      suffix: typeof src.suffix === 'string' ? src.suffix : (tokens[0]?.suffix || ''),
+      tokens
+    };
+  }
 
   function removePopup() {
     if (outsideAttachRaf) {
@@ -40,6 +54,72 @@
     currentShadow = null;
     isCurrentlyLoading = false;
     tokenPanelOpen = false;
+    tokenManageOnly = false;
+  }
+
+  function renderTokenPoolRows(shadow) {
+    const tokenList = shadow.getElementById('token-list');
+    if (!tokenList) return;
+    tokenList.textContent = '';
+    const tokens = tokenPoolState.tokens;
+    if (tokens.length === 0) {
+      tokenList.style.display = 'none';
+      return;
+    }
+    tokenList.style.display = 'flex';
+    for (const entry of tokens) {
+      const row = document.createElement('div');
+      row.className = 'token-item';
+
+      const info = document.createElement('div');
+      info.className = 'token-item-meta';
+
+      const idxEl = document.createElement('span');
+      idxEl.className = 'token-idx';
+      idxEl.textContent = `#${entry.index}`;
+
+      const tailEl = document.createElement('span');
+      tailEl.className = 'token-tail';
+      tailEl.textContent = entry.suffix ? `...${entry.suffix}` : 'key';
+
+      const badgeEl = document.createElement('span');
+      const kindClass = entry.stateKind === 'error' ? ' err' : (entry.stateKind === 'warn' ? ' warn' : '');
+      badgeEl.className = `token-badge${kindClass}`;
+      badgeEl.textContent = entry.stateLabel || 'Ready';
+
+      info.append(idxEl, tailEl, badgeEl);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'btn token-remove-btn';
+      removeBtn.dataset.tokenId = entry.id || '';
+      removeBtn.textContent = 'Remove';
+
+      row.append(info, removeBtn);
+      tokenList.appendChild(row);
+    }
+  }
+
+  function syncManageModeHeader(shadow) {
+    if (!tokenManageOnly) return;
+    const bodyEl = shadow.getElementById('body');
+    const metaEl = shadow.getElementById('meta');
+    const { totalCount, activeCount } = tokenPoolState;
+    if (bodyEl) {
+      bodyEl.className = activeCount > 0 ? 'body setup manage' : 'body setup';
+      bodyEl.textContent = totalCount > 0
+        ? 'Manage pooled Apify tokens below. Paste key(s) or remove exhausted accounts.'
+        : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).';
+    }
+    if (metaEl) {
+      metaEl.textContent = `${activeCount}/${totalCount} active | Esc to close`;
+    }
+  }
+
+  function applyTokenPoolResponse(shadow, rawPool, isRetry = false) {
+    tokenPoolState = normalizeTokenPoolState(rawPool);
+    refreshTokenSection(shadow, isRetry);
+    syncManageModeHeader(shadow);
   }
 
   function refreshTokenSection(shadow, isRetry) {
@@ -52,24 +132,32 @@
     if (tokenSection) {
       tokenSection.style.display = tokenPanelOpen ? 'flex' : 'none';
     }
+    renderTokenPoolRows(shadow);
     if (tokenStatus) {
-      tokenStatus.textContent = tokenConfigured
-        ? (tokenSuffix ? `Current key (...${tokenSuffix}) expired or unauthorized` : 'Current key expired or unauthorized')
-        : 'Apify API token not configured';
-      tokenStatus.className = 'token-status';
+      const { totalCount, activeCount, tcReadyCount, nvReadyCount } = tokenPoolState;
+      if (totalCount === 0) {
+        tokenStatus.textContent = 'No Apify tokens configured';
+        tokenStatus.className = 'token-status';
+      } else if (activeCount === 0) {
+        tokenStatus.textContent = `Pool: 0/${totalCount} active (all invalid or quota-exhausted)`;
+        tokenStatus.className = 'token-status err';
+      } else {
+        tokenStatus.textContent = `Pool: ${activeCount}/${totalCount} active (${tcReadyCount} TC, ${nvReadyCount} NV ready)`;
+        tokenStatus.className = 'token-status';
+      }
     }
     if (tokenInput) {
-      tokenInput.placeholder = tokenConfigured ? 'Paste replacement apify_api_... token' : 'apify_api_...';
+      tokenInput.placeholder = 'Paste key(s), comma or space separated';
     }
     if (tokenSaveBtn) {
-      if (lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
-        tokenSaveBtn.textContent = isRetry ? 'Save & Retry' : 'Save & Search';
+      if (!tokenManageOnly && lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
+        tokenSaveBtn.textContent = isRetry ? 'Add & Retry' : 'Add & Search';
       } else {
-        tokenSaveBtn.textContent = 'Save';
+        tokenSaveBtn.textContent = 'Add';
       }
     }
     if (tokenClearBtn) {
-      tokenClearBtn.style.display = tokenConfigured ? 'inline-block' : 'none';
+      tokenClearBtn.style.display = tokenPoolState.totalCount > 0 ? 'inline-block' : 'none';
     }
   }
 
@@ -173,6 +261,9 @@
         .body.error, .body.setup {
           color: #fca5a5;
         }
+        .body.setup.manage {
+          color: #cbd5e1;
+        }
         .token-section {
           display: none;
           flex-direction: column;
@@ -187,6 +278,57 @@
         }
         .token-status.err {
           color: #fca5a5;
+        }
+        .token-list {
+          display: none;
+          flex-direction: column;
+          gap: 5px;
+          max-height: 50vh;
+          overflow-y: auto;
+        }
+        .token-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 5px 7px;
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid rgba(255, 255, 255, 0.09);
+          border-radius: 5px;
+        }
+        .token-item-meta {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          min-width: 0;
+          font-size: 11px;
+        }
+        .token-idx {
+          color: #64748b;
+          font-variant-numeric: tabular-nums;
+          flex-shrink: 0;
+        }
+        .token-tail {
+          color: #e2e8f0;
+          font-variant-numeric: tabular-nums;
+          flex-shrink: 0;
+        }
+        .token-badge {
+          color: #86efac;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .token-badge.warn {
+          color: #fcd34d;
+        }
+        .token-badge.err {
+          color: #fca5a5;
+        }
+        .token-remove-btn {
+          padding: 2px 7px;
+          font-size: 10.5px;
+          flex-shrink: 0;
         }
         .token-row {
           display: flex;
@@ -272,11 +414,12 @@
         </div>
         <div class="body loading" id="body">Searching...</div>
         <div class="token-section" id="token-section">
-          <div class="token-status" id="token-status">Apify API token</div>
+          <div class="token-status" id="token-status">Apify token pool</div>
+          <div class="token-list" id="token-list"></div>
           <div class="token-row">
-            <input type="password" class="token-input" id="token-input" placeholder="apify_api_..." autocomplete="off" spellcheck="false">
-            <button type="button" class="btn primary" id="token-save-btn">Save</button>
-            <button type="button" class="btn" id="token-clear-btn" style="display:none">Clear</button>
+            <input type="password" class="token-input" id="token-input" placeholder="Paste key(s), comma or space separated" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn primary" id="token-save-btn">Add</button>
+            <button type="button" class="btn" id="token-clear-btn" style="display:none">Clear All</button>
           </div>
         </div>
         <div class="footer">
@@ -290,6 +433,7 @@
 
     const closeBtn = shadow.getElementById('close-btn');
     const copyBtn = shadow.getElementById('copy-btn');
+    const tokenList = shadow.getElementById('token-list');
     const tokenInput = shadow.getElementById('token-input');
     const tokenSaveBtn = shadow.getElementById('token-save-btn');
     const tokenClearBtn = shadow.getElementById('token-clear-btn');
@@ -312,35 +456,54 @@
       const raw = (tokenInput?.value || '').trim();
       if (!raw) {
         if (tokenStatus) {
-          tokenStatus.textContent = 'Enter a valid Apify token first.';
+          tokenStatus.textContent = 'Enter one or more Apify tokens first.';
           tokenStatus.className = 'token-status err';
         }
         requestAnimationFrame(() => tokenInput?.focus());
         return;
       }
       tokenSaveBtn.disabled = true;
-      chrome.runtime?.sendMessage?.({ action: 'set_apify_token', token: raw }, (res) => {
+      chrome.runtime?.sendMessage?.({ action: 'add_apify_tokens', rawTokens: raw }, (res) => {
         tokenSaveBtn.disabled = false;
         if (chrome.runtime.lastError) return;
         if (!res?.ok) {
           if (tokenStatus) {
-            tokenStatus.textContent = res?.error || 'Failed to save token.';
+            tokenStatus.textContent = res?.error || 'Failed to add token(s).';
             tokenStatus.className = 'token-status err';
           }
           return;
         }
-        tokenConfigured = true;
-        tokenSuffix = typeof res.suffix === 'string' ? res.suffix : '';
         if (tokenInput) tokenInput.value = '';
-        tokenPanelOpen = false;
-        refreshTokenSection(shadow, false);
-        if (lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
+        if (!tokenManageOnly && lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
+          tokenPanelOpen = false;
+          applyTokenPoolResponse(shadow, res, false);
           chrome.runtime?.sendMessage?.({ action: 'phone_lookup_start', rawQuery: lastPhoneText }, () => {
             if (chrome.runtime.lastError) return;
           });
+        } else {
+          tokenPanelOpen = true;
+          applyTokenPoolResponse(shadow, res, false);
         }
       });
     };
+
+    if (tokenList) {
+      tokenList.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('.token-remove-btn');
+        if (!btn || btn.disabled) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const tokenId = btn.dataset.tokenId || '';
+        if (!tokenId) return;
+        btn.disabled = true;
+        chrome.runtime?.sendMessage?.({ action: 'remove_apify_token', tokenId }, (res) => {
+          btn.disabled = false;
+          if (chrome.runtime.lastError) return;
+          if (!res?.ok) return;
+          applyTokenPoolResponse(shadow, res, false);
+        });
+      });
+    }
 
     tokenSaveBtn.addEventListener('click', (e) => {
       e.preventDefault();
@@ -360,13 +523,11 @@
       e.preventDefault();
       e.stopPropagation();
       tokenClearBtn.disabled = true;
-      chrome.runtime?.sendMessage?.({ action: 'clear_apify_token' }, (res) => {
+      chrome.runtime?.sendMessage?.({ action: 'clear_apify_tokens' }, (res) => {
         tokenClearBtn.disabled = false;
         if (chrome.runtime.lastError) return;
-        tokenConfigured = Boolean(res?.configured);
-        tokenSuffix = '';
         if (tokenInput) tokenInput.value = '';
-        refreshTokenSection(shadow, false);
+        applyTokenPoolResponse(shadow, res, false);
         requestAnimationFrame(() => tokenInput?.focus());
       });
     });
@@ -455,24 +616,31 @@
     lastPhoneText = payload.phone || '';
     phoneEl.textContent = lastPhoneText || 'Lookup';
 
-    if (typeof payload.tokenConfigured === 'boolean') {
-      tokenConfigured = payload.tokenConfigured;
+    tokenManageOnly = Boolean(payload.manageOnly);
+    if (payload.tokenPool) {
+      tokenPoolState = normalizeTokenPoolState(payload.tokenPool);
     }
-    if (typeof payload.tokenSuffix === 'string') {
-      tokenSuffix = payload.tokenSuffix;
-    }
-
-    bodyEl.className = `body ${status}`;
-    copyBtn.textContent = 'Copy';
 
     const showTokenPrompt = status === 'setup' || Boolean(payload.needsSetup);
+    bodyEl.className = (status === 'setup' && tokenManageOnly && tokenPoolState.activeCount > 0)
+      ? 'body setup manage'
+      : `body ${status}`;
+    copyBtn.textContent = 'Copy';
+
     if (showTokenPrompt) {
       lastResultText = '';
       bodyEl.textContent = payload.error || 'Enter your Apify API token below (Settings > API & Integrations on console.apify.com).';
-      metaEl.textContent = payload.meta || 'Token required | Esc to close';
+      metaEl.textContent = payload.meta || 'Token required';
       copyBtn.disabled = true;
       tokenPanelOpen = true;
       refreshTokenSection(shadow, status === 'error');
+      if (!payload.tokenPool) {
+        chrome.runtime?.sendMessage?.({ action: 'get_apify_token_status' }, (res) => {
+          if (chrome.runtime.lastError) return;
+          if (!res || !tokenPanelOpen || !currentShadow) return;
+          applyTokenPoolResponse(currentShadow, res, status === 'error');
+        });
+      }
       requestAnimationFrame(() => tokenInput?.focus());
     } else if (status === 'loading') {
       lastResultText = '';
@@ -484,14 +652,14 @@
     } else if (status === 'success') {
       lastResultText = payload.text || '';
       bodyEl.textContent = lastResultText || 'No result details returned.';
-      metaEl.textContent = payload.meta || 'Esc to close';
+      metaEl.textContent = payload.meta;
       copyBtn.disabled = !lastResultText;
       tokenPanelOpen = false;
       refreshTokenSection(shadow, false);
     } else {
       lastResultText = '';
       bodyEl.textContent = payload.error || 'Lookup failed.';
-      metaEl.textContent = payload.meta || 'Failed | Esc to close';
+      metaEl.textContent = payload.meta || 'Failed';
       copyBtn.disabled = true;
       tokenPanelOpen = false;
       refreshTokenSection(shadow, false);
