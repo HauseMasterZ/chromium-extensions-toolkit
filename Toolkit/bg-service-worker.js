@@ -449,6 +449,27 @@ if (chrome.windows && chrome.windows.onRemoved) {
   });
 }
 
+const E164_TWO_DIGIT_CODES = new Set([
+  '20', '27', '30', '31', '32', '33', '34', '36', '39', '40', '41',
+  '43', '44', '45', '46', '47', '48', '49', '51', '52', '53', '54',
+  '55', '56', '57', '58', '60', '61', '62', '63', '64', '65', '66',
+  '81', '82', '84', '86', '90', '91', '92', '93', '94', '95', '98'
+]);
+
+function formatDisplayPhoneNumber(e164) {
+  const s = String(e164 || '').trim();
+  if (!/^\+\d{7,15}$/.test(s)) return s;
+  const digits = s.slice(1);
+  let ccLen = 3;
+  if (digits[0] === '1' || digits[0] === '7') {
+    ccLen = 1;
+  } else if (E164_TWO_DIGIT_CODES.has(digits.slice(0, 2))) {
+    ccLen = 2;
+  }
+  if (digits.length <= ccLen) return s;
+  return `+${digits.slice(0, ccLen)} ${digits.slice(ccLen)}`;
+}
+
 function isTokenManagerQuery(rawInput) {
   const s = String(rawInput || '').trim().replace(/^t\s+/i, '').trim();
   return /^(keys|tokens)$/i.test(s);
@@ -1383,6 +1404,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     });
     return;
   }
+  const displayPhone = formatDisplayPhoneNumber(e164);
 
   const pool = await loadTokenPool();
   const entries = pool.entries;
@@ -1392,7 +1414,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
   if (initialEligible.length === 0) {
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
-      phone: e164,
+      phone: displayPhone,
       status: 'setup',
       needsSetup: true,
       manageOnly: false,
@@ -1446,7 +1468,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
   const pushLoading = (meta, text) => {
     presentPhoneLookupPopup(targetTabId, {
       jobId,
-      phone: e164,
+      phone: displayPhone,
       status: 'loading',
       meta,
       text
@@ -1458,7 +1480,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     const tokenPool = buildSanitizedPoolSummary(entries);
     return presentPhoneLookupPopup(targetTabId, {
       jobId,
-      phone: e164,
+      phone: displayPhone,
       status: 'error',
       needsSetup: true,
       manageOnly: false,
@@ -1528,7 +1550,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
             const sec = (tcRun.elapsedMs / 1000).toFixed(1);
             await presentPhoneLookupPopup(targetTabId, {
               jobId,
-              phone: e164,
+              phone: displayPhone,
               status: 'success',
               meta: `Truecaller | ${sec}s | Esc to close`,
               text: outcome.text
@@ -1620,7 +1642,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
               : `NeuralVerge | ${sec}s | Esc to close`;
             await presentPhoneLookupPopup(targetTabId, {
               jobId,
-              phone: e164,
+              phone: displayPhone,
               status: 'success',
               meta: metaLabel,
               text: nvOutcome.text
@@ -1701,7 +1723,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
       const sec = ((Date.now() - lookupStartedAt) / 1000).toFixed(1);
       await presentPhoneLookupPopup(targetTabId, {
         jobId,
-        phone: e164,
+        phone: displayPhone,
         status: 'success',
         meta: `WhatsApp | ${sec}s | Esc to close`,
         text: [...waOutcome.lines, 'Source: WhatsApp'].join('\n')
@@ -1764,7 +1786,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
       const sec = ((Date.now() - lookupStartedAt) / 1000).toFixed(1);
       await presentPhoneLookupPopup(targetTabId, {
         jobId,
-        phone: e164,
+        phone: displayPhone,
         status: 'success',
         meta: `${merged.sourceLabel} | ${sec}s | Esc to close`,
         text: merged.text
@@ -1775,7 +1797,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     missReasons.push(waOutcome.reason, tgOutcome.reason, webOutcome.reason);
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
-      phone: e164,
+      phone: displayPhone,
       status: 'error',
       meta: 'No match | Esc to close',
       error: missReasons.filter(Boolean).join('\n')
@@ -1784,7 +1806,7 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     if (err?.name === 'AbortError' || isStale()) return;
     await presentPhoneLookupPopup(targetTabId, {
       jobId,
-      phone: e164,
+      phone: displayPhone,
       status: 'error',
       meta: 'Network error | Esc to close',
       error: err?.message || 'Lookup request failed.'

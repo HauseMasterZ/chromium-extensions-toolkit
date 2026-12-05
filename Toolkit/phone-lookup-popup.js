@@ -13,6 +13,8 @@
   let isCurrentlyLoading = false;
   let tokenPanelOpen = false;
   let tokenManageOnly = false;
+  let tokenRetryOnSave = false;
+  let userToggledTokenPanel = false;
   let tokenPoolState = normalizeTokenPoolState(null);
   let keydownHandler = null;
   let outsidePointerHandler = null;
@@ -55,6 +57,8 @@
     isCurrentlyLoading = false;
     tokenPanelOpen = false;
     tokenManageOnly = false;
+    tokenRetryOnSave = false;
+    userToggledTokenPanel = false;
   }
 
   function renderTokenPoolRows(shadow) {
@@ -128,9 +132,14 @@
     const tokenInput = shadow.getElementById('token-input');
     const tokenSaveBtn = shadow.getElementById('token-save-btn');
     const tokenClearBtn = shadow.getElementById('token-clear-btn');
+    const tokensBtn = shadow.getElementById('tokens-btn');
 
     if (tokenSection) {
       tokenSection.style.display = tokenPanelOpen ? 'flex' : 'none';
+    }
+    if (tokensBtn) {
+      tokensBtn.classList.toggle('active', tokenPanelOpen);
+      tokensBtn.setAttribute('aria-expanded', tokenPanelOpen ? 'true' : 'false');
     }
     renderTokenPoolRows(shadow);
     if (tokenStatus) {
@@ -150,7 +159,7 @@
       tokenInput.placeholder = 'Paste key(s), comma or space separated';
     }
     if (tokenSaveBtn) {
-      if (!tokenManageOnly && lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
+      if (tokenRetryOnSave && lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
         tokenSaveBtn.textContent = isRetry ? 'Add & Retry' : 'Add & Search';
       } else {
         tokenSaveBtn.textContent = 'Add';
@@ -223,10 +232,10 @@
           font-size: 11px;
           font-variant-numeric: tabular-nums;
           color: #cbd5e1;
-          background: rgba(255, 255, 255, 0.06);
-          border: 1px solid rgba(255, 255, 255, 0.1);
-          border-radius: 4px;
-          padding: 1px 6px;
+          background: transparent;
+          border: 0;
+          box-shadow: none;
+          padding: 0;
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
@@ -390,6 +399,10 @@
           background: rgba(255, 255, 255, 0.14);
           color: #ffffff;
         }
+        .btn.active {
+          border-color: #38bdf8;
+          color: #f8fafc;
+        }
         .btn.primary {
           background: #0a84ff;
           border-color: #0a84ff;
@@ -425,6 +438,7 @@
         <div class="footer">
           <span class="meta" id="meta">Apify lookup</span>
           <div class="actions">
+            <button type="button" class="btn" id="tokens-btn" aria-expanded="false">Tokens</button>
             <button type="button" class="btn" id="copy-btn" disabled>Copy</button>
           </div>
         </div>
@@ -432,6 +446,7 @@
     `;
 
     const closeBtn = shadow.getElementById('close-btn');
+    const tokensBtn = shadow.getElementById('tokens-btn');
     const copyBtn = shadow.getElementById('copy-btn');
     const tokenList = shadow.getElementById('token-list');
     const tokenInput = shadow.getElementById('token-input');
@@ -474,8 +489,10 @@
           return;
         }
         if (tokenInput) tokenInput.value = '';
-        if (!tokenManageOnly && lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
+        if (tokenRetryOnSave && lastPhoneText && /^[\+\d]/.test(lastPhoneText)) {
           tokenPanelOpen = false;
+          tokenRetryOnSave = false;
+          userToggledTokenPanel = false;
           applyTokenPoolResponse(shadow, res, false);
           chrome.runtime?.sendMessage?.({ action: 'phone_lookup_start', rawQuery: lastPhoneText }, () => {
             if (chrome.runtime.lastError) return;
@@ -530,6 +547,24 @@
         applyTokenPoolResponse(shadow, res, false);
         requestAnimationFrame(() => tokenInput?.focus());
       });
+    });
+
+    tokensBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      tokenPanelOpen = !tokenPanelOpen;
+      userToggledTokenPanel = tokenPanelOpen;
+      if (tokenPanelOpen) {
+        refreshTokenSection(shadow, false);
+        chrome.runtime?.sendMessage?.({ action: 'get_apify_token_status' }, (res) => {
+          if (chrome.runtime.lastError) return;
+          if (!res || !tokenPanelOpen || !currentShadow) return;
+          applyTokenPoolResponse(currentShadow, res, false);
+        });
+        requestAnimationFrame(() => tokenInput?.focus());
+      } else {
+        refreshTokenSection(shadow, false);
+      }
     });
 
     copyBtn.addEventListener('click', (e) => {
@@ -601,6 +636,9 @@
     if (incomingJobId === activeJobId && incomingSeq && incomingSeq < activeSeq) {
       return;
     }
+    if (incomingJobId && incomingJobId !== activeJobId) {
+      userToggledTokenPanel = false;
+    }
     if (incomingJobId) activeJobId = incomingJobId;
     if (incomingSeq) activeSeq = incomingSeq;
 
@@ -632,6 +670,7 @@
       bodyEl.textContent = payload.error || 'Enter your Apify API token below (Settings > API & Integrations on console.apify.com).';
       metaEl.textContent = payload.meta || 'Token required';
       copyBtn.disabled = true;
+      tokenRetryOnSave = !tokenManageOnly;
       tokenPanelOpen = true;
       refreshTokenSection(shadow, status === 'error');
       if (!payload.tokenPool) {
@@ -647,21 +686,24 @@
       bodyEl.textContent = payload.text || 'Searching...';
       metaEl.textContent = payload.meta || 'Apify lookup';
       copyBtn.disabled = true;
-      tokenPanelOpen = false;
+      tokenRetryOnSave = false;
+      tokenPanelOpen = userToggledTokenPanel;
       refreshTokenSection(shadow, false);
     } else if (status === 'success') {
       lastResultText = payload.text || '';
       bodyEl.textContent = lastResultText || 'No result details returned.';
       metaEl.textContent = payload.meta;
       copyBtn.disabled = !lastResultText;
-      tokenPanelOpen = false;
+      tokenRetryOnSave = false;
+      tokenPanelOpen = userToggledTokenPanel;
       refreshTokenSection(shadow, false);
     } else {
       lastResultText = '';
       bodyEl.textContent = payload.error || 'Lookup failed.';
       metaEl.textContent = payload.meta || 'Failed';
       copyBtn.disabled = true;
-      tokenPanelOpen = false;
+      tokenRetryOnSave = false;
+      tokenPanelOpen = userToggledTokenPanel;
       refreshTokenSection(shadow, false);
     }
   }
