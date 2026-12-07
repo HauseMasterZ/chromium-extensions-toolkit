@@ -426,6 +426,7 @@ const APIFY_ACTOR_TELEGRAM = 'agentx~telegram-info-scraper';
 const APIFY_ACTOR_WEB_BUSINESS = 'automation-lab~business-reverse-phone-lookup';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
 const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
+const LOOKUP_STAGE_LABELS = ['Truecaller', 'NeuralVerge', 'WhatsApp', 'Telegram + Web'];
 const LEGACY_APIFY_TOKEN_KEY = 'apifyApiToken';
 const PHONE_EXPERT_COOLDOWN_KEY = 'phoneExpertCooldown';
 const NEURALVERGE_QUOTA_KEY = 'neuralvergeMonthlyQuota';
@@ -436,6 +437,7 @@ let phoneLookupSeq = 0;
 let phonePopupUpdateSeq = 0;
 let activePhoneLookup = null;
 let latestPhonePopupPayload = null;
+let latestPhoneLookupSession = null;
 let fallbackLookupWindowId = null;
 let fallbackLookupTabId = null;
 let fallbackLookupCreatingPromise = null;
@@ -1370,58 +1372,40 @@ async function runActorWithPoolFailover(actorId, inputPayload, candidates, signa
   };
 }
 
-async function startPhoneLookup(rawQuery, targetTabId) {
-  const jobId = ++phoneLookupSeq;
-  if (isTokenManagerQuery(rawQuery)) {
-    abortActivePhoneLookup();
-    const pool = await loadTokenPool();
-    const tokenPool = buildSanitizedPoolSummary(pool.entries);
-    await presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: 'Keys',
-      status: 'setup',
-      needsSetup: true,
-      manageOnly: true,
-      tokenPool,
-      tokenConfigured: tokenPool.configured,
-      tokenSuffix: tokenPool.suffix,
-      meta: `${tokenPool.activeCount}/${tokenPool.totalCount} active | Esc to close`,
-      error: tokenPool.configured
-        ? 'Manage pooled Apify tokens below. Paste key(s) or remove exhausted accounts.'
-        : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).'
-    });
-    return;
-  }
+function isWhatsappSubstantiveExtra(item, waOutcome, isExtraInfo) {
+  if (waOutcome.hasIdentity) return true;
+  if (!isExtraInfo || !item || typeof item !== 'object') return false;
+  return item.onWhatsApp === true || Boolean(
+    item.about ||
+    item.businessEmail ||
+    item.businessWebsite ||
+    item.businessAddress ||
+    item.profilePhotoUrl
+  );
+}
 
-  const e164 = formatLookupPhoneQuery(rawQuery);
-  if (!e164) {
-    await presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: String(rawQuery || '').trim() || 'Invalid',
-      status: 'error',
-      meta: 'Invalid input | Esc to close',
-      error: 'Enter a valid phone number after t (e.g. t 9876543210 or t +12025550100).'
-    });
-    return;
-  }
-  const displayPhone = formatDisplayPhoneNumber(e164);
-
+async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
   const pool = await loadTokenPool();
   const entries = pool.entries;
   const initialSummary = buildSanitizedPoolSummary(entries);
   const initialEligible = getBaseEligibleEntries(entries);
+  const retryAction = isExtraInfo ? 'phone_lookup_extra_info' : 'phone_lookup_start';
+  const buildAccumulatedText = () => session.sections.join('\n\n');
 
   if (initialEligible.length === 0) {
     await presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: displayPhone,
+      jobId: session.jobId,
+      phone: session.displayPhone,
       status: 'setup',
       needsSetup: true,
       manageOnly: false,
+      retryAction,
+      hasMoreInfo: false,
+      preservedText: buildAccumulatedText(),
       tokenPool: initialSummary,
       tokenConfigured: initialSummary.configured,
       tokenSuffix: initialSummary.suffix,
-      meta: initialSummary.configured ? 'Keys exhausted | Esc to close' : 'Token required | Esc to close',
+      meta: initialSummary.configured ? 'Keys exhausted' : 'Token required',
       error: initialSummary.configured
         ? 'All stored Apify tokens are invalid or quota-exhausted. Add a valid key below.'
         : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).'
@@ -1431,10 +1415,10 @@ async function startPhoneLookup(rawQuery, targetTabId) {
 
   abortActivePhoneLookup();
   const controller = new AbortController();
-  activePhoneLookup = { jobId, controller };
-  const lookupStartedAt = Date.now();
+  activePhoneLookup = { jobId: session.jobId, controller };
+  const stepStartedAt = Date.now();
 
-  const isStale = () => controller.signal.aborted || activePhoneLookup?.jobId !== jobId;
+  const isStale = () => controller.signal.aborted || activePhoneLookup?.jobId !== session.jobId;
 
   const markEntryUsed = (entry) => {
     const now = Date.now();
@@ -1465,357 +1449,487 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     }
   };
 
-  const pushLoading = (meta, text) => {
+  const pushLoading = (meta, stageMsg) => {
+    const preservedText = buildAccumulatedText();
+    const text = preservedText ? `${preservedText}\n\n[${stageMsg}]` : stageMsg;
     presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: displayPhone,
+      jobId: session.jobId,
+      phone: session.displayPhone,
       status: 'loading',
+      hasMoreInfo: false,
+      preservedText,
       meta,
       text
     }).catch(() => {});
+  };
+
+  const pushStageSuccess = (secStr) => {
+    const hasMoreInfo = session.nextStageIndex < LOOKUP_STAGE_LABELS.length;
+    const nextSourceLabel = hasMoreInfo ? LOOKUP_STAGE_LABELS[session.nextStageIndex] : '';
+    const sourceSummary = session.sources.join(' + ');
+    const meta = (!isExtraInfo && session.tcHitFreeCap && sourceSummary === 'NeuralVerge')
+      ? `NeuralVerge (Truecaller 1/hr cap) | ${secStr}s`
+      : `${sourceSummary} | ${secStr}s`;
+    return presentPhoneLookupPopup(targetTabId, {
+      jobId: session.jobId,
+      phone: session.displayPhone,
+      status: 'success',
+      hasMoreInfo,
+      nextSourceLabel,
+      meta,
+      text: buildAccumulatedText()
+    });
   };
 
   const pushTokenError = async (sourceName, errMsg) => {
     await queueTokenPoolTask(() => Promise.resolve());
     const tokenPool = buildSanitizedPoolSummary(entries);
     return presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: displayPhone,
+      jobId: session.jobId,
+      phone: session.displayPhone,
       status: 'error',
       needsSetup: true,
       manageOnly: false,
+      retryAction,
+      hasMoreInfo: false,
+      preservedText: buildAccumulatedText(),
       tokenPool,
       tokenConfigured: tokenPool.configured,
       tokenSuffix: tokenPool.suffix,
-      meta: 'Keys exhausted | Esc to close',
+      meta: 'Keys exhausted',
       error: `${sourceName} lookup failed (${errMsg}). Add or replace Apify token(s) below.`
     });
   };
 
   try {
-    const missReasons = [];
-    let tcHitFreeCap = false;
     let lastFatalError = '';
 
-    // Tier 1: Truecaller (phone_expert, rotating across keys not in 1/hr cooldown)
-    const now = Date.now();
-    const tcCandidates = sortByLru(
-      getBaseEligibleEntries(entries).filter(e => !(e.state.tcCooldownUntilMs > now))
-    );
-
-    if (tcCandidates.length === 0) {
-      tcHitFreeCap = true;
-      missReasons.push('Truecaller skipped (1/hr free plan limit on all pooled keys)');
-    } else {
-      pushLoading('Truecaller (Apify) | Esc to cancel', 'Querying Truecaller via Apify...');
-      let tcCleanOutcome = false;
-
-      for (let i = 0; i < tcCandidates.length; i += 1) {
-        const entry = tcCandidates[i];
-        if (isStale()) return;
-
-        const remoteCd = await detectPhoneExpertActiveCooldown(
-          entry.token,
-          untilMs => markEntryTcCooldown(entry, untilMs),
-          controller.signal
-        );
-        if (isStale()) return;
-
-        if (remoteCd.fatalAuthOrQuota) {
-          markEntryFatalAuthOrQuota(entry, remoteCd);
-          lastFatalError = remoteCd.error;
-          continue;
-        }
-        if (remoteCd.active) {
-          tcHitFreeCap = true;
-          continue;
-        }
-
-        markEntryUsed(entry);
-        const tcRun = await runApifyActorSync(
-          APIFY_ACTOR_PHONE_EXPERT,
-          { phoneNumbers: [e164], maxWaitSeconds: PHONE_LOOKUP_WAIT_SECONDS },
-          entry.token,
-          controller.signal
-        );
-        if (isStale()) return;
-
-        if (tcRun.ok) {
-          const firstItem = tcRun.items[0];
-          if (firstItem && (firstItem.status === 'succeeded' || firstItem.status === 'skipped')) {
-            markEntryTcCooldown(entry, Date.now() + PHONE_EXPERT_COOLDOWN_MS);
-          }
-          const outcome = formatPhoneExpertOutcome(firstItem);
-          if (outcome.matched) {
-            const sec = (tcRun.elapsedMs / 1000).toFixed(1);
-            await presentPhoneLookupPopup(targetTabId, {
-              jobId,
-              phone: displayPhone,
-              status: 'success',
-              meta: `Truecaller | ${sec}s | Esc to close`,
-              text: outcome.text
-            });
-            return;
-          }
-          const skippedByCap = firstItem?.status === 'skipped' || /1\/hr/i.test(outcome.reason);
-          if (skippedByCap) {
-            tcHitFreeCap = true;
-            continue;
-          }
-          tcCleanOutcome = true;
-          missReasons.push(outcome.reason);
-          break;
-        } else {
-          if (tcRun.fatalAuthOrQuota) {
-            markEntryFatalAuthOrQuota(entry, tcRun);
-            lastFatalError = tcRun.error;
-            continue;
-          }
-          tcCleanOutcome = true;
-          missReasons.push(tcRun.error);
-          break;
-        }
-      }
-
-      if (!tcCleanOutcome && tcHitFreeCap) {
-        missReasons.push('Truecaller skipped (1/hr free plan limit on all checked keys)');
-      }
-    }
-
-    if (getBaseEligibleEntries(entries).length === 0) {
-      await pushTokenError('Truecaller', lastFatalError || 'All pooled keys exhausted.');
-      return;
-    }
-
-    // Tier 2: NeuralVerge (5 runs/month Free plan limit, rotating across keys with monthly quota left)
-    const currentMonth = getUtcMonthKey();
-    const nvCandidates = sortByLru(
-      getBaseEligibleEntries(entries).filter(e => e.state.nvExhaustedMonth !== currentMonth)
-    );
-
-    if (nvCandidates.length === 0) {
-      missReasons.push('NeuralVerge skipped (5/mo free plan limit on all pooled keys)');
-    } else {
-      pushLoading(
-        tcHitFreeCap ? 'NeuralVerge (Truecaller 1/hr cap) | Esc to cancel' : 'Failover: NeuralVerge | Esc to cancel',
-        `${missReasons[missReasons.length - 1] || 'Trying fallback'}. Querying NeuralVerge...`
+    // Stage 0: Truecaller (phone_expert, rotating across keys not in 1/hr cooldown)
+    if (session.nextStageIndex <= 0) {
+      const now = Date.now();
+      const tcCandidates = sortByLru(
+        getBaseEligibleEntries(entries).filter(e => !(e.state.tcCooldownUntilMs > now))
       );
-      let nvSawCap = false;
-      let nvCleanOutcome = false;
 
-      for (let i = 0; i < nvCandidates.length; i += 1) {
-        const entry = nvCandidates[i];
-        if (isStale()) return;
+      if (tcCandidates.length === 0) {
+        session.tcHitFreeCap = true;
+        session.missReasons.push('Truecaller skipped (1/hr free plan limit on all pooled keys)');
+        session.nextStageIndex = 1;
+      } else {
+        pushLoading('Querying Truecaller...', 'Querying Truecaller via Apify...');
+        let tcCleanOutcome = false;
 
-        const remoteNv = await detectNeuralvergeRemoteExhausted(
-          entry.token,
-          () => markEntryNvExhausted(entry),
-          controller.signal
-        );
-        if (isStale()) return;
+        for (let i = 0; i < tcCandidates.length; i += 1) {
+          const entry = tcCandidates[i];
+          if (isStale()) return;
 
-        if (remoteNv.fatalAuthOrQuota) {
-          markEntryFatalAuthOrQuota(entry, remoteNv);
-          lastFatalError = remoteNv.error;
-          continue;
-        }
-        if (remoteNv.exhausted) {
-          nvSawCap = true;
-          continue;
-        }
+          const remoteCd = await detectPhoneExpertActiveCooldown(
+            entry.token,
+            untilMs => markEntryTcCooldown(entry, untilMs),
+            controller.signal
+          );
+          if (isStale()) return;
 
-        markEntryUsed(entry);
-        const nvRun = await runApifyActorSync(
-          APIFY_ACTOR_NEURALVERGE,
-          { phone: e164 },
-          entry.token,
-          controller.signal
-        );
-        if (isStale()) return;
-
-        if (nvRun.ok) {
-          const nvOutcome = formatNeuralvergeOutcome(nvRun.items[0], '');
-          if (nvOutcome.matched) {
-            const sec = (nvRun.elapsedMs / 1000).toFixed(1);
-            const metaLabel = tcHitFreeCap
-              ? `NeuralVerge (Truecaller 1/hr cap) | ${sec}s | Esc to close`
-              : `NeuralVerge | ${sec}s | Esc to close`;
-            await presentPhoneLookupPopup(targetTabId, {
-              jobId,
-              phone: displayPhone,
-              status: 'success',
-              meta: metaLabel,
-              text: nvOutcome.text
-            });
-            return;
+          if (remoteCd.fatalAuthOrQuota) {
+            markEntryFatalAuthOrQuota(entry, remoteCd);
+            lastFatalError = remoteCd.error;
+            continue;
           }
-          if (isActorFreePlanLimitText(nvOutcome.error)) {
-            markEntryNvExhausted(entry);
+          if (remoteCd.active) {
+            session.tcHitFreeCap = true;
+            continue;
+          }
+
+          markEntryUsed(entry);
+          const tcRun = await runApifyActorSync(
+            APIFY_ACTOR_PHONE_EXPERT,
+            { phoneNumbers: [session.e164], maxWaitSeconds: PHONE_LOOKUP_WAIT_SECONDS },
+            entry.token,
+            controller.signal
+          );
+          if (isStale()) return;
+
+          if (tcRun.ok) {
+            const firstItem = tcRun.items[0];
+            if (firstItem && (firstItem.status === 'succeeded' || firstItem.status === 'skipped')) {
+              markEntryTcCooldown(entry, Date.now() + PHONE_EXPERT_COOLDOWN_MS);
+            }
+            const outcome = formatPhoneExpertOutcome(firstItem);
+            if (outcome.matched) {
+              session.sections.push(outcome.text);
+              session.sources.push('Truecaller');
+              session.nextStageIndex = 1;
+              await pushStageSuccess((tcRun.elapsedMs / 1000).toFixed(1));
+              return;
+            }
+            const skippedByCap = firstItem?.status === 'skipped' || /1\/hr/i.test(outcome.reason);
+            if (skippedByCap) {
+              session.tcHitFreeCap = true;
+              continue;
+            }
+            tcCleanOutcome = true;
+            session.missReasons.push(outcome.reason);
+            break;
+          } else {
+            if (tcRun.fatalAuthOrQuota) {
+              markEntryFatalAuthOrQuota(entry, tcRun);
+              lastFatalError = tcRun.error;
+              continue;
+            }
+            tcCleanOutcome = true;
+            session.missReasons.push(tcRun.error);
+            break;
+          }
+        }
+
+        if (getBaseEligibleEntries(entries).length === 0) {
+          await pushTokenError('Truecaller', lastFatalError || 'All pooled keys exhausted.');
+          return;
+        }
+        if (!tcCleanOutcome && session.tcHitFreeCap) {
+          session.missReasons.push('Truecaller skipped (1/hr free plan limit on all checked keys)');
+        }
+        session.nextStageIndex = 1;
+      }
+    }
+
+    // Stage 1: NeuralVerge (5 runs/month Free plan limit, rotating across keys with monthly quota left)
+    if (session.nextStageIndex <= 1) {
+      if (getBaseEligibleEntries(entries).length === 0) {
+        await pushTokenError('Truecaller', lastFatalError || 'All pooled keys exhausted.');
+        return;
+      }
+
+      const currentMonth = getUtcMonthKey();
+      const nvCandidates = sortByLru(
+        getBaseEligibleEntries(entries).filter(e => e.state.nvExhaustedMonth !== currentMonth)
+      );
+
+      if (nvCandidates.length === 0) {
+        session.missReasons.push('NeuralVerge skipped (5/mo free plan limit on all pooled keys)');
+        session.nextStageIndex = 2;
+      } else {
+        pushLoading(
+          session.tcHitFreeCap && !isExtraInfo ? 'NeuralVerge (TC 1/hr cap)' : 'Querying NeuralVerge...',
+          isExtraInfo
+            ? 'Querying NeuralVerge for extra details...'
+            : `${session.missReasons[session.missReasons.length - 1] || 'Trying fallback'}. Querying NeuralVerge...`
+        );
+        let nvSawCap = false;
+        let nvCleanOutcome = false;
+
+        for (let i = 0; i < nvCandidates.length; i += 1) {
+          const entry = nvCandidates[i];
+          if (isStale()) return;
+
+          const remoteNv = await detectNeuralvergeRemoteExhausted(
+            entry.token,
+            () => markEntryNvExhausted(entry),
+            controller.signal
+          );
+          if (isStale()) return;
+
+          if (remoteNv.fatalAuthOrQuota) {
+            markEntryFatalAuthOrQuota(entry, remoteNv);
+            lastFatalError = remoteNv.error;
+            continue;
+          }
+          if (remoteNv.exhausted) {
             nvSawCap = true;
             continue;
           }
-          if (nvRun.items.length === 0) {
-            const postNv = await detectNeuralvergeRemoteExhausted(
-              entry.token,
-              () => markEntryNvExhausted(entry),
-              controller.signal
-            );
-            if (isStale()) return;
-            if (postNv.exhausted) {
+
+          markEntryUsed(entry);
+          const nvRun = await runApifyActorSync(
+            APIFY_ACTOR_NEURALVERGE,
+            { phone: session.e164 },
+            entry.token,
+            controller.signal
+          );
+          if (isStale()) return;
+
+          if (nvRun.ok) {
+            const nvOutcome = formatNeuralvergeOutcome(nvRun.items[0], '');
+            if (nvOutcome.matched) {
+              session.sections.push(nvOutcome.text);
+              session.sources.push('NeuralVerge');
+              session.nextStageIndex = 2;
+              await pushStageSuccess((nvRun.elapsedMs / 1000).toFixed(1));
+              return;
+            }
+            if (isActorFreePlanLimitText(nvOutcome.error)) {
+              markEntryNvExhausted(entry);
               nvSawCap = true;
               continue;
             }
+            if (nvRun.items.length === 0) {
+              const postNv = await detectNeuralvergeRemoteExhausted(
+                entry.token,
+                () => markEntryNvExhausted(entry),
+                controller.signal
+              );
+              if (isStale()) return;
+              if (postNv.exhausted) {
+                nvSawCap = true;
+                continue;
+              }
+            }
+            nvCleanOutcome = true;
+            session.missReasons.push(nvOutcome.error);
+            break;
+          } else {
+            if (nvRun.fatalAuthOrQuota) {
+              markEntryFatalAuthOrQuota(entry, nvRun);
+              lastFatalError = nvRun.error;
+              continue;
+            }
+            if (nvRun.isActorLimit || isActorFreePlanLimitText(nvRun.error)) {
+              markEntryNvExhausted(entry);
+              nvSawCap = true;
+              continue;
+            }
+            nvCleanOutcome = true;
+            session.missReasons.push(`NeuralVerge: ${nvRun.error}`);
+            break;
           }
-          nvCleanOutcome = true;
-          missReasons.push(nvOutcome.error);
-          break;
-        } else {
-          if (nvRun.fatalAuthOrQuota) {
-            markEntryFatalAuthOrQuota(entry, nvRun);
-            lastFatalError = nvRun.error;
-            continue;
-          }
-          if (nvRun.isActorLimit || isActorFreePlanLimitText(nvRun.error)) {
-            markEntryNvExhausted(entry);
-            nvSawCap = true;
-            continue;
-          }
-          nvCleanOutcome = true;
-          missReasons.push(`NeuralVerge: ${nvRun.error}`);
-          break;
         }
+
+        if (getBaseEligibleEntries(entries).length === 0) {
+          await pushTokenError('NeuralVerge', `${session.missReasons.join('; ')} | ${lastFatalError || 'All pooled keys exhausted.'}`);
+          return;
+        }
+        if (!nvCleanOutcome && nvSawCap) {
+          session.missReasons.push('NeuralVerge (5/mo free plan limit on all checked keys)');
+        }
+        session.nextStageIndex = 2;
+      }
+    }
+
+    // Stage 2: WhatsApp Business + Status + Carrier (apivault_labs, LRU across pool)
+    if (session.nextStageIndex <= 2) {
+      const tier3Candidates = sortByLru(getBaseEligibleEntries(entries));
+      if (tier3Candidates.length === 0) {
+        await pushTokenError('WhatsApp', lastFatalError || 'All pooled keys exhausted.');
+        return;
       }
 
-      if (!nvCleanOutcome && nvSawCap) {
-        missReasons.push('NeuralVerge (5/mo free plan limit on all checked keys)');
-      }
-    }
-
-    const tier3Candidates = sortByLru(getBaseEligibleEntries(entries));
-    if (tier3Candidates.length === 0) {
-      await pushTokenError('NeuralVerge', `${missReasons.join('; ')} | ${lastFatalError || 'All pooled keys exhausted.'}`);
-      return;
-    }
-
-    // Tier 3a: WhatsApp Business + Status + Carrier (apivault_labs, LRU across pool)
-    pushLoading('Failover: WhatsApp | Esc to cancel', 'Checking WhatsApp & carrier...');
-    const waAttempt = await runActorWithPoolFailover(
-      APIFY_ACTOR_WHATSAPP,
-      { phoneNumbers: [e164], businessEnrichment: true, concurrency: 1 },
-      tier3Candidates,
-      controller.signal,
-      markEntryUsed,
-      markEntryFatalAuthOrQuota
-    );
-    if (isStale()) return;
-
-    if (waAttempt.allFatalAuthOrQuota || getBaseEligibleEntries(entries).length === 0) {
-      await pushTokenError('WhatsApp', waAttempt.fatalError || waAttempt.run.error);
-      return;
-    }
-
-    const waRun = waAttempt.run;
-    const waOutcome = waRun.ok
-      ? formatWhatsappOutcome(waRun.items[0])
-      : { hasIdentity: false, hasPartial: false, lines: [], reason: `WhatsApp: ${waRun.error}` };
-
-    if (waOutcome.hasIdentity) {
-      const sec = ((Date.now() - lookupStartedAt) / 1000).toFixed(1);
-      await presentPhoneLookupPopup(targetTabId, {
-        jobId,
-        phone: displayPhone,
-        status: 'success',
-        meta: `WhatsApp | ${sec}s | Esc to close`,
-        text: [...waOutcome.lines, 'Source: WhatsApp'].join('\n')
-      });
-      return;
-    }
-
-    // Tier 3b: Parallel Telegram (agentx) + Web Business Index (automation-lab)
-    pushLoading(
-      'Failover: Telegram + Web | Esc to cancel',
-      'Checking Telegram profile & public web directories...'
-    );
-
-    const tier3bCandidates = sortByLru(getBaseEligibleEntries(entries));
-    const webCandidates = tier3bCandidates.length > 1
-      ? [...tier3bCandidates.slice(1), tier3bCandidates[0]]
-      : tier3bCandidates;
-
-    const [tgAttempt, webAttempt] = await Promise.all([
-      runActorWithPoolFailover(
-        APIFY_ACTOR_TELEGRAM,
-        { telegram_url: [e164] },
-        tier3bCandidates,
+      pushLoading('Querying WhatsApp...', 'Checking WhatsApp & carrier...');
+      const waAttempt = await runActorWithPoolFailover(
+        APIFY_ACTOR_WHATSAPP,
+        { phoneNumbers: [session.e164], businessEnrichment: true, concurrency: 1 },
+        tier3Candidates,
         controller.signal,
         markEntryUsed,
         markEntryFatalAuthOrQuota
-      ),
-      runActorWithPoolFailover(
-        APIFY_ACTOR_WEB_BUSINESS,
-        { phoneNumbers: [e164], maxItems: 1, maxCandidatesPerPhone: 3 },
-        webCandidates,
-        controller.signal,
-        markEntryUsed,
-        markEntryFatalAuthOrQuota
-      )
-    ]);
-    if (isStale()) return;
+      );
+      if (isStale()) return;
 
-    if (
-      tgAttempt.allFatalAuthOrQuota ||
-      webAttempt.allFatalAuthOrQuota ||
-      getBaseEligibleEntries(entries).length === 0
-    ) {
-      const authErr = tgAttempt.fatalError || webAttempt.fatalError || lastFatalError || 'All pooled keys exhausted.';
-      await pushTokenError('Telegram/Web', authErr);
-      return;
+      if (waAttempt.allFatalAuthOrQuota || getBaseEligibleEntries(entries).length === 0) {
+        await pushTokenError('WhatsApp', waAttempt.fatalError || waAttempt.run.error);
+        return;
+      }
+
+      const waRun = waAttempt.run;
+      const waOutcome = waRun.ok
+        ? formatWhatsappOutcome(waRun.items[0])
+        : { hasIdentity: false, hasPartial: false, lines: [], reason: `WhatsApp: ${waRun.error}` };
+
+      session.nextStageIndex = 3;
+      if (isWhatsappSubstantiveExtra(waRun.items?.[0], waOutcome, isExtraInfo)) {
+        session.sections.push([...waOutcome.lines, 'Source: WhatsApp'].join('\n'));
+        session.sources.push('WhatsApp');
+        session.waOutcome = null;
+        await pushStageSuccess(((Date.now() - stepStartedAt) / 1000).toFixed(1));
+        return;
+      }
+      session.waOutcome = waOutcome;
     }
 
-    const tgRun = tgAttempt.run;
-    const webRun = webAttempt.run;
-    const tgOutcome = tgRun.ok
-      ? formatTelegramOutcome(tgRun.items[0])
-      : { matched: false, lines: [], reason: `Telegram: ${tgRun.error}` };
-    const webOutcome = webRun.ok
-      ? formatWebBusinessOutcome(webRun.items[0])
-      : { matched: false, lines: [], reason: `Web Directory: ${webRun.error}` };
+    // Stage 3: Parallel Telegram (agentx) + Web Business Index (automation-lab)
+    if (session.nextStageIndex <= 3) {
+      const tier3bCandidates = sortByLru(getBaseEligibleEntries(entries));
+      if (tier3bCandidates.length === 0) {
+        await pushTokenError('Telegram/Web', lastFatalError || 'All pooled keys exhausted.');
+        return;
+      }
 
-    const merged = buildCombinedFallbackResult(tgOutcome, webOutcome, waOutcome);
-    if (merged) {
-      const sec = ((Date.now() - lookupStartedAt) / 1000).toFixed(1);
+      pushLoading('Querying Telegram + Web...', 'Checking Telegram profile & public web directories...');
+      const webCandidates = tier3bCandidates.length > 1
+        ? [...tier3bCandidates.slice(1), tier3bCandidates[0]]
+        : tier3bCandidates;
+
+      const [tgAttempt, webAttempt] = await Promise.all([
+        runActorWithPoolFailover(
+          APIFY_ACTOR_TELEGRAM,
+          { telegram_url: [session.e164] },
+          tier3bCandidates,
+          controller.signal,
+          markEntryUsed,
+          markEntryFatalAuthOrQuota
+        ),
+        runActorWithPoolFailover(
+          APIFY_ACTOR_WEB_BUSINESS,
+          { phoneNumbers: [session.e164], maxItems: 1, maxCandidatesPerPhone: 3 },
+          webCandidates,
+          controller.signal,
+          markEntryUsed,
+          markEntryFatalAuthOrQuota
+        )
+      ]);
+      if (isStale()) return;
+
+      if (
+        tgAttempt.allFatalAuthOrQuota ||
+        webAttempt.allFatalAuthOrQuota ||
+        getBaseEligibleEntries(entries).length === 0
+      ) {
+        const authErr = tgAttempt.fatalError || webAttempt.fatalError || lastFatalError || 'All pooled keys exhausted.';
+        await pushTokenError('Telegram/Web', authErr);
+        return;
+      }
+
+      const tgRun = tgAttempt.run;
+      const webRun = webAttempt.run;
+      const tgOutcome = tgRun.ok
+        ? formatTelegramOutcome(tgRun.items[0])
+        : { matched: false, lines: [], reason: `Telegram: ${tgRun.error}` };
+      const webOutcome = webRun.ok
+        ? formatWebBusinessOutcome(webRun.items[0])
+        : { matched: false, lines: [], reason: `Web Directory: ${webRun.error}` };
+
+      const priorWaOutcome = session.waOutcome || { hasPartial: false, lines: [] };
+      const merged = buildCombinedFallbackResult(tgOutcome, webOutcome, priorWaOutcome);
+      session.nextStageIndex = 4;
+      session.waOutcome = null;
+
+      if (merged) {
+        session.sections.push(merged.text);
+        for (const srcName of merged.sourceLabel.split(' + ')) {
+          if (srcName && !session.sources.includes(srcName)) {
+            session.sources.push(srcName);
+          }
+        }
+        await pushStageSuccess(((Date.now() - stepStartedAt) / 1000).toFixed(1));
+        return;
+      }
+
+      session.missReasons.push(priorWaOutcome.reason, tgOutcome.reason, webOutcome.reason);
+      if (session.sections.length > 0) {
+        const sec = ((Date.now() - stepStartedAt) / 1000).toFixed(1);
+        await presentPhoneLookupPopup(targetTabId, {
+          jobId: session.jobId,
+          phone: session.displayPhone,
+          status: 'success',
+          hasMoreInfo: false,
+          nextSourceLabel: '',
+          meta: `${session.sources.join(' + ')} | No extra match (${sec}s)`,
+          text: buildAccumulatedText()
+        });
+        return;
+      }
+
       await presentPhoneLookupPopup(targetTabId, {
-        jobId,
-        phone: displayPhone,
-        status: 'success',
-        meta: `${merged.sourceLabel} | ${sec}s | Esc to close`,
-        text: merged.text
+        jobId: session.jobId,
+        phone: session.displayPhone,
+        status: 'error',
+        hasMoreInfo: false,
+        meta: 'No match',
+        error: session.missReasons.filter(Boolean).join('\n')
       });
-      return;
     }
-
-    missReasons.push(waOutcome.reason, tgOutcome.reason, webOutcome.reason);
-    await presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: displayPhone,
-      status: 'error',
-      meta: 'No match | Esc to close',
-      error: missReasons.filter(Boolean).join('\n')
-    });
   } catch (err) {
     if (err?.name === 'AbortError' || isStale()) return;
+    if (session.sections.length > 0) {
+      const hasMoreInfo = session.nextStageIndex < LOOKUP_STAGE_LABELS.length;
+      await presentPhoneLookupPopup(targetTabId, {
+        jobId: session.jobId,
+        phone: session.displayPhone,
+        status: 'success',
+        hasMoreInfo,
+        nextSourceLabel: hasMoreInfo ? LOOKUP_STAGE_LABELS[session.nextStageIndex] : '',
+        meta: `${session.sources.join(' + ')} | Extra info failed`,
+        text: buildAccumulatedText()
+      });
+      return;
+    }
     await presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: displayPhone,
+      jobId: session.jobId,
+      phone: session.displayPhone,
       status: 'error',
-      meta: 'Network error | Esc to close',
+      hasMoreInfo: false,
+      meta: 'Network error',
       error: err?.message || 'Lookup request failed.'
     });
   } finally {
-    if (activePhoneLookup?.jobId === jobId) {
+    if (activePhoneLookup?.jobId === session.jobId) {
       activePhoneLookup = null;
     }
   }
+}
+
+async function startPhoneLookup(rawQuery, targetTabId) {
+  const jobId = ++phoneLookupSeq;
+  if (isTokenManagerQuery(rawQuery)) {
+    abortActivePhoneLookup();
+    latestPhoneLookupSession = null;
+    const pool = await loadTokenPool();
+    const tokenPool = buildSanitizedPoolSummary(pool.entries);
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: 'Keys',
+      status: 'setup',
+      needsSetup: true,
+      manageOnly: true,
+      hasMoreInfo: false,
+      tokenPool,
+      tokenConfigured: tokenPool.configured,
+      tokenSuffix: tokenPool.suffix,
+      meta: `${tokenPool.activeCount}/${tokenPool.totalCount} active`,
+      error: tokenPool.configured
+        ? 'Manage pooled Apify tokens below. Paste key(s) or remove exhausted accounts.'
+        : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).'
+    });
+    return;
+  }
+
+  const e164 = formatLookupPhoneQuery(rawQuery);
+  if (!e164) {
+    latestPhoneLookupSession = null;
+    await presentPhoneLookupPopup(targetTabId, {
+      jobId,
+      phone: String(rawQuery || '').trim() || 'Invalid',
+      status: 'error',
+      hasMoreInfo: false,
+      meta: 'Invalid input',
+      error: 'Enter a valid phone number after t (e.g. t 9876543210 or t +12025550100).'
+    });
+    return;
+  }
+
+  const session = {
+    jobId,
+    e164,
+    displayPhone: formatDisplayPhoneNumber(e164),
+    targetTabId,
+    nextStageIndex: 0,
+    sections: [],
+    sources: [],
+    missReasons: [],
+    tcHitFreeCap: false,
+    waOutcome: null
+  };
+  latestPhoneLookupSession = session;
+  await executePhoneLookupSession(session, targetTabId, false);
+}
+
+async function startPhoneLookupExtraInfo(requestedJobId, senderTabId) {
+  const session = latestPhoneLookupSession;
+  if (!session) return;
+  if (requestedJobId && session.jobId !== requestedJobId) return;
+  if (session.nextStageIndex >= LOOKUP_STAGE_LABELS.length) return;
+  const targetTabId = senderTabId ?? session.targetTabId ?? null;
+  session.targetTabId = targetTabId;
+  await executePhoneLookupSession(session, targetTabId, true);
 }
 
 if (chrome.omnibox) {
@@ -2857,6 +2971,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       break;
     case 'phone_lookup_start':
       startPhoneLookup(msg.rawQuery, sender?.tab?.id ?? null);
+      sendResponse({ ok: true });
+      return false;
+    case 'phone_lookup_extra_info':
+      startPhoneLookupExtraInfo(Number(msg.jobId || 0), sender?.tab?.id ?? null);
       sendResponse({ ok: true });
       return false;
     case 'phone_lookup_abort':

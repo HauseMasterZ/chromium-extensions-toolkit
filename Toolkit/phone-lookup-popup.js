@@ -11,6 +11,8 @@
   let lastResultText = '';
   let lastPhoneText = '';
   let isCurrentlyLoading = false;
+  let hasMoreInfo = false;
+  let retryAction = 'phone_lookup_start';
   let tokenPanelOpen = false;
   let tokenManageOnly = false;
   let tokenRetryOnSave = false;
@@ -55,6 +57,8 @@
     currentHost = null;
     currentShadow = null;
     isCurrentlyLoading = false;
+    hasMoreInfo = false;
+    retryAction = 'phone_lookup_start';
     tokenPanelOpen = false;
     tokenManageOnly = false;
     tokenRetryOnSave = false;
@@ -438,6 +442,7 @@
         <div class="footer">
           <span class="meta" id="meta">Apify lookup</span>
           <div class="actions">
+            <button type="button" class="btn" id="extra-info-btn" disabled>Extra Info</button>
             <button type="button" class="btn" id="tokens-btn" aria-expanded="false">Tokens</button>
             <button type="button" class="btn" id="copy-btn" disabled>Copy</button>
           </div>
@@ -446,6 +451,7 @@
     `;
 
     const closeBtn = shadow.getElementById('close-btn');
+    const extraInfoBtn = shadow.getElementById('extra-info-btn');
     const tokensBtn = shadow.getElementById('tokens-btn');
     const copyBtn = shadow.getElementById('copy-btn');
     const tokenList = shadow.getElementById('token-list');
@@ -494,7 +500,10 @@
           tokenRetryOnSave = false;
           userToggledTokenPanel = false;
           applyTokenPoolResponse(shadow, res, false);
-          chrome.runtime?.sendMessage?.({ action: 'phone_lookup_start', rawQuery: lastPhoneText }, () => {
+          const msg = (retryAction === 'phone_lookup_extra_info' && activeJobId)
+            ? { action: 'phone_lookup_extra_info', jobId: activeJobId }
+            : { action: 'phone_lookup_start', rawQuery: lastPhoneText };
+          chrome.runtime?.sendMessage?.(msg, () => {
             if (chrome.runtime.lastError) return;
           });
         } else {
@@ -546,6 +555,16 @@
         if (tokenInput) tokenInput.value = '';
         applyTokenPoolResponse(shadow, res, false);
         requestAnimationFrame(() => tokenInput?.focus());
+      });
+    });
+
+    extraInfoBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!hasMoreInfo || isCurrentlyLoading || !activeJobId) return;
+      extraInfoBtn.disabled = true;
+      chrome.runtime?.sendMessage?.({ action: 'phone_lookup_extra_info', jobId: activeJobId }, () => {
+        if (chrome.runtime.lastError) return;
       });
     });
 
@@ -646,11 +665,14 @@
     const phoneEl = shadow.getElementById('phone');
     const bodyEl = shadow.getElementById('body');
     const metaEl = shadow.getElementById('meta');
+    const extraInfoBtn = shadow.getElementById('extra-info-btn');
     const copyBtn = shadow.getElementById('copy-btn');
     const tokenInput = shadow.getElementById('token-input');
 
     const status = payload.status || 'loading';
     isCurrentlyLoading = status === 'loading';
+    hasMoreInfo = Boolean(payload.hasMoreInfo);
+    retryAction = payload.retryAction === 'phone_lookup_extra_info' ? 'phone_lookup_extra_info' : 'phone_lookup_start';
     lastPhoneText = payload.phone || '';
     phoneEl.textContent = lastPhoneText || 'Lookup';
 
@@ -664,12 +686,23 @@
       ? 'body setup manage'
       : `body ${status}`;
     copyBtn.textContent = 'Copy';
+    if (extraInfoBtn) {
+      if (tokenManageOnly) {
+        extraInfoBtn.style.display = 'none';
+      } else {
+        extraInfoBtn.style.display = 'inline-block';
+        extraInfoBtn.disabled = showTokenPrompt || isCurrentlyLoading || !hasMoreInfo;
+        extraInfoBtn.title = hasMoreInfo
+          ? (payload.nextSourceLabel ? `Query next API: ${payload.nextSourceLabel}` : 'Query next API in queue')
+          : 'No more APIs in queue';
+      }
+    }
 
     if (showTokenPrompt) {
-      lastResultText = '';
+      lastResultText = payload.preservedText || '';
       bodyEl.textContent = payload.error || 'Enter your Apify API token below (Settings > API & Integrations on console.apify.com).';
       metaEl.textContent = payload.meta || 'Token required';
-      copyBtn.disabled = true;
+      copyBtn.disabled = !lastResultText;
       tokenRetryOnSave = !tokenManageOnly;
       tokenPanelOpen = true;
       refreshTokenSection(shadow, status === 'error');
@@ -682,10 +715,14 @@
       }
       requestAnimationFrame(() => tokenInput?.focus());
     } else if (status === 'loading') {
-      lastResultText = '';
+      lastResultText = payload.preservedText || '';
       bodyEl.textContent = payload.text || 'Searching...';
+      if (lastResultText) {
+        bodyEl.className = 'body';
+        bodyEl.scrollTop = bodyEl.scrollHeight;
+      }
       metaEl.textContent = payload.meta || 'Apify lookup';
-      copyBtn.disabled = true;
+      copyBtn.disabled = !lastResultText;
       tokenRetryOnSave = false;
       tokenPanelOpen = userToggledTokenPanel;
       refreshTokenSection(shadow, false);
@@ -706,6 +743,7 @@
       tokenPanelOpen = userToggledTokenPanel;
       refreshTokenSection(shadow, false);
     }
+    metaEl.title = metaEl.textContent || '';
   }
 
   window.__ctoolkitPhoneLookupPopup = {
