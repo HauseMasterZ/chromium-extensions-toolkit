@@ -32,11 +32,12 @@
     const isInjectable = tab?.url && !/^(chrome|edge|devtools|about):|(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/.test(tab.url);
 
     const VOLUME_DEFAULT_PERCENT = 100;
+    const VOLUME_MAX_PERCENT = 250;
     const VOLUME_STEP_PERCENT = 5;
 
     const applyVolumePercent = (pct, sendToTab = true) => {
       if (!volumeInput) return;
-      const clamped = Math.max(0, Math.min(VOLUME_DEFAULT_PERCENT, pct));
+      const clamped = Math.max(0, Math.min(VOLUME_MAX_PERCENT, pct));
       const isDefault = clamped === VOLUME_DEFAULT_PERCENT;
       volumeInput.value = isDefault ? '' : String(clamped);
       volumeBox?.classList.toggle('is-default', isDefault);
@@ -49,7 +50,7 @@
       if (!volumeInput || volumeInput.disabled) return;
       const parsed = parseInt(volumeInput.value, 10);
       const cur = isNaN(parsed) ? VOLUME_DEFAULT_PERCENT : parsed;
-      const next = Math.max(0, Math.min(VOLUME_DEFAULT_PERCENT, cur + delta));
+      const next = Math.max(0, Math.min(VOLUME_MAX_PERCENT, cur + delta));
       if (next !== cur) {
         applyVolumePercent(next, true);
       }

@@ -2,14 +2,75 @@
   if (window.__volumeControllerInjected) return;
   window.__volumeControllerInjected = true;
 
+  const MAX_VOLUME_GAIN = 2.5;
   let currentVolume = 1.0;
   let isObserving = false;
+  let audioCtx = null;
+  let isResumeListenerAttached = false;
+  const wiredMedia = new WeakMap();
 
+  function resumeAudioContextIfNeeded() {
+    if (!audioCtx || audioCtx.state !== 'suspended') return;
+    audioCtx.resume().then(() => {
+      if (isResumeListenerAttached && audioCtx && audioCtx.state === 'running') {
+        document.removeEventListener('play', onMediaPlayResume, true);
+        isResumeListenerAttached = false;
+      }
+    }).catch(() => {});
+  }
+
+  function onMediaPlayResume() {
+    resumeAudioContextIfNeeded();
+  }
+
+  function ensureGainNode(element) {
+    let entry = wiredMedia.get(element);
+    if (entry) return entry;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    try {
+      if (!audioCtx) {
+        audioCtx = new AudioCtx();
+      }
+      if (audioCtx.state === 'suspended' && !isResumeListenerAttached) {
+        document.addEventListener('play', onMediaPlayResume, true);
+        isResumeListenerAttached = true;
+      }
+      const source = audioCtx.createMediaElementSource(element);
+      const gainNode = audioCtx.createGain();
+      source.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+      entry = { source, gainNode };
+      wiredMedia.set(element, entry);
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  function applyVolumeToElement(element) {
+    const baseVol = Math.min(1.0, currentVolume);
+    if (element.volume !== baseVol) {
+      element.volume = baseVol;
+    }
+    const existing = wiredMedia.get(element);
+    if (currentVolume > 1.0) {
+      const wired = existing || ensureGainNode(element);
+      if (wired) {
+        wired.gainNode.gain.value = currentVolume;
+        resumeAudioContextIfNeeded();
+      }
+    } else if (existing) {
+      existing.gainNode.gain.value = 1.0;
+    }
+  }
 
   function applyVolumeAll() {
     const media = document.querySelectorAll('audio, video');
     for (let i = 0; i < media.length; i++) {
-      media[i].volume = currentVolume;
+      applyVolumeToElement(media[i]);
     }
   }
 
@@ -24,7 +85,7 @@
         const node = added[j];
         if (node.nodeType === 1) {
           if (node.nodeName === 'AUDIO' || node.nodeName === 'VIDEO') {
-            node.volume = currentVolume;
+            applyVolumeToElement(node);
           } else if (!needsSubtreeScan && (node.firstElementChild || node.childNodes.length > 0)) {
             needsSubtreeScan = true;
           }
@@ -66,7 +127,7 @@
     if (request.action === 'setVolume') {
       const vol = Number(request.volume);
       if (!isNaN(vol)) {
-        currentVolume = Math.max(0, Math.min(1, vol));
+        currentVolume = Math.max(0, Math.min(MAX_VOLUME_GAIN, vol));
         applyVolumeAll();
         updateObserverState();
       }
