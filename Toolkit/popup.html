@@ -71,60 +71,6 @@
             gap: 6px;
         }
 
-        /* Volume Slider */
-        .slider-wrapper {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }
-
-        #volumeValue {
-            font-size: 14px;
-            font-weight: 500;
-            color: var(--accent-color);
-            min-width: 42px;
-            text-align: right;
-        }
-
-        input[type="range"] {
-            -webkit-appearance: none;
-            width: 100%;
-            background: transparent;
-        }
-
-        input[type="range"]:focus {
-            outline: none;
-        }
-
-        input[type="range"]::-webkit-slider-runnable-track {
-            width: 100%;
-            height: 4px;
-            cursor: pointer;
-            background: var(--toggle-bg);
-            border-radius: 2px;
-            transition: background 0.2s;
-        }
-
-        input[type="range"]:hover::-webkit-slider-runnable-track {
-            background: var(--border-color);
-        }
-
-        input[type="range"]::-webkit-slider-thumb {
-            -webkit-appearance: none;
-            height: 16px;
-            width: 16px;
-            border-radius: 50%;
-            background: var(--text-main);
-            cursor: pointer;
-            margin-top: -6px;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.5);
-            transition: transform 0.1s;
-        }
-
-        input[type="range"]:active::-webkit-slider-thumb {
-            transform: scale(1.1);
-        }
-
         /* Toggles */
         .toggle-group {
             display: flex;
@@ -371,21 +317,19 @@
 
     <div>
         <div class="section-header">
-            <span>Tab Volume</span>
+            <span>Features</span>
             <a id="btnEditShortcuts" class="edit-shortcuts-btn" title="Edit keyboard shortcuts">Edit Shortcuts</a>
         </div>
-        <div class="card">
-            <div class="slider-wrapper">
-                <input type="range" id="volumeSlider" min="0" max="100" value="100">
-                <div id="volumeValue">100%</div>
-            </div>
-        </div>
-    </div>
-
-    <div>
-        <div class="section-header">Features</div>
         <div class="toggle-group">
-            
+
+            <label class="toggle-row" for="volumeInput" id="rowTabVolume">
+                <span>Tab Volume</span>
+                <div class="display-zoom-box is-default" id="volumeBox" title="Tab volume override (0% - 100%)">
+                    <input type="number" class="display-zoom-input" id="volumeInput" placeholder="100" value="" min="0" max="100" step="5">
+                    <span class="zoom-unit">%</span>
+                </div>
+            </label>
+
             <label class="toggle-row" for="toggleDarkMode">
                 <span>Dark Mode</span>
                 <div class="switch">

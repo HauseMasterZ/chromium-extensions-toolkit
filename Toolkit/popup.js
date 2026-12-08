@@ -1,7 +1,7 @@
 (() => {
   document.addEventListener('DOMContentLoaded', async () => {
-    const slider = document.getElementById('volumeSlider');
-    const display = document.getElementById('volumeValue');
+    const volumeInput = document.getElementById('volumeInput');
+    const volumeBox = document.getElementById('volumeBox');
     const darkModeToggle = document.getElementById('toggleDarkMode');
     const btnEditShortcuts = document.getElementById('btnEditShortcuts');
     const inputSeekSeconds = document.getElementById('inputSeekSeconds');
@@ -31,6 +31,30 @@
     const tab = tabQueryRes?.[0];
     const isInjectable = tab?.url && !/^(chrome|edge|devtools|about):|(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/.test(tab.url);
 
+    const VOLUME_DEFAULT_PERCENT = 100;
+    const VOLUME_STEP_PERCENT = 5;
+
+    const applyVolumePercent = (pct, sendToTab = true) => {
+      if (!volumeInput) return;
+      const clamped = Math.max(0, Math.min(VOLUME_DEFAULT_PERCENT, pct));
+      const isDefault = clamped === VOLUME_DEFAULT_PERCENT;
+      volumeInput.value = isDefault ? '' : String(clamped);
+      volumeBox?.classList.toggle('is-default', isDefault);
+      if (sendToTab && tab?.id && isInjectable) {
+        chrome.tabs.sendMessage(tab.id, { action: 'setVolume', volume: clamped / 100 }).catch(() => {});
+      }
+    };
+
+    const stepVolumePercent = (delta) => {
+      if (!volumeInput || volumeInput.disabled) return;
+      const parsed = parseInt(volumeInput.value, 10);
+      const cur = isNaN(parsed) ? VOLUME_DEFAULT_PERCENT : parsed;
+      const next = Math.max(0, Math.min(VOLUME_DEFAULT_PERCENT, cur + delta));
+      if (next !== cur) {
+        applyVolumePercent(next, true);
+      }
+    };
+
     // 1. Parallelize tab inspections (Volume, Dark Mode, and Custom Seek)
     if (isInjectable && tab?.id) {
       const initVolume = (async () => {
@@ -45,8 +69,7 @@
             res = await chrome.tabs.sendMessage(tab.id, { action: 'getVolume' }).catch(() => null);
           }
           if (res?.volume !== undefined) {
-            slider.value = Math.round(res.volume * 100);
-            display.textContent = `${slider.value}%`;
+            applyVolumePercent(Math.round(res.volume * 100), false);
           }
         } catch {}
       })();
@@ -88,19 +111,45 @@
 
       Promise.all([initVolume, initDarkMode, initSeek]);
     } else {
+      if (volumeInput) {
+        volumeInput.disabled = true;
+        volumeInput.closest('.toggle-row')?.classList.add('disabled');
+      }
       darkModeToggle?.closest('.toggle-row')?.classList.add('disabled');
       if (toggleCustomSeek) {
         toggleCustomSeek.closest('.toggle-row')?.classList.add('disabled');
       }
     }
 
-    slider?.addEventListener('input', (e) => {
-      const volumeValue = e.target.value;
-      display.textContent = `${volumeValue}%`;
-      if (tab?.id && isInjectable) {
-        chrome.tabs.sendMessage(tab.id, { action: 'setVolume', volume: volumeValue / 100 }).catch(() => {});
-      }
-    });
+    if (volumeInput) {
+      volumeInput.addEventListener('change', () => {
+        const raw = volumeInput.value.trim();
+        if (raw === '') {
+          applyVolumePercent(VOLUME_DEFAULT_PERCENT, true);
+          return;
+        }
+        const parsed = parseInt(raw, 10);
+        applyVolumePercent(isNaN(parsed) ? VOLUME_DEFAULT_PERCENT : parsed, true);
+      });
+
+      volumeInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          volumeInput.blur();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          stepVolumePercent(VOLUME_STEP_PERCENT);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          stepVolumePercent(-VOLUME_STEP_PERCENT);
+        }
+      });
+
+      (volumeBox || volumeInput).addEventListener('wheel', (e) => {
+        if (volumeInput.disabled) return;
+        e.preventDefault();
+        stepVolumePercent(e.deltaY < 0 ? VOLUME_STEP_PERCENT : -VOLUME_STEP_PERCENT);
+      }, { passive: false });
+    }
 
     darkModeToggle?.addEventListener('change', () => {
       if (isInjectable && tab?.id) {
