@@ -785,6 +785,7 @@ struct DisplayDeviceItem {
     int strobing = -1;
     int mprt = -1;
     int freeSync = -1;
+    int dcr = -1;
     int vcpMask = -1;
     std::vector<int> colorPresets;
 };
@@ -812,7 +813,7 @@ struct TelemetryUpdateItem {
     int contrastVal = -1;
     int rGain = -1, gGain = -1, bGain = -1;
     int preset = -1;
-    int input = -1, strobing = -1, mprt = -1, od = -1, fs = -1;
+    int input = -1, strobing = -1, mprt = -1, od = -1, fs = -1, dcr = -1;
     int vcpMask = -1;
     bool hasColorPresets = false;
     std::vector<int> colorPresets;
@@ -826,6 +827,7 @@ constexpr int VCP_MASK_FREESYNC = 1 << 3;
 constexpr int VCP_MASK_VRB_E5 = 1 << 4;
 constexpr int VCP_MASK_VRB_EF = 1 << 5;
 constexpr int VCP_MASK_OVERDRIVE = 1 << 6;
+constexpr int VCP_MASK_DCR = 1 << 7;
 
 std::atomic<bool> IsRunning{true};
 std::atomic<bool> HasProbed{false};
@@ -1622,10 +1624,22 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             }
         }
     } else if (ctrl == "freesync") {
+        if (hasTarget && StartsWithCaseInsensitive(target.pnpId, "LEN")) {
+            return false;
+        }
         ddcOk = WriteVcpWithRetry(target, hasTarget, 0xEA, (uint32_t)val);
         if (ddcOk && hasTarget) {
             std::lock_guard<std::mutex> lock(SyncMutex);
             for (auto& m : CurrentMonitors) if (m.id == target.id) { m.freeSync = val; break; }
+        }
+    } else if (ctrl == "dcr") {
+        if (!hasTarget || !StartsWithCaseInsensitive(target.pnpId, "LEN")) {
+            return false;
+        }
+        ddcOk = WriteVcpWithRetry(target, hasTarget, 0xEA, (uint32_t)val);
+        if (ddcOk && hasTarget) {
+            std::lock_guard<std::mutex> lock(SyncMutex);
+            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.dcr = val; break; }
         }
     }
     return ddcOk;
@@ -1749,7 +1763,8 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                 u.friendlyName = GetMonitorFriendlyNameFromEdid(bound.pnpId);
             }
 
-            // 4. Input Source (0x60) & FreeSync (0xEA)
+            // 4. Input Source (0x60) & Vendor 0xEA (DCR on LEN monitors; FreeSync/VRR elsewhere)
+            const bool isLenovo = StartsWithCaseInsensitive(bound.pnpId, "LEN");
             bool suspectInput = false;
             if (!hasMask || (cachedMask & VCP_MASK_INPUT_SOURCE) != 0) {
                 if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x60, &pvct, &vCur, &vMax)) {
@@ -1764,13 +1779,22 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
             }
 
             bool suspectEa = false;
-            if (!hasMask || (cachedMask & VCP_MASK_FREESYNC) != 0) {
+            auto recordEaValue = [&](DWORD eaVal) {
+                if (isLenovo) {
+                    u.dcr = (int)eaVal;
+                    discoveredMask |= VCP_MASK_DCR;
+                } else {
+                    u.fs = (int)eaVal;
+                    discoveredMask |= VCP_MASK_FREESYNC;
+                }
+            };
+            const int eaMaskBits = isLenovo ? (VCP_MASK_DCR | VCP_MASK_FREESYNC) : VCP_MASK_FREESYNC;
+            if (!hasMask || (cachedMask & eaMaskBits) != 0) {
                 if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0xEA, &pvct, &vCur, &vMax)) {
                     if (hasPrev && vCur == prevCur && vMax == prevMax) {
                         suspectEa = true;
                     } else {
-                        u.fs = (int)vCur;
-                        discoveredMask |= VCP_MASK_FREESYNC;
+                        recordEaValue(vCur);
                         hasPrev = true; prevCur = vCur; prevMax = vMax;
                     }
                 }
@@ -1797,8 +1821,7 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
 
             if (suspectEa && hasPrev && GetVCPFeatureAndVCPFeatureReply(hPhys, 0xEA, &pvct, &vCur, &vMax)) {
                 if (!(vCur == prevCur && vMax == prevMax)) {
-                    u.fs = (int)vCur;
-                    discoveredMask |= VCP_MASK_FREESYNC;
+                    recordEaValue(vCur);
                     prevCur = vCur; prevMax = vMax;
                 }
             }
@@ -1914,6 +1937,7 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                         m.strobing = u.strobing;
                         m.mprt = u.mprt;
                         m.freeSync = u.fs;
+                        m.dcr = u.dcr;
                     }
                     break;
                 }
@@ -2279,6 +2303,7 @@ std::string BuildTelemetryJson(
             sb += "\"strobing\":" + std::to_string(m.strobing) + ",";
             sb += "\"mprt\":" + std::to_string(m.mprt) + ",";
             sb += "\"freeSync\":" + std::to_string(m.freeSync) + ",";
+            sb += "\"dcr\":" + std::to_string(m.dcr) + ",";
             sb += "\"gameMode\":-1,";
             sb += "\"superSharpness\":-1,";
             sb += "\"blueLight\":-1,";

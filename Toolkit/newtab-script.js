@@ -180,6 +180,10 @@ const EXTERNAL_MONITOR_FEATURES = [
         { value: 0, text: 'Off' },
         { value: 1, text: 'On' }
     ]},
+    { key: 'dcr', label: 'DCR', type: 'select', options: [
+        { value: 0, text: 'Off' },
+        { value: 1, text: 'On' }
+    ]},
     { key: 'volume', label: 'Volume', type: 'volume', min: 0, max: 100 },
     { key: 'inputSource', label: 'Input Source', type: 'select', options: [
         { value: 15, text: 'DisplayPort 1' },
@@ -258,6 +262,26 @@ function getFilteredColorPresetOptions(baseOptions, m) {
         }
     }
     return filtered.length > 0 ? filtered : baseOptions;
+}
+
+function normalizeMonitorFeatures(m) {
+    if (!m) return m;
+    const id = m.pnpId || m.id;
+    if (m.isInternal) {
+        return id && id !== m.id ? { ...m, id } : m;
+    }
+    const pnp = (id || '').toUpperCase();
+    // Legacy host binaries map LEN 0xEA into `freeSync`; remap it to `dcr` and hide unverified `freeSync`.
+    if (pnp.startsWith('LEN') && m.dcr === undefined && typeof m.freeSync === 'number' && m.freeSync >= 0) {
+        return {
+            ...m,
+            id,
+            dcr: m.freeSync,
+            freeSync: -1,
+            _legacyDcrViaFreeSync: true
+        };
+    }
+    return id && id !== m.id ? { ...m, id } : m;
 }
 
 let infoState = 1; // Default is always State 1: Weather (1: Weather, 2: Empty, 3: Telemetry)
@@ -390,9 +414,13 @@ function executeHardwareDispatch(mid, ctrl, numVal) {
             return;
         }
     }
+    if (ctrl === 'freeSync' && targetMon && (targetMon.pnpId || targetMon.id || '').toUpperCase().startsWith('LEN')) {
+        return;
+    }
     if (targetMon) {
         targetMon[ctrl] = numVal;
     }
+    const wireCtrl = (ctrl === 'dcr' && targetMon?._legacyDcrViaFreeSync) ? 'freeSync' : ctrl;
     const pnp = targetMon?.pnpId || mid;
     const gdi = targetMon?.gdiDevice;
 
@@ -401,7 +429,7 @@ function executeHardwareDispatch(mid, ctrl, numVal) {
         monitorId: mid,
         pnpId: pnp,
         gdiDevice: gdi,
-        control: ctrl,
+        control: wireCtrl,
         value: numVal,
         isInternal: Boolean(targetMon?.isInternal || (typeof mid === 'string' && mid.toLowerCase().includes('internal')) || (gdi && gdi.includes('DISPLAY1')))
     };
@@ -518,13 +546,14 @@ const CANONICAL_FEATURE_LABELS = {
     overdrive: 'Overdrive',
     strobing: 'VRB / MPRT',
     freeSync: 'FreeSync / VRR',
+    dcr: 'DCR',
     inputSource: 'Input Source'
 };
 
 const ALLOWED_FEATURE_KEYS = [
     'brightness', 'contrast',
     'colorPreset', 'gainR', 'gainG', 'gainB',
-    'overdrive', 'strobing', 'freeSync',
+    'overdrive', 'strobing', 'freeSync', 'dcr',
     'inputSource'
 ];
 
@@ -610,10 +639,8 @@ function renderPanelControls(monitors) {
 
     panelControlsEl.style.marginTop = '0';
 
-    // Ensure every monitor uses its canonical pnpId as primary identifier (avoid redundant copy if already normalized)
-    const normalizedMonitors = (monitors.length > 0 && monitors[0].pnpId && monitors[0].id === monitors[0].pnpId)
-        ? monitors
-        : monitors.map(m => (m.pnpId && m.id !== m.pnpId ? { ...m, id: m.pnpId } : m));
+    // Ensure every monitor uses normalized canonical fields and pnpId as primary identifier
+    const normalizedMonitors = monitors.map(normalizeMonitorFeatures);
 
     // Sort monitors strictly by authoritative windowsDisplayNumber ascending (1, 2, 3...)
     const sortedMonitors = [...normalizedMonitors].sort((a, b) => {
@@ -638,10 +665,11 @@ function renderPanelControls(monitors) {
         const od = (typeof m.overdrive === 'number' && m.overdrive >= 0);
         const str = (typeof m.strobing === 'number' && m.strobing >= 0);
         const fs = (typeof m.freeSync === 'number' && m.freeSync >= 0);
+        const dcr = (typeof m.dcr === 'number' && m.dcr >= 0);
         const inp = (typeof m.inputSource === 'number' && m.inputSource >= 0);
         const cp = (typeof m.colorPreset === 'number' && m.colorPreset >= 0);
         const cpOpts = (getSupportedColorPresetsForMonitor(m) || []).join(',');
-        return `${m.id}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
+        return `${m.id}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
     }).join('|');
     const existingGrid = panelControlsEl.querySelector('.panel-controls-grid') || panelControlsEl.querySelector('table');
 
@@ -1198,10 +1226,7 @@ function renderTelemetry(response) {
     if (response.hasProbed === true && !isProbeInProgress) {
         hasMonitorProbeCompleted = true;
         if (Array.isArray(response.monitors) && response.monitors.length > 0) {
-            latestMonitors = response.monitors.map(m => ({
-                ...m,
-                id: m.pnpId || m.id
-            }));
+            latestMonitors = response.monitors.map(normalizeMonitorFeatures);
         } else if (Array.isArray(response.monitors) && response.monitors.length === 0) {
             latestMonitors = [];
         }
