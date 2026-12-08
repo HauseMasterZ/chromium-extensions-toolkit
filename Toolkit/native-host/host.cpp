@@ -1998,7 +1998,7 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
     if (WakeSignal) SetEvent(WakeSignal);
 }
 
-void RequestEmpiricalProbe(int probeId = 0, bool forceRebind = false) {
+void RequestEmpiricalProbe(int probeId, bool forceRebind) {
     {
         std::lock_guard<std::mutex> lock(SyncMutex);
         if (probeId > PendingProbeId.load()) PendingProbeId.store(probeId);
