@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -785,6 +786,7 @@ struct DisplayDeviceItem {
     int mprt = -1;
     int freeSync = -1;
     int vcpMask = -1;
+    std::vector<int> colorPresets;
 };
 
 struct BoundPhysicalMonitor {
@@ -799,6 +801,7 @@ struct BoundPhysicalMonitor {
     int height = 0;
     bool isInternal = false;
     int initialBrightness = -1;
+    std::vector<int> supportedColorPresets;
 };
 
 struct TelemetryUpdateItem {
@@ -811,6 +814,8 @@ struct TelemetryUpdateItem {
     int preset = -1;
     int input = -1, strobing = -1, mprt = -1, od = -1, fs = -1;
     int vcpMask = -1;
+    bool hasColorPresets = false;
+    std::vector<int> colorPresets;
     std::string friendlyName;
 };
 
@@ -837,6 +842,7 @@ std::vector<DisplayDeviceItem> CurrentMonitors;
 std::vector<BoundPhysicalMonitor> BoundMonitors;
 std::map<std::string, std::string> SavedFriendlyNames;
 std::unordered_map<std::string, int> SavedVcpMasks;
+std::unordered_map<std::string, std::vector<int>> SavedColorPresets;
 std::unordered_map<std::string, std::string> EdidNameCache;
 std::string SavedInternalPnpId;
 std::mutex SyncMutex;
@@ -1123,6 +1129,69 @@ bool InvokeWmiSetBrightness(uint8_t val) {
     return result;
 }
 
+std::vector<int> ParseVcpSupportedValues(const std::string& cap, const std::string& targetCode) {
+    std::vector<int> result;
+    const std::string wantCode = ToLowerAscii(targetCode);
+    int depth = 0;
+    size_t i = 0;
+    size_t n = cap.size();
+    while (i < n) {
+        char c = cap[i];
+        if (c == '(') { depth++; i++; continue; }
+        if (c == ')') { depth = std::max(0, depth - 1); i++; continue; }
+        if (depth == 1 && (c == 'v' || c == 'V') && i + 4 <= n && ToLowerAscii(cap.substr(i, 4)) == "vcp(") {
+            i += 4;
+            int vcpBaseDepth = depth + 1;
+            depth = vcpBaseDepth;
+            while (i < n && depth >= vcpBaseDepth) {
+                if (cap[i] == '(') { depth++; i++; continue; }
+                if (cap[i] == ')') { depth--; i++; continue; }
+                if (depth == vcpBaseDepth && std::isxdigit((unsigned char)cap[i])) {
+                    size_t tokStart = i;
+                    while (i < n && std::isxdigit((unsigned char)cap[i])) i++;
+                    std::string codeTok = cap.substr(tokStart, i - tokStart);
+                    while (i < n && cap[i] == ' ') i++;
+                    if (i < n && cap[i] == '(') {
+                        i++;
+                        int listDepth = vcpBaseDepth + 1;
+                        depth = listDepth;
+                        bool isMatch = (ToLowerAscii(codeTok) == wantCode);
+                        while (i < n && depth >= listDepth) {
+                            if (cap[i] == '(') { depth++; i++; continue; }
+                            if (cap[i] == ')') { depth--; i++; continue; }
+                            if (isMatch && depth == listDepth && std::isxdigit((unsigned char)cap[i])) {
+                                size_t vStart = i;
+                                while (i < n && std::isxdigit((unsigned char)cap[i])) i++;
+                                int v = (int)std::strtol(cap.substr(vStart, i - vStart).c_str(), nullptr, 16);
+                                if (std::find(result.begin(), result.end(), v) == result.end()) {
+                                    result.push_back(v);
+                                }
+                            } else {
+                                i++;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i++;
+            }
+            break;
+        }
+        i++;
+    }
+    return result;
+}
+
+std::vector<int> ReadMonitorSupportedColorPresets(HANDLE hPhys) {
+    DWORD capLen = 0;
+    if (!GetCapabilitiesStringLength(hPhys, &capLen) || capLen == 0) return {};
+    std::string cap((size_t)capLen, '\0');
+    if (!CapabilitiesRequestAndCapabilitiesReply(hPhys, &cap[0], capLen)) return {};
+    size_t nulPos = cap.find('\0');
+    if (nulPos != std::string::npos) cap.resize(nulPos);
+    return ParseVcpSupportedValues(cap, "14");
+}
+
 void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyNames, bool signalWake = false) {
     if (friendlyNames && friendlyNames != &SavedFriendlyNames) {
         for (const auto& kvp : *friendlyNames) {
@@ -1234,6 +1303,14 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
                         b.height = raw.height;
                         b.isInternal = false;
                         b.initialBrightness = -1;
+                        std::string presetCacheKey = ToLowerAscii(!b.pnpId.empty() ? b.pnpId : b.id);
+                        if (!presetCacheKey.empty()) {
+                            std::lock_guard<std::mutex> lock(SyncMutex);
+                            auto itCap = SavedColorPresets.find(presetCacheKey);
+                            if (itCap != SavedColorPresets.end()) {
+                                b.supportedColorPresets = itCap->second;
+                            }
+                        }
                         boundList.push_back(std::move(b));
                         ddcIndex++;
                     }
@@ -1305,6 +1382,7 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
             item.gainR = b.isInternal ? internalGainR : -1;
             item.gainG = b.isInternal ? internalGainG : -1;
             item.gainB = b.isInternal ? internalGainB : -1;
+            item.colorPresets = b.supportedColorPresets;
             initialDevList.push_back(std::move(item));
         }
 
@@ -1481,10 +1559,25 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             for (auto& m : CurrentMonitors) if (m.id == target.id) { m.gainB = val; break; }
         }
     } else if (ctrl == "preset" || ctrl == "colorpreset") {
-        ddcOk = WriteVcpWithRetry(target, hasTarget, 0x14, (uint32_t)val);
+        int targetVal = val;
+        if (!target.supportedColorPresets.empty()) {
+            auto hasCode = [&](int code) {
+                return std::find(target.supportedColorPresets.begin(), target.supportedColorPresets.end(), code) != target.supportedColorPresets.end();
+            };
+            if (!hasCode(targetVal)) {
+                if (targetVal == 11 && hasCode(12)) {
+                    targetVal = 12;
+                } else if (targetVal == 12 && hasCode(11)) {
+                    targetVal = 11;
+                } else {
+                    return false;
+                }
+            }
+        }
+        ddcOk = WriteVcpWithRetry(target, hasTarget, 0x14, (uint32_t)targetVal);
         if (ddcOk && hasTarget) {
             int rG = -1, gG = -1, bG = -1;
-            if (val == 11 || val == 12) {
+            if (targetVal == 11 || targetVal == 12) {
                 MC_VCP_CODE_TYPE pv;
                 DWORD cur = 0, mx = 0;
                 HANDLE hp = target.hPhys;
@@ -1495,7 +1588,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             std::lock_guard<std::mutex> lock(SyncMutex);
             for (auto& m : CurrentMonitors) {
                 if (m.id == target.id) {
-                    m.colorPreset = val;
+                    m.colorPreset = targetVal;
                     if (rG >= 0) m.gainR = rG;
                     if (gG >= 0) m.gainG = gG;
                     if (bG >= 0) m.gainB = bG;
@@ -1595,23 +1688,39 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
             }
 
             int cachedMask = -1;
-            if (!forceFullDiscovery) {
+            bool needCapPresets = forceFullDiscovery;
+            {
                 std::lock_guard<std::mutex> lock(SyncMutex);
                 std::string cacheKey = ToLowerAscii(!bound.pnpId.empty() ? bound.pnpId : bound.id);
-                auto itMask = SavedVcpMasks.find(cacheKey);
-                if (!cacheKey.empty() && itMask != SavedVcpMasks.end() && itMask->second >= 0) {
-                    cachedMask = itMask->second;
+                if (!forceFullDiscovery && !cacheKey.empty()) {
+                    auto itMask = SavedVcpMasks.find(cacheKey);
+                    if (itMask != SavedVcpMasks.end() && itMask->second >= 0) {
+                        cachedMask = itMask->second;
+                    }
+                    auto itCap = SavedColorPresets.find(cacheKey);
+                    if (itCap != SavedColorPresets.end()) {
+                        u.colorPresets = itCap->second;
+                        u.hasColorPresets = true;
+                    } else {
+                        needCapPresets = true;
+                    }
+                } else {
+                    needCapPresets = true;
                 }
             }
             bool hasMask = (cachedMask >= 0);
 
-            // 2. Empirical Color Preset
+            // 2. Empirical Color Preset (+ one-time MCCS 14(...) capability discovery)
             if (!hasMask || (cachedMask & VCP_MASK_COLOR_PRESET) != 0) {
                 if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x14, &pvct, &vCur, &vMax)) {
                     u.preset = (int)vCur;
                     discoveredMask |= VCP_MASK_COLOR_PRESET;
                     hasPreset = true; presetCur = vCur; presetMax = vMax;
                     hasPrev = true; prevCur = vCur; prevMax = vMax;
+                    if (needCapPresets) {
+                        u.colorPresets = ReadMonitorSupportedColorPresets(hPhys);
+                        u.hasColorPresets = true;
+                    }
                 }
             }
 
@@ -1774,6 +1883,17 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                         if (!u.isInternal) {
                             std::string cacheKey = ToLowerAscii(!m.pnpId.empty() ? m.pnpId : m.id);
                             if (!cacheKey.empty()) SavedVcpMasks[cacheKey] = u.vcpMask;
+                        }
+                    }
+                    if (u.hasColorPresets && !u.isInternal) {
+                        m.colorPresets = u.colorPresets;
+                        std::string cacheKey = ToLowerAscii(!m.pnpId.empty() ? m.pnpId : m.id);
+                        if (!cacheKey.empty()) SavedColorPresets[cacheKey] = u.colorPresets;
+                        for (auto& bm : BoundMonitors) {
+                            if (bm.id == m.id) {
+                                bm.supportedColorPresets = u.colorPresets;
+                                break;
+                            }
                         }
                     }
                     if (u.isInternal) {
@@ -2142,6 +2262,14 @@ std::string BuildTelemetryJson(
             sb += "\"volume\":-1,";
             sb += "\"inputSource\":" + std::to_string(m.inputSource) + ",";
             sb += "\"colorPreset\":" + std::to_string(m.colorPreset) + ",";
+            if (!m.colorPresets.empty()) {
+                sb += "\"colorPresets\":[";
+                for (size_t cpIdx = 0; cpIdx < m.colorPresets.size(); cpIdx++) {
+                    if (cpIdx > 0) sb.push_back(',');
+                    sb += std::to_string(m.colorPresets[cpIdx]);
+                }
+                sb += "],";
+            }
             sb += "\"powerMode\":-1,";
             sb += "\"gamma\":-1,";
             sb += "\"blackBoost\":-1,";

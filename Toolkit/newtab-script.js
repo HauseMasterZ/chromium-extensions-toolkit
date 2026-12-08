@@ -226,6 +226,40 @@ const ColorPresetAdapter = {
     }
 };
 
+// Fallback capability presets when native host binary has not yet emitted MCCS `colorPresets`.
+// Empirically verified on Acer VG271U M3 (ACR10B0): `vcp(... 14(05 06 08 0B) ...)` does not expose 0x01 (sRGB).
+const EMPIRICAL_COLOR_PRESET_FALLBACKS = {
+    ACR10B0: [5, 6, 8, 11]
+};
+
+function getSupportedColorPresetsForMonitor(m) {
+    if (!m || m.isInternal) return null;
+    if (Array.isArray(m.colorPresets) && m.colorPresets.length > 0) {
+        const cleaned = m.colorPresets
+            .map(v => ColorPresetAdapter.normalize(v))
+            .filter(v => !isNaN(v) && v >= 0);
+        if (cleaned.length > 0) return [...new Set(cleaned)];
+    }
+    const pnp = (m.pnpId || m.id || '').toUpperCase();
+    for (const [prefix, presets] of Object.entries(EMPIRICAL_COLOR_PRESET_FALLBACKS)) {
+        if (pnp.startsWith(prefix)) return presets;
+    }
+    return null;
+}
+
+function getFilteredColorPresetOptions(baseOptions, m) {
+    const supported = getSupportedColorPresetsForMonitor(m);
+    if (!supported) return baseOptions;
+    const allowed = new Set(supported);
+    const filtered = baseOptions.filter(o => allowed.has(o.value));
+    for (const code of allowed) {
+        if (!filtered.some(o => o.value === code)) {
+            filtered.push({ value: code, text: `Mode ${code}` });
+        }
+    }
+    return filtered.length > 0 ? filtered : baseOptions;
+}
+
 let infoState = 1; // Default is always State 1: Weather (1: Weather, 2: Empty, 3: Telemetry)
 try { localStorage.removeItem('newtab_info_state'); } catch {}
 
@@ -350,6 +384,12 @@ const lastDispatchTimes = new Map();
 
 function executeHardwareDispatch(mid, ctrl, numVal) {
     const targetMon = latestMonitors.find(m => m.id === mid || m.pnpId === mid);
+    if (ctrl === 'colorPreset' && targetMon) {
+        const supported = getSupportedColorPresetsForMonitor(targetMon);
+        if (supported && !supported.includes(ColorPresetAdapter.normalize(numVal))) {
+            return;
+        }
+    }
     if (targetMon) {
         targetMon[ctrl] = numVal;
     }
@@ -600,7 +640,8 @@ function renderPanelControls(monitors) {
         const fs = (typeof m.freeSync === 'number' && m.freeSync >= 0);
         const inp = (typeof m.inputSource === 'number' && m.inputSource >= 0);
         const cp = (typeof m.colorPreset === 'number' && m.colorPreset >= 0);
-        return `${m.id}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:inp=${inp}:cp=${cp}`;
+        const cpOpts = (getSupportedColorPresetsForMonitor(m) || []).join(',');
+        return `${m.id}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
     }).join('|');
     const existingGrid = panelControlsEl.querySelector('.panel-controls-grid') || panelControlsEl.querySelector('table');
 
@@ -633,7 +674,9 @@ function renderPanelControls(monitors) {
                     const numVal = Number(value);
                     if (Number(el.value) !== numVal) {
                         let opt = Array.from(el.options).find(o => Number(o.value) === numVal);
-                        if (!opt && !isNaN(numVal) && numVal >= 0) {
+                        const supportedPresets = f.key === 'colorPreset' ? getSupportedColorPresetsForMonitor(m) : null;
+                        const isBlockedGhost = supportedPresets !== null && !supportedPresets.includes(numVal);
+                        if (!opt && !isBlockedGhost && !isNaN(numVal) && numVal >= 0) {
                             opt = document.createElement('option');
                             opt.value = numVal;
                             opt.textContent = `Mode ${numVal}`;
@@ -717,9 +760,14 @@ function renderPanelControls(monitors) {
                 }
             } else if (f.type === 'select') {
                 cellClass += ' panel-cell-select';
-                const hasMatch = f.options.some(o => o.value === val);
-                const optsHtml = f.options.map(o => `<option value="${o.value}" ${o.value === val ? 'selected' : ''}>${o.text}</option>`).join('');
-                const fallbackOpt = !hasMatch && val !== undefined && val !== -1 ? `<option value="${val}" selected>Mode ${val}</option>` : '';
+                const effectiveOptions = f.key === 'colorPreset'
+                    ? getFilteredColorPresetOptions(f.options, m)
+                    : f.options;
+                const supportedPresets = f.key === 'colorPreset' ? getSupportedColorPresetsForMonitor(m) : null;
+                const isBlockedGhost = supportedPresets !== null && !supportedPresets.includes(val);
+                const hasMatch = effectiveOptions.some(o => o.value === val);
+                const optsHtml = effectiveOptions.map(o => `<option value="${o.value}" ${o.value === val ? 'selected' : ''}>${o.text}</option>`).join('');
+                const fallbackOpt = !hasMatch && !isBlockedGhost && val !== undefined && val !== -1 ? `<option value="${val}" selected>Mode ${val}</option>` : '';
                 controlContent = `<select class="panel-select" data-mid="${m.id}" data-ctrl="${f.key}">${optsHtml}${fallbackOpt}</select>`;
             } else {
                 cellClass += ' panel-cell-numeric';
