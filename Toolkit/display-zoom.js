@@ -775,6 +775,7 @@
       windowCurrentDisplay.clear();
       persistWindowCurrentDisplay();
       await syncAllActiveTabs();
+      globalThis.onDisplayTopologyChanged?.();
     }, 200);
   });
 

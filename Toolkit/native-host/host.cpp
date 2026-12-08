@@ -1193,6 +1193,8 @@ std::vector<int> ReadMonitorSupportedColorPresets(HANDLE hPhys) {
     return ParseVcpSupportedValues(cap, "14");
 }
 
+void RequestEmpiricalProbe(int probeId = 0, bool forceRebind = false);
+
 void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyNames, bool signalWake = false) {
     if (friendlyNames && friendlyNames != &SavedFriendlyNames) {
         for (const auto& kvp : *friendlyNames) {
@@ -1234,8 +1236,10 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
     std::vector<std::shared_ptr<std::vector<PHYSICAL_MONITOR>>> allocatedSets;
     int ddcIndex = 0;
 
+    std::vector<DisplayDeviceItem> prevMonitors;
     {
         std::lock_guard<std::mutex> lock(SyncMutex);
+        prevMonitors = CurrentMonitors;
         ReleaseBoundMonitorsLocked();
     }
 
@@ -1368,6 +1372,7 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
 
         std::vector<DisplayDeviceItem> initialDevList;
         initialDevList.reserve(boundList.size());
+        std::vector<bool> usedPrev(prevMonitors.size(), false);
         for (const auto& b : boundList) {
             DisplayDeviceItem item;
             item.id = b.id;
@@ -1378,12 +1383,49 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
             item.width = b.width;
             item.height = b.height;
             item.isInternal = b.isInternal;
-            item.brightness = b.isInternal ? b.initialBrightness : -1;
-            item.contrast = b.isInternal ? internalContrast : -1;
-            item.gainR = b.isInternal ? internalGainR : -1;
-            item.gainG = b.isInternal ? internalGainG : -1;
-            item.gainB = b.isInternal ? internalGainB : -1;
-            item.colorPresets = b.supportedColorPresets;
+            if (b.isInternal) {
+                item.brightness = b.initialBrightness;
+                item.contrast = internalContrast;
+                item.gainR = internalGainR;
+                item.gainG = internalGainG;
+                item.gainB = internalGainB;
+            } else {
+                int bestPrevIdx = -1;
+                for (size_t pIdx = 0; pIdx < prevMonitors.size(); pIdx++) {
+                    if (usedPrev[pIdx] || prevMonitors[pIdx].isInternal) continue;
+                    const auto& prev = prevMonitors[pIdx];
+                    const bool idMatch = (!b.id.empty() && prev.id == b.id) || (!b.pnpId.empty() && prev.pnpId == b.pnpId);
+                    if (!idMatch) continue;
+                    if (!b.gdiDevice.empty() && prev.gdiDevice == b.gdiDevice) {
+                        bestPrevIdx = (int)pIdx;
+                        break;
+                    }
+                    if (bestPrevIdx < 0) bestPrevIdx = (int)pIdx;
+                }
+                if (bestPrevIdx >= 0) {
+                    usedPrev[(size_t)bestPrevIdx] = true;
+                    const auto& prev = prevMonitors[(size_t)bestPrevIdx];
+                    item.brightness = prev.brightness;
+                    item.contrast = prev.contrast;
+                    item.gainR = prev.gainR;
+                    item.gainG = prev.gainG;
+                    item.gainB = prev.gainB;
+                    item.inputSource = prev.inputSource;
+                    item.colorPreset = prev.colorPreset;
+                    item.overdrive = prev.overdrive;
+                    item.strobing = prev.strobing;
+                    item.freeSync = prev.freeSync;
+                    item.dcr = prev.dcr;
+                    item.vcpMask = prev.vcpMask;
+                    item.colorPresets = prev.colorPresets;
+                    if (item.name.rfind("Monitor ", 0) == 0 && !prev.name.empty()) {
+                        item.name = prev.name;
+                    }
+                }
+            }
+            if (!b.supportedColorPresets.empty()) {
+                item.colorPresets = b.supportedColorPresets;
+            }
             initialDevList.push_back(std::move(item));
         }
 
@@ -1439,7 +1481,9 @@ bool ExecuteWithReprobe(BoundPhysicalMonitor& target, bool& hasTarget, Fn&& acti
         hasTarget = FindBoundTargetLocked(tId, tPnp, tGdi, tInt, target);
     }
     if (!hasTarget) return false;
-    return action(target.hPhys);
+    bool retryOk = action(target.hPhys);
+    RequestEmpiricalProbe(CompletedProbeId.load(), false);
+    return retryOk;
 }
 
 bool WriteVcpWithRetry(BoundPhysicalMonitor& target, bool& hasTarget, uint8_t code, uint32_t val) {
@@ -1477,6 +1521,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
         std::lock_guard<std::mutex> lock(SyncMutex);
         hasTarget = FindBoundTargetLocked(monitorId, pnpId, gdiDev, isInt, target);
     }
+    bool reboundMissing = false;
     if (!hasTarget) {
         {
             std::lock_guard<std::mutex> pLock(ProbeMutex);
@@ -1484,6 +1529,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
         }
         std::lock_guard<std::mutex> sLock(SyncMutex);
         hasTarget = FindBoundTargetLocked(monitorId, pnpId, gdiDev, isInt, target);
+        reboundMissing = hasTarget;
     }
 
     std::string ctrl;
@@ -1633,6 +1679,9 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             std::lock_guard<std::mutex> lock(SyncMutex);
             for (auto& m : CurrentMonitors) if (m.id == target.id) { m.dcr = val; break; }
         }
+    }
+    if (reboundMissing) {
+        RequestEmpiricalProbe(CompletedProbeId.load(), false);
     }
     return ddcOk;
 }
@@ -1917,17 +1966,17 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                         m.gainG = internalGainG;
                         m.gainB = internalGainB;
                     } else {
-                        m.brightness = u.brightVal;
-                        m.contrast = u.contrastVal;
-                        m.gainR = u.rGain;
-                        m.gainG = u.gGain;
-                        m.gainB = u.bGain;
-                        m.colorPreset = u.preset;
-                        m.inputSource = u.input;
-                        m.overdrive = u.od;
-                        m.strobing = u.strobing;
-                        m.freeSync = u.fs;
-                        m.dcr = u.dcr;
+                        if (u.brightVal >= 0 || m.brightness < 0) m.brightness = u.brightVal;
+                        if (u.contrastVal >= 0 || m.contrast < 0) m.contrast = u.contrastVal;
+                        if (u.rGain >= 0 || m.gainR < 0) m.gainR = u.rGain;
+                        if (u.gGain >= 0 || m.gainG < 0) m.gainG = u.gGain;
+                        if (u.bGain >= 0 || m.gainB < 0) m.gainB = u.bGain;
+                        if (u.preset >= 0 || m.colorPreset < 0) m.colorPreset = u.preset;
+                        if (u.input >= 0 || m.inputSource < 0) m.inputSource = u.input;
+                        if (u.od >= 0 || m.overdrive < 0) m.overdrive = u.od;
+                        if (u.strobing >= 0 || m.strobing < 0) m.strobing = u.strobing;
+                        if (u.fs >= 0 || m.freeSync < 0) m.freeSync = u.fs;
+                        if (u.dcr >= 0 || m.dcr < 0) m.dcr = u.dcr;
                     }
                     break;
                 }
@@ -1987,7 +2036,7 @@ void RequestEmpiricalProbe(int probeId = 0, bool forceRebind = false) {
                 if (highestPending > CompletedProbeId.load()) CompletedProbeId.store(highestPending);
                 else if (targetProbeId > CompletedProbeId.load()) CompletedProbeId.store(targetProbeId);
                 HasProbed.store(true);
-                if (!ForceRebindPending.load() || !IsRunning.load()) {
+                if ((!ProbePending.load() && !ForceRebindPending.load()) || !IsRunning.load()) {
                     ProbePending.store(false);
                     IsProbing.store(false);
                     break;

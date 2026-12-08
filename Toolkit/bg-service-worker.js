@@ -3403,6 +3403,18 @@ globalThis.getLiveTelemetryMonitors = () => (
     : null
 );
 
+globalThis.onDisplayTopologyChanged = () => {
+  if (!nativeTelemetryPort || telemetryClients.size === 0) return;
+  dispatchNativeHostMessage({
+    action: 'refresh_monitors',
+    probeId: 0,
+    contrast: internalDisplaySettings.contrast,
+    gainR: internalDisplaySettings.gainR,
+    gainG: internalDisplaySettings.gainG,
+    gainB: internalDisplaySettings.gainB
+  });
+};
+
 function cancelHostTeardown() {
   if (hostTeardownTimer) {
     clearTimeout(hostTeardownTimer);

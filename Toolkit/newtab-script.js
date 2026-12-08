@@ -580,7 +580,7 @@ function renderPanelControls(monitors) {
         const inp = (typeof m.inputSource === 'number' && m.inputSource >= 0);
         const cp = (typeof m.colorPreset === 'number' && m.colorPreset >= 0);
         const cpOpts = (getSupportedColorPresetsForMonitor(m) || []).join(',');
-        return `${m.id}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
+        return `${m.id}#${m.windowsDisplayNumber || 0}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
     }).join('|');
     const existingGrid = panelControlsEl.querySelector('.panel-controls-grid');
 
@@ -607,8 +607,10 @@ function renderPanelControls(monitors) {
                 if (document.activeElement === el) continue;
 
                 if (el.tagName === 'INPUT') {
-                    const strVal = String(value);
-                    if (el.value !== strVal) el.value = strVal;
+                    if (!isNaN(value) && value >= 0) {
+                        const strVal = String(value);
+                        if (el.value !== strVal) el.value = strVal;
+                    }
                 } else if (el.tagName === 'SELECT') {
                     const numVal = Number(value);
                     if (Number(el.value) !== numVal) {
