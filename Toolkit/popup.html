@@ -75,8 +75,7 @@
         .toggle-group {
             display: flex;
             flex-direction: column;
-            gap: 1px;
-            background-color: var(--border-color);
+            background-color: var(--surface-color);
             border-radius: 10px;
             overflow: hidden;
         }
@@ -199,6 +198,12 @@
             user-select: none;
         }
 
+        #sectionDisplays {
+            border-top: 1px solid var(--border-color);
+            padding-top: 8px;
+            margin-top: 2px;
+        }
+
         /* Displays Card & Badges */
         .display-row {
             display: flex;
@@ -206,11 +211,6 @@
             align-items: center;
             padding: 2px 0;
             transition: opacity 0.2s ease;
-        }
-
-        .display-row:not(:last-child) {
-            border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-            padding-bottom: 5px;
         }
 
         .display-row.is-default {
