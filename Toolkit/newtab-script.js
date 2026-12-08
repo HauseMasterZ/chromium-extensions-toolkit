@@ -503,7 +503,7 @@ let panelGainCells = [];
 let lastUserModeKey = '';
 
 function syncRgbGainVisibility(container) {
-    const root = container || (panelControlsEl ? (panelControlsEl.querySelector('.panel-controls-grid') || panelControlsEl.querySelector('table')) : null);
+    const root = container || (panelControlsEl ? panelControlsEl.querySelector('.panel-controls-grid') : null);
     if (!root) return;
 
     for (let i = 0; i < latestMonitors.length; i++) {
@@ -582,7 +582,7 @@ function renderPanelControls(monitors) {
         const cpOpts = (getSupportedColorPresetsForMonitor(m) || []).join(',');
         return `${m.id}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
     }).join('|');
-    const existingGrid = panelControlsEl.querySelector('.panel-controls-grid') || panelControlsEl.querySelector('table');
+    const existingGrid = panelControlsEl.querySelector('.panel-controls-grid');
 
     // Fine-grained in-place update if grid is already mounted for this topology
     if (existingGrid && currentPanelTopologySignature === topologySignature) {
@@ -807,7 +807,7 @@ function initPanelControlDelegation() {
                 select.selectedIndex = nextIdx;
                 const numVal = Number(select.value);
                 if (ctrl === 'colorPreset') {
-                    syncRgbGainVisibility(panelControlsEl.querySelector('.panel-controls-grid') || panelControlsEl.querySelector('table'));
+                    syncRgbGainVisibility(panelControlsEl.querySelector('.panel-controls-grid'));
                 }
                 scheduleThrottledDispatch(mid, ctrl, numVal, 45);
             }
@@ -909,7 +909,7 @@ function initPanelControlDelegation() {
 
         const val = Number(select.value);
         if (ctrl === 'colorPreset') {
-            syncRgbGainVisibility(panelControlsEl.querySelector('.panel-controls-grid') || panelControlsEl.querySelector('table'));
+            syncRgbGainVisibility(panelControlsEl.querySelector('.panel-controls-grid'));
         }
         flushPendingDispatch(mid, ctrl, val);
     });
@@ -1089,7 +1089,7 @@ function renderTelemetry(response) {
                 telemetryCells = null;
             }
             if (panelControlsEl) {
-                const hasExistingTable = panelControlsEl.querySelector('.panel-controls-grid') || panelControlsEl.querySelector('table');
+                const hasExistingTable = panelControlsEl.querySelector('.panel-controls-grid');
                 if (!hasExistingTable) {
                     panelControlsEl.textContent = `Host Offline (${msg})`;
                 }

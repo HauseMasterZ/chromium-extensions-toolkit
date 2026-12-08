@@ -269,13 +269,10 @@
           if (matched) matched.isInternal = true;
         }
 
-        try {
-          const sessionData = chrome.storage?.session ? await chrome.storage.session.get('latest_telemetry').catch(() => ({})) : {};
-          const latest_telemetry = sessionData?.latest_telemetry;
-          if (latest_telemetry?.monitors && allDisplays.length > 0) {
-            annotateDisplaysWithTelemetry(allDisplays, latest_telemetry.monitors);
-          }
-        } catch {}
+        const liveMonitors = globalThis.getLiveTelemetryMonitors?.();
+        if (Array.isArray(liveMonitors) && allDisplays.length > 0) {
+          annotateDisplaysWithTelemetry(allDisplays, liveMonitors);
+        }
       } catch {}
 
       try {
@@ -358,10 +355,9 @@
           });
 
           try {
-            const sessionData = chrome.storage?.session ? await chrome.storage.session.get('latest_telemetry').catch(() => ({})) : {};
-            const latest_telemetry = sessionData?.latest_telemetry;
-            if (latest_telemetry?.monitors) {
-              annotateDisplaysWithTelemetry(displays, latest_telemetry.monitors);
+            const liveMonitors = globalThis.getLiveTelemetryMonitors?.();
+            if (Array.isArray(liveMonitors)) {
+              annotateDisplaysWithTelemetry(displays, liveMonitors);
             } else {
               const { lastKnownInternalDisplayId } = await chrome.storage.local.get('lastKnownInternalDisplayId');
               if (lastKnownInternalDisplayId && !displays.some(d => d.isInternal)) {
@@ -502,13 +498,8 @@
 
   function normalizeZoomPercent(val) {
     if (val === 'default' || val === '' || val === false || val === null || val === undefined) return null;
-    let num = Number(val);
+    const num = Number(val);
     if (isNaN(num)) return null;
-    if (num >= 0.25 && num <= 5.0 && String(val).includes('.')) {
-      num = Math.round(num * 100);
-    } else if (num < 0 && num >= -75) {
-      num = 100 + num;
-    }
     if (num >= 25 && num <= 500) {
       return num;
     }
@@ -519,8 +510,6 @@
     if (!cfg || typeof cfg !== 'object' || !display) return null;
     const keys = [
       (typeof display.windowsDisplayNumber === 'number' && display.windowsDisplayNumber > 0) ? `#${display.windowsDisplayNumber}` : null,
-      (typeof display.windowsDisplayNumber === 'number' && display.windowsDisplayNumber > 0) ? String(display.windowsDisplayNumber) : null,
-      display.windowsDisplayNumber,
       display.id
     ];
     for (const key of keys) {
@@ -1051,79 +1040,78 @@
     tabLastUrl.delete(tabId);
   });
 
-  // Storage updates: react immediately to local and session storage changes
-  chrome.storage.onChanged.addListener(async (changes, area) => {
-    if (area === 'local') {
-      let reapply = false;
+  // Live monitor topology bridge (ephemeral RAM updates from background telemetry host)
+  globalThis.onLiveTelemetryMonitors = async (monitors) => {
+    if (!Array.isArray(monitors)) return;
+    await ensureInitialized();
+    const sig = monitors.map(m => `${m.id || ''}:${m.windowsDisplayNumber || ''}:${m.isInternal ? 1 : 0}`).join('|');
+    if (sig === lastMonitorsSignature && allDisplays.length > 0) return;
+    lastMonitorsSignature = sig;
 
-      if ('featureDefaultZoom' in changes) {
-        const wasEnabled = isDefaultZoomEnabled;
-        isDefaultZoomEnabled = Boolean(changes.featureDefaultZoom.newValue);
-        if (!isDefaultZoomEnabled && wasEnabled) {
-          await resetAllTabsToNative();
-        } else if (isDefaultZoomEnabled && !wasEnabled) {
-          tabUserManualZoom.clear();
-          appliedTabZoomCache.clear();
-          persistTabUserManualZoom();
-          reapply = true;
-        }
+    if (!allDisplays.length) {
+      await updateDisplayLayout();
+    } else {
+      allDisplays = annotateDisplaysWithTelemetry(allDisplays, monitors);
+      try {
+        await chrome.storage.local.set({ cachedDisplays: allDisplays });
+      } catch {}
+      if (isDefaultZoomEnabled) {
+        await syncAllActiveTabs();
       }
-      if ('displaysZoomConfig' in changes) {
-        const oldCfg = displaysZoomConfig || {};
-        displaysZoomConfig = changes.displaysZoomConfig.newValue || {};
+    }
+  };
 
-        // Invalidate manual overrides and cached zoom for all tabs across open windows so new settings apply immediately
-        try {
-          const windows = await chrome.windows.getAll();
-          for (const win of windows) {
-            if (!isManagedWindow(win)) continue;
-            const tabs = await chrome.tabs.query({ windowId: win.id });
-            for (const t of tabs) {
-              if (t.incognito) continue;
-              tabUserManualZoom.delete(t.id);
-              appliedTabZoomCache.delete(t.id);
-            }
-          }
-          persistTabUserManualZoom();
-        } catch {}
+  // Storage updates: react immediately to local config changes
+  chrome.storage.onChanged.addListener(async (changes, area) => {
+    if (area !== 'local') return;
+    let reapply = false;
+
+    if ('featureDefaultZoom' in changes) {
+      const wasEnabled = isDefaultZoomEnabled;
+      isDefaultZoomEnabled = Boolean(changes.featureDefaultZoom.newValue);
+      if (!isDefaultZoomEnabled && wasEnabled) {
+        await resetAllTabsToNative();
+      } else if (isDefaultZoomEnabled && !wasEnabled) {
+        tabUserManualZoom.clear();
+        appliedTabZoomCache.clear();
+        persistTabUserManualZoom();
         reapply = true;
       }
-      if ('cachedDisplays' in changes) {
-        if (Array.isArray(changes.cachedDisplays.newValue) && changes.cachedDisplays.newValue.length > 0) {
-          allDisplays = changes.cachedDisplays.newValue;
-        }
-      }
+    }
+    if ('displaysZoomConfig' in changes) {
+      const oldCfg = displaysZoomConfig || {};
+      displaysZoomConfig = changes.displaysZoomConfig.newValue || {};
 
-      if (reapply && isDefaultZoomEnabled) {
-        await syncAllActiveTabs();
-        try {
-          const windows = await chrome.windows.getAll();
-          for (const win of windows) {
-            if (win.id && !win.incognito) await syncWindowAllTabs(win.id);
-          }
-        } catch {}
-      }
-    } else if (area === 'session') {
-      if ('latest_telemetry' in changes && changes.latest_telemetry.newValue) {
-        const monitors = changes.latest_telemetry.newValue.monitors;
-        if (Array.isArray(monitors)) {
-          const sig = monitors.map(m => `${m.id || ''}:${m.windowsDisplayNumber || ''}:${m.isInternal ? 1 : 0}`).join('|');
-          if (sig === lastMonitorsSignature && allDisplays.length > 0) return;
-          lastMonitorsSignature = sig;
-
-          if (!allDisplays.length) {
-            await updateDisplayLayout();
-          } else {
-            allDisplays = annotateDisplaysWithTelemetry(allDisplays, monitors);
-            try {
-              await chrome.storage.local.set({ cachedDisplays: allDisplays });
-            } catch {}
-            if (isDefaultZoomEnabled) {
-              await syncAllActiveTabs();
-            }
+      // Invalidate manual overrides and cached zoom for all tabs across open windows so new settings apply immediately
+      try {
+        const windows = await chrome.windows.getAll();
+        for (const win of windows) {
+          if (!isManagedWindow(win)) continue;
+          const tabs = await chrome.tabs.query({ windowId: win.id });
+          for (const t of tabs) {
+            if (t.incognito) continue;
+            tabUserManualZoom.delete(t.id);
+            appliedTabZoomCache.delete(t.id);
           }
         }
+        persistTabUserManualZoom();
+      } catch {}
+      reapply = true;
+    }
+    if ('cachedDisplays' in changes) {
+      if (Array.isArray(changes.cachedDisplays.newValue) && changes.cachedDisplays.newValue.length > 0) {
+        allDisplays = changes.cachedDisplays.newValue;
       }
+    }
+
+    if (reapply && isDefaultZoomEnabled) {
+      await syncAllActiveTabs();
+      try {
+        const windows = await chrome.windows.getAll();
+        for (const win of windows) {
+          if (win.id && !win.incognito) await syncWindowAllTabs(win.id);
+        }
+      } catch {}
     }
   });
 

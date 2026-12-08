@@ -427,9 +427,6 @@ const APIFY_ACTOR_WEB_BUSINESS = 'automation-lab~business-reverse-phone-lookup';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
 const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
 const LOOKUP_STAGE_LABELS = ['Truecaller', 'NeuralVerge', 'WhatsApp', 'Telegram + Web'];
-const LEGACY_APIFY_TOKEN_KEY = 'apifyApiToken';
-const PHONE_EXPERT_COOLDOWN_KEY = 'phoneExpertCooldown';
-const NEURALVERGE_QUOTA_KEY = 'neuralvergeMonthlyQuota';
 const APIFY_TOKENS_KEY = 'apifyApiTokens';
 const APIFY_TOKEN_STATES_KEY = 'apifyTokenStates';
 
@@ -551,51 +548,18 @@ function getTokenSummary(token) {
   };
 }
 
-async function readAndMigratePoolUnsafe() {
+async function readTokenPoolUnsafe() {
   const res = await chrome.storage.local.get({
-    [APIFY_TOKENS_KEY]: null,
-    [APIFY_TOKEN_STATES_KEY]: {},
-    [LEGACY_APIFY_TOKEN_KEY]: '',
-    [PHONE_EXPERT_COOLDOWN_KEY]: null,
-    [NEURALVERGE_QUOTA_KEY]: null
+    [APIFY_TOKENS_KEY]: [],
+    [APIFY_TOKEN_STATES_KEY]: {}
   });
 
-  let tokens = Array.isArray(res[APIFY_TOKENS_KEY])
+  const tokens = Array.isArray(res[APIFY_TOKENS_KEY])
     ? [...new Set(res[APIFY_TOKENS_KEY].map(t => (typeof t === 'string' ? t.trim() : '')).filter(Boolean))]
-    : null;
+    : [];
   const states = (res[APIFY_TOKEN_STATES_KEY] && typeof res[APIFY_TOKEN_STATES_KEY] === 'object')
     ? { ...res[APIFY_TOKEN_STATES_KEY] }
     : {};
-
-  if (!tokens) {
-    const legacyToken = typeof res[LEGACY_APIFY_TOKEN_KEY] === 'string'
-      ? res[LEGACY_APIFY_TOKEN_KEY].trim()
-      : '';
-    tokens = legacyToken ? [legacyToken] : [];
-    if (legacyToken) {
-      const legacyId = await computeTokenId(legacyToken);
-      const legacySummary = getTokenSummary(legacyToken);
-      const migratedState = createEmptyTokenState();
-      const cd = res[PHONE_EXPERT_COOLDOWN_KEY];
-      if (cd && cd.suffix === legacySummary.suffix && Number(cd.untilMs) > Date.now()) {
-        migratedState.tcCooldownUntilMs = Number(cd.untilMs);
-      }
-      const nvQ = res[NEURALVERGE_QUOTA_KEY];
-      if (nvQ && nvQ.suffix === legacySummary.suffix && nvQ.month === getUtcMonthKey() && nvQ.exhausted === true) {
-        migratedState.nvExhaustedMonth = nvQ.month;
-      }
-      states[legacyId] = migratedState;
-    }
-    await chrome.storage.local.set({
-      [APIFY_TOKENS_KEY]: tokens,
-      [APIFY_TOKEN_STATES_KEY]: states
-    });
-    await chrome.storage.local.remove([
-      LEGACY_APIFY_TOKEN_KEY,
-      PHONE_EXPERT_COOLDOWN_KEY,
-      NEURALVERGE_QUOTA_KEY
-    ]).catch(() => {});
-  }
 
   const entries = await Promise.all(tokens.map(async (token, idx) => {
     const id = await computeTokenId(token);
@@ -612,13 +576,13 @@ async function readAndMigratePoolUnsafe() {
 }
 
 function loadTokenPool() {
-  return queueTokenPoolTask(() => readAndMigratePoolUnsafe());
+  return queueTokenPoolTask(() => readTokenPoolUnsafe());
 }
 
 function patchTokenStateById(tokenId, patch) {
   if (!tokenId || !patch || typeof patch !== 'object') return Promise.resolve();
   return queueTokenPoolTask(async () => {
-    const { entries, states } = await readAndMigratePoolUnsafe();
+    const { entries, states } = await readTokenPoolUnsafe();
     const target = entries.find(e => e.id === tokenId);
     if (!target) return;
     states[tokenId] = {
@@ -703,7 +667,7 @@ function addTokensToPool(rawInput) {
     return Promise.resolve({ ok: false, error: 'Enter one or more Apify tokens.' });
   }
   return queueTokenPoolTask(async () => {
-    const { tokens, states } = await readAndMigratePoolUnsafe();
+    const { tokens, states } = await readTokenPoolUnsafe();
     const existingSet = new Set(tokens);
     const nextTokens = [...tokens];
     const nextStates = { ...states };
@@ -730,7 +694,7 @@ function addTokensToPool(rawInput) {
       [APIFY_TOKENS_KEY]: nextTokens,
       [APIFY_TOKEN_STATES_KEY]: nextStates
     });
-    const refreshed = await readAndMigratePoolUnsafe();
+    const refreshed = await readTokenPoolUnsafe();
     const summary = buildSanitizedPoolSummary(refreshed.entries);
     syncSetupPopupPayload(summary);
     return {
@@ -744,7 +708,7 @@ function addTokensToPool(rawInput) {
 function removeTokenFromPool(tokenId) {
   const targetId = typeof tokenId === 'string' ? tokenId.trim() : '';
   return queueTokenPoolTask(async () => {
-    const { entries, states } = await readAndMigratePoolUnsafe();
+    const { entries, states } = await readTokenPoolUnsafe();
     const keptEntries = entries.filter(e => e.id !== targetId);
     const nextTokens = keptEntries.map(e => e.token);
     const nextStates = {};
@@ -755,7 +719,7 @@ function removeTokenFromPool(tokenId) {
       [APIFY_TOKENS_KEY]: nextTokens,
       [APIFY_TOKEN_STATES_KEY]: nextStates
     });
-    const refreshed = await readAndMigratePoolUnsafe();
+    const refreshed = await readTokenPoolUnsafe();
     const summary = buildSanitizedPoolSummary(refreshed.entries);
     syncSetupPopupPayload(summary);
     return {
@@ -771,11 +735,6 @@ function clearTokenPool() {
       [APIFY_TOKENS_KEY]: [],
       [APIFY_TOKEN_STATES_KEY]: {}
     });
-    await chrome.storage.local.remove([
-      LEGACY_APIFY_TOKEN_KEY,
-      PHONE_EXPERT_COOLDOWN_KEY,
-      NEURALVERGE_QUOTA_KEY
-    ]).catch(() => {});
     const summary = buildSanitizedPoolSummary([]);
     syncSetupPopupPayload(summary);
     return {
@@ -2668,16 +2627,10 @@ function rehydrateFeatureScripts() {
   });
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
+chrome.runtime.onInstalled.addListener(() => {
   vcpFeatureMasks = {};
   try {
     chrome.storage?.session?.remove('vcpFeatureMasks')?.catch?.(() => {});
-  } catch {}
-
-  try {
-    const existing = await chrome.scripting.getRegisteredContentScripts();
-    const legacy = existing.map(s => s.id).filter(id => id === 'custom-seek');
-    if (legacy.length) await chrome.scripting.unregisterContentScripts({ ids: legacy });
   } catch {}
 
   rehydrateFeatureScripts();
@@ -2817,6 +2770,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         gainB: internalDisplaySettings.gainB
       });
       sendResponse({ success: true });
+      return false;
+    case 'getLiveMonitors':
+      sendResponse({ monitors: globalThis.getLiveTelemetryMonitors ? globalThis.getLiveTelemetryMonitors() : null });
       return false;
     case 'pasteAndGo':
       if (msg.url) {
@@ -3441,6 +3397,12 @@ const telemetryClients = new Set();
 let lastTelemetryData = null;
 let hostTeardownTimer = null;
 
+globalThis.getLiveTelemetryMonitors = () => (
+  lastTelemetryData?.hasProbed && Array.isArray(lastTelemetryData.monitors)
+    ? lastTelemetryData.monitors
+    : null
+);
+
 function cancelHostTeardown() {
   if (hostTeardownTimer) {
     clearTimeout(hostTeardownTimer);
@@ -3674,6 +3636,7 @@ function startNativeTelemetry() {
               chrome.storage?.session?.set({ vcpFeatureMasks: { ...vcpFeatureMasks } })?.catch?.(() => {});
             } catch {}
           }
+          globalThis.onLiveTelemetryMonitors?.(data.monitors);
         }
       }
 
@@ -3728,8 +3691,3 @@ function stopNativeTelemetry() {
   }
   lastTelemetryData = null;
 }
-
-// Ensure ephemeral telemetry state: clear any residual session storage cache
-try {
-  chrome.storage?.session?.remove('latest_telemetry').catch(() => {});
-} catch {}

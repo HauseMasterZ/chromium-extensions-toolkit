@@ -21,11 +21,11 @@
       displaysZoomConfig: {}
     };
 
-    // Parallelize tab resolution, local storage rehydration, and session telemetry
-    const [tabQueryRes, storageRes, sessionRes] = await Promise.all([
+    // Parallelize tab resolution, local storage rehydration, and live in-memory telemetry
+    const [tabQueryRes, storageRes, liveMonitorsRes] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
       chrome.storage.local.get(storageDefaults),
-      chrome.storage?.session ? chrome.storage.session.get('latest_telemetry').catch(() => ({})) : Promise.resolve({})
+      chrome.runtime.sendMessage({ action: 'getLiveMonitors' }).catch(() => null)
     ]);
 
     const tab = tabQueryRes?.[0];
@@ -362,7 +362,6 @@
           if (displayId) cfg[displayId] = storedVal;
           if (displayNum) {
             cfg[`#${displayNum}`] = storedVal;
-            cfg[displayNum] = storedVal;
           }
           chrome.storage.local.set({ displaysZoomConfig: cfg }, () => {
             chrome.runtime.sendMessage({ action: 'syncDisplayZoom' }, () => {
@@ -458,8 +457,6 @@
         if (displaysZoomConfig && typeof displaysZoomConfig === 'object') {
           const keys = [
             displayNum ? `#${displayNum}` : null,
-            displayNum !== undefined ? displayNum : null,
-            displayNum !== undefined ? String(displayNum) : null,
             d.id
           ];
           for (const k of keys) {
@@ -471,18 +468,9 @@
         }
 
         if (zoomVal !== 'default' && zoomVal !== null && zoomVal !== undefined && zoomVal !== '') {
-          let parsed = Number(zoomVal);
-          if (!isNaN(parsed)) {
-            if (parsed >= 0.25 && parsed <= 5.0 && String(zoomVal).includes('.')) {
-              parsed = Math.round(parsed * 100);
-            } else if (parsed < 0 && parsed >= -75) {
-              parsed = 100 + parsed;
-            }
-            if (parsed >= 25 && parsed <= 500) {
-              zoomVal = String(parsed);
-            } else {
-              zoomVal = 'default';
-            }
+          const parsed = Number(zoomVal);
+          if (!isNaN(parsed) && parsed >= 25 && parsed <= 500) {
+            zoomVal = String(parsed);
           } else {
             zoomVal = 'default';
           }
@@ -519,7 +507,7 @@
     let currentZoomConfig = storageRes.displaysZoomConfig || {};
     const isZoomEnabled = Boolean(storageRes.featureDefaultZoom);
 
-    const initialTelemetryMonitors = sessionRes?.latest_telemetry?.monitors;
+    const initialTelemetryMonitors = liveMonitorsRes?.monitors;
     if (initialTelemetryMonitors && currentDisplays.length > 0) {
       annotateDisplays(currentDisplays, initialTelemetryMonitors);
     }
@@ -539,17 +527,9 @@
             return d;
           });
 
-          const activeMonitors = sessionRes?.latest_telemetry?.monitors;
+          const activeMonitors = liveMonitorsRes?.monitors;
           if (activeMonitors) {
             annotateDisplays(annotated, activeMonitors);
-          } else {
-            try {
-              const sessionData = chrome.storage?.session ? await chrome.storage.session.get('latest_telemetry').catch(() => ({})) : {};
-              const latest_telemetry = sessionData?.latest_telemetry;
-              if (latest_telemetry?.monitors) {
-                annotateDisplays(annotated, latest_telemetry.monitors);
-              }
-            } catch {}
           }
 
           currentDisplays = annotated;

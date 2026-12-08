@@ -1417,13 +1417,6 @@ bool FindBoundTargetLocked(const std::string& monitorId, const std::string& pnpI
             if (b.isInternal) { outTarget = b; return true; }
         }
     }
-    if (monitorId.size() > 4 && monitorId.rfind("mon_", 0) == 0) {
-        int idx = std::atoi(monitorId.c_str() + 4);
-        if (idx >= 0 && idx < (int)BoundMonitors.size()) {
-            outTarget = BoundMonitors[(size_t)idx];
-            return true;
-        }
-    }
     return false;
 }
 
@@ -1559,7 +1552,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             std::lock_guard<std::mutex> lock(SyncMutex);
             for (auto& m : CurrentMonitors) if (m.id == target.id) { m.gainB = val; break; }
         }
-    } else if (ctrl == "preset" || ctrl == "colorpreset") {
+    } else if (ctrl == "colorpreset") {
         int targetVal = val;
         if (!target.supportedColorPresets.empty()) {
             auto hasCode = [&](int code) {
@@ -1597,7 +1590,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
                 }
             }
         }
-    } else if (ctrl == "input" || ctrl == "inputsource") {
+    } else if (ctrl == "inputsource") {
         ddcOk = WriteVcpWithRetry(target, hasTarget, 0x60, (uint32_t)val);
         if (ddcOk && hasTarget) {
             std::lock_guard<std::mutex> lock(SyncMutex);
