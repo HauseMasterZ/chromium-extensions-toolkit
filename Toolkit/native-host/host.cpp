@@ -815,6 +815,8 @@ struct TelemetryUpdateItem {
     int input = -1, strobing = -1, od = -1, fs = -1, dcr = -1;
     int vcpMask = -1;
     bool hasColorPresets = false;
+    bool needCapDiscovery = false;
+    std::string capCacheKey;
     std::vector<int> colorPresets;
     std::string friendlyName;
 };
@@ -844,12 +846,16 @@ std::vector<BoundPhysicalMonitor> BoundMonitors;
 std::map<std::string, std::string> SavedFriendlyNames;
 std::unordered_map<std::string, int> SavedVcpMasks;
 std::unordered_map<std::string, std::vector<int>> SavedColorPresets;
+std::vector<std::string> PendingCapKeys;
 std::unordered_map<std::string, std::string> EdidNameCache;
 std::string SavedInternalPnpId;
 std::mutex SyncMutex;
 std::mutex ProbeMutex;
+std::mutex CapThreadMutex;
+std::atomic<bool> IsCapDiscovering{false};
 std::thread ProbeThread;
 std::thread StdinThread;
+std::thread CapThread;
 
 int internalContrast = 50;
 int internalGainR = 50;
@@ -1194,6 +1200,7 @@ std::vector<int> ReadMonitorSupportedColorPresets(HANDLE hPhys) {
 }
 
 void RequestEmpiricalProbe(int probeId = 0, bool forceRebind = false);
+void RequestAsyncColorPresetDiscovery(const std::vector<std::string>& cacheKeys);
 
 void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyNames, bool signalWake = false) {
     if (friendlyNames && friendlyNames != &SavedFriendlyNames) {
@@ -1744,15 +1751,16 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
 
             int cachedMask = -1;
             bool needCapPresets = forceFullDiscovery;
+            std::string capCacheKey = ToLowerAscii(!bound.pnpId.empty() ? bound.pnpId : bound.id);
+            u.capCacheKey = capCacheKey;
             {
                 std::lock_guard<std::mutex> lock(SyncMutex);
-                std::string cacheKey = ToLowerAscii(!bound.pnpId.empty() ? bound.pnpId : bound.id);
-                if (!forceFullDiscovery && !cacheKey.empty()) {
-                    auto itMask = SavedVcpMasks.find(cacheKey);
+                if (!forceFullDiscovery && !capCacheKey.empty()) {
+                    auto itMask = SavedVcpMasks.find(capCacheKey);
                     if (itMask != SavedVcpMasks.end() && itMask->second >= 0) {
                         cachedMask = itMask->second;
                     }
-                    auto itCap = SavedColorPresets.find(cacheKey);
+                    auto itCap = SavedColorPresets.find(capCacheKey);
                     if (itCap != SavedColorPresets.end()) {
                         u.colorPresets = itCap->second;
                         u.hasColorPresets = true;
@@ -1765,16 +1773,15 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
             }
             bool hasMask = (cachedMask >= 0);
 
-            // 2. Empirical Color Preset (+ one-time MCCS 14(...) capability discovery)
+            // 2. Empirical Color Preset (slow MCCS 14(...) capabilities run async post-probe if uncached)
             if (!hasMask || (cachedMask & VCP_MASK_COLOR_PRESET) != 0) {
                 if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x14, &pvct, &vCur, &vMax)) {
                     u.preset = (int)vCur;
                     discoveredMask |= VCP_MASK_COLOR_PRESET;
                     hasPreset = true; presetCur = vCur; presetMax = vMax;
                     hasPrev = true; prevCur = vCur; prevMax = vMax;
-                    if (needCapPresets) {
-                        u.colorPresets = ReadMonitorSupportedColorPresets(hPhys);
-                        u.hasColorPresets = true;
+                    if (needCapPresets && !capCacheKey.empty()) {
+                        u.needCapDiscovery = true;
                     }
                 }
             }
@@ -1994,8 +2001,120 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
         if (pId > CompletedProbeId.load()) CompletedProbeId.store(pId);
         HasProbed.store(true);
     }
-    if (ProbeReadyEvent) SetEvent(ProbeReadyEvent);
-    if (WakeSignal) SetEvent(WakeSignal);
+    if (ProbeReadyEvent && !IsProbing.load()) SetEvent(ProbeReadyEvent);
+    if (WakeSignal && !IsProbing.load()) SetEvent(WakeSignal);
+
+    std::vector<std::string> missingCapKeys;
+    for (const auto& u : updates) {
+        if (!u.isInternal && u.needCapDiscovery && !u.capCacheKey.empty()) {
+            if (std::find(missingCapKeys.begin(), missingCapKeys.end(), u.capCacheKey) == missingCapKeys.end()) {
+                missingCapKeys.push_back(u.capCacheKey);
+            }
+        }
+    }
+    if (!missingCapKeys.empty() && IsRunning.load()) {
+        RequestAsyncColorPresetDiscovery(missingCapKeys);
+    }
+}
+
+void UpdateColorPresetsLocked(const std::string& cacheKey, const std::vector<int>& presets) {
+    SavedColorPresets[cacheKey] = presets;
+    for (auto& bm : BoundMonitors) {
+        std::string bKey = ToLowerAscii(!bm.pnpId.empty() ? bm.pnpId : bm.id);
+        if (bKey == cacheKey) {
+            bm.supportedColorPresets = presets;
+        }
+    }
+    for (auto& cm : CurrentMonitors) {
+        std::string mKey = ToLowerAscii(!cm.pnpId.empty() ? cm.pnpId : cm.id);
+        if (mKey == cacheKey) {
+            cm.colorPresets = presets;
+        }
+    }
+}
+
+void RequestAsyncColorPresetDiscovery(const std::vector<std::string>& cacheKeys) {
+    if (cacheKeys.empty() || !IsRunning.load()) return;
+    bool shouldLaunch = false;
+    {
+        std::lock_guard<std::mutex> lock(SyncMutex);
+        for (const auto& k : cacheKeys) {
+            std::string lower = ToLowerAscii(k);
+            if (!lower.empty() && std::find(PendingCapKeys.begin(), PendingCapKeys.end(), lower) == PendingCapKeys.end()) {
+                PendingCapKeys.push_back(std::move(lower));
+            }
+        }
+        if (!PendingCapKeys.empty() && !IsCapDiscovering.load()) {
+            IsCapDiscovering.store(true);
+            shouldLaunch = true;
+        }
+    }
+    if (!shouldLaunch) return;
+
+    std::lock_guard<std::mutex> cLock(CapThreadMutex);
+    if (CapThread.joinable()) CapThread.join();
+    CapThread = std::thread([]() {
+        while (IsRunning.load()) {
+            std::vector<std::string> batch;
+            {
+                std::lock_guard<std::mutex> lock(SyncMutex);
+                if (PendingCapKeys.empty()) {
+                    IsCapDiscovering.store(false);
+                    break;
+                }
+                batch = std::move(PendingCapKeys);
+                PendingCapKeys.clear();
+            }
+
+            struct EnumCapItem {
+                HMONITOR hMonitor;
+                std::string cacheKey;
+            };
+            std::vector<EnumCapItem> targets;
+            auto enumCapProc = [](HMONITOR hMon, HDC, LPRECT, LPARAM data) -> BOOL {
+                auto* list = reinterpret_cast<std::vector<EnumCapItem>*>(data);
+                std::string gdi;
+                int w = 0, h = 0;
+                std::string pnp = GetMonitorPnpId(hMon, gdi, w, h);
+                std::string key = ToLowerAscii(!pnp.empty() ? pnp : gdi);
+                if (!key.empty()) {
+                    list->push_back({ hMon, std::move(key) });
+                }
+                return TRUE;
+            };
+            EnumDisplayMonitors(nullptr, nullptr, enumCapProc, reinterpret_cast<LPARAM>(&targets));
+
+            for (const auto& wantKey : batch) {
+                if (!IsRunning.load()) break;
+                HMONITOR matchHMon = nullptr;
+                for (const auto& t : targets) {
+                    if (t.cacheKey == wantKey) {
+                        matchHMon = t.hMonitor;
+                        break;
+                    }
+                }
+                if (!matchHMon) continue;
+
+                DWORD count = 0;
+                if (!GetNumberOfPhysicalMonitorsFromHMONITOR(matchHMon, &count) || count == 0) continue;
+                std::vector<PHYSICAL_MONITOR> physArr(count);
+                if (!GetPhysicalMonitorsFromHMONITOR(matchHMon, count, physArr.data())) continue;
+
+                std::vector<int> presets = ReadMonitorSupportedColorPresets(physArr[0].hPhysicalMonitor);
+                DestroyPhysicalMonitors(count, physArr.data());
+
+                if (!presets.empty() && IsRunning.load()) {
+                    std::lock_guard<std::mutex> lock(SyncMutex);
+                    UpdateColorPresetsLocked(wantKey, presets);
+                    if (WakeSignal) SetEvent(WakeSignal);
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(SyncMutex);
+            IsCapDiscovering.store(false);
+        }
+    });
 }
 
 void RequestEmpiricalProbe(int probeId, bool forceRebind) {
@@ -2057,20 +2176,32 @@ void RequestEmpiricalProbe(int probeId, bool forceRebind) {
             HasProbed.store(true);
         }
         if (ProbeReadyEvent) SetEvent(ProbeReadyEvent);
+        if (WakeSignal) SetEvent(WakeSignal);
     });
 }
 
-void ApplyVcpMasksFromJson(const std::string& json) {
-    if (json.empty()) return;
-    std::string search = "\"vcpMasks\"";
+bool ExtractJsonObjectBody(const std::string& json, const std::string& key, std::string& outBody) {
+    if (json.empty()) return false;
+    std::string search = "\"" + key + "\"";
     size_t idx = json.find(search);
-    if (idx == std::string::npos) return;
+    if (idx == std::string::npos) return false;
     size_t braceStart = json.find('{', idx + search.size());
-    if (braceStart == std::string::npos) return;
-    size_t braceEnd = json.find('}', braceStart + 1);
-    if (braceEnd == std::string::npos || braceEnd <= braceStart) return;
+    if (braceStart == std::string::npos) return false;
+    int depth = 1;
+    size_t pos = braceStart + 1;
+    while (pos < json.size() && depth > 0) {
+        if (json[pos] == '{') depth++;
+        else if (json[pos] == '}') depth--;
+        pos++;
+    }
+    if (depth != 0 || pos <= braceStart + 1) return false;
+    outBody = json.substr(braceStart + 1, pos - braceStart - 2);
+    return true;
+}
 
-    std::string body = json.substr(braceStart + 1, braceEnd - braceStart - 1);
+void ApplyVcpMasksFromJson(const std::string& json) {
+    std::string body;
+    if (!ExtractJsonObjectBody(json, "vcpMasks", body)) return;
     std::unordered_map<std::string, int> parsed;
     size_t i = 0;
     while (i < body.size()) {
@@ -2098,6 +2229,50 @@ void ApplyVcpMasksFromJson(const std::string& json) {
         std::lock_guard<std::mutex> lock(SyncMutex);
         for (const auto& kvp : parsed) {
             SavedVcpMasks[kvp.first] = kvp.second;
+        }
+    }
+}
+
+void ApplyColorPresetsFromJson(const std::string& json) {
+    std::string body;
+    if (!ExtractJsonObjectBody(json, "colorPresetsMap", body)) return;
+    std::unordered_map<std::string, std::vector<int>> parsed;
+    size_t i = 0;
+    while (i < body.size()) {
+        size_t q1 = body.find('"', i);
+        if (q1 == std::string::npos) break;
+        size_t q2 = body.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string mapKey = body.substr(q1 + 1, q2 - q1 - 1);
+        size_t arrStart = body.find('[', q2 + 1);
+        if (arrStart == std::string::npos) break;
+        size_t arrEnd = body.find(']', arrStart + 1);
+        if (arrEnd == std::string::npos) break;
+        if (!mapKey.empty()) {
+            std::vector<int> vals;
+            size_t p = arrStart + 1;
+            while (p < arrEnd) {
+                while (p < arrEnd && !(body[p] >= '0' && body[p] <= '9')) p++;
+                if (p >= arrEnd) break;
+                size_t numEnd = p;
+                while (numEnd < arrEnd && body[numEnd] >= '0' && body[numEnd] <= '9') numEnd++;
+                int v = std::atoi(body.substr(p, numEnd - p).c_str());
+                if (std::find(vals.begin(), vals.end(), v) == vals.end()) {
+                    vals.push_back(v);
+                }
+                p = numEnd;
+            }
+            if (!vals.empty()) {
+                parsed[ToLowerAscii(mapKey)] = std::move(vals);
+            }
+        }
+        i = arrEnd + 1;
+    }
+
+    if (!parsed.empty()) {
+        std::lock_guard<std::mutex> lock(SyncMutex);
+        for (const auto& kvp : parsed) {
+            UpdateColorPresetsLocked(kvp.first, kvp.second);
         }
     }
 }
@@ -2136,6 +2311,7 @@ void StartWorker() {
             std::string action = ExtractJsonString(json, "action");
             if (action == "init_internal_display") {
                 ApplyVcpMasksFromJson(json);
+                ApplyColorPresetsFromJson(json);
                 int c = ExtractJsonInt(json, "contrast", -1);
                 int r = ExtractJsonInt(json, "gainR", -1);
                 int g = ExtractJsonInt(json, "gainG", -1);
@@ -2155,6 +2331,7 @@ void StartWorker() {
                 if (WakeSignal) SetEvent(WakeSignal);
             } else if (action == "probe_monitors" || action == "refresh_monitors") {
                 ApplyVcpMasksFromJson(json);
+                ApplyColorPresetsFromJson(json);
                 int c = ExtractJsonInt(json, "contrast", -1);
                 int r = ExtractJsonInt(json, "gainR", -1);
                 int g = ExtractJsonInt(json, "gainG", -1);
@@ -2182,6 +2359,9 @@ void JoinWorkerThreads() {
     }
     if (ProbeThread.joinable()) {
         ProbeThread.join();
+    }
+    if (CapThread.joinable()) {
+        CapThread.join();
     }
 }
 

@@ -2629,8 +2629,9 @@ function rehydrateFeatureScripts() {
 
 chrome.runtime.onInstalled.addListener(() => {
   vcpFeatureMasks = {};
+  colorPresetCaps = {};
   try {
-    chrome.storage?.session?.remove('vcpFeatureMasks')?.catch?.(() => {});
+    chrome.storage?.session?.remove(['vcpFeatureMasks', 'colorPresetCaps'])?.catch?.(() => {});
   } catch {}
 
   rehydrateFeatureScripts();
@@ -3448,6 +3449,7 @@ const internalDisplaySettings = {
   gainB: 50
 };
 let vcpFeatureMasks = {};
+let colorPresetCaps = {};
 let isInternalStorageHydrated = false;
 let isVcpCacheHydrated = false;
 let isTelemetryStorageHydrated = false;
@@ -3487,15 +3489,27 @@ function ensureTelemetryStorageHydrated() {
         resolve();
         return;
       }
-      chrome.storage.session.get({ vcpFeatureMasks: {} }, (res) => {
-        if (!chrome.runtime.lastError && res?.vcpFeatureMasks && typeof res.vcpFeatureMasks === 'object') {
-          const clean = {};
-          for (const [k, v] of Object.entries(res.vcpFeatureMasks)) {
-            if (typeof k === 'string' && typeof v === 'number' && v >= 0) {
-              clean[k] = v;
+      chrome.storage.session.get({ vcpFeatureMasks: {}, colorPresetCaps: {} }, (res) => {
+        if (!chrome.runtime.lastError && res) {
+          if (res.vcpFeatureMasks && typeof res.vcpFeatureMasks === 'object') {
+            const clean = {};
+            for (const [k, v] of Object.entries(res.vcpFeatureMasks)) {
+              if (typeof k === 'string' && typeof v === 'number' && v >= 0) {
+                clean[k] = v;
+              }
             }
+            vcpFeatureMasks = clean;
           }
-          vcpFeatureMasks = clean;
+          if (res.colorPresetCaps && typeof res.colorPresetCaps === 'object') {
+            const cleanCaps = {};
+            for (const [k, v] of Object.entries(res.colorPresetCaps)) {
+              if (typeof k === 'string' && Array.isArray(v) && v.length > 0) {
+                const nums = v.map(Number).filter(n => !isNaN(n) && n >= 0);
+                if (nums.length > 0) cleanCaps[k] = nums;
+              }
+            }
+            colorPresetCaps = cleanCaps;
+          }
         }
         isVcpCacheHydrated = true;
         resolve();
@@ -3618,7 +3632,8 @@ function startNativeTelemetry() {
         gainR: internalDisplaySettings.gainR,
         gainG: internalDisplaySettings.gainG,
         gainB: internalDisplaySettings.gainB,
-        vcpMasks: vcpFeatureMasks
+        vcpMasks: vcpFeatureMasks,
+        colorPresetsMap: colorPresetCaps
       });
     } catch (e) {}
 
@@ -3634,18 +3649,30 @@ function startNativeTelemetry() {
         lastTelemetryData = data;
         if (data.hasProbed && Array.isArray(data.monitors)) {
           let maskChanged = false;
+          let capsChanged = false;
           for (const m of data.monitors) {
-            if (m && typeof m.vcpMask === 'number' && m.vcpMask >= 0) {
-              const key = m.pnpId || m.id;
-              if (key && vcpFeatureMasks[key] !== m.vcpMask) {
-                vcpFeatureMasks[key] = m.vcpMask;
-                maskChanged = true;
+            if (!m) continue;
+            const key = m.pnpId || m.id;
+            if (!key) continue;
+            if (typeof m.vcpMask === 'number' && m.vcpMask >= 0 && vcpFeatureMasks[key] !== m.vcpMask) {
+              vcpFeatureMasks[key] = m.vcpMask;
+              maskChanged = true;
+            }
+            if (Array.isArray(m.colorPresets) && m.colorPresets.length > 0) {
+              const prev = colorPresetCaps[key];
+              const isSame = Array.isArray(prev) && prev.length === m.colorPresets.length && prev.every((v, idx) => v === m.colorPresets[idx]);
+              if (!isSame) {
+                colorPresetCaps[key] = [...m.colorPresets];
+                capsChanged = true;
               }
             }
           }
-          if (maskChanged) {
+          if (maskChanged || capsChanged) {
+            const sessionUpdate = {};
+            if (maskChanged) sessionUpdate.vcpFeatureMasks = { ...vcpFeatureMasks };
+            if (capsChanged) sessionUpdate.colorPresetCaps = { ...colorPresetCaps };
             try {
-              chrome.storage?.session?.set({ vcpFeatureMasks: { ...vcpFeatureMasks } })?.catch?.(() => {});
+              chrome.storage?.session?.set(sessionUpdate)?.catch?.(() => {});
             } catch {}
           }
           globalThis.onLiveTelemetryMonitors?.(data.monitors);
