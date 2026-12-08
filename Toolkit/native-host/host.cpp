@@ -1920,6 +1920,14 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                 }
             }
 
+            if (isLenovo && (!hasMask || (cachedMask & VCP_MASK_FREESYNC) != 0)) {
+                int fsVal = readVerifiedVcp(0xED);
+                if (fsVal >= 0) {
+                    u.fs = fsVal;
+                    discoveredMask |= VCP_MASK_FREESYNC;
+                }
+            }
+
             u.vcpMask = discoveredMask;
         });
     }
@@ -2319,6 +2327,7 @@ std::string BuildTelemetryJson(
             sb += "\"overdrive\":" + std::to_string(m.overdrive) + ",";
             sb += "\"strobing\":" + std::to_string(m.strobing) + ",";
             sb += "\"freeSync\":" + std::to_string(m.freeSync) + ",";
+            sb += std::string("\"freeSyncReadOnly\":") + ((!m.isInternal && StartsWithCaseInsensitive(m.pnpId, "LEN")) ? "true," : "false,");
             sb += "\"dcr\":" + std::to_string(m.dcr) + ",";
             sb += "\"vcpMask\":" + std::to_string(m.vcpMask);
             sb.push_back('}');

@@ -203,6 +203,24 @@ function getFeaturesForMonitor(m) {
     return m?.isInternal ? INTERNAL_MONITOR_FEATURES : EXTERNAL_MONITOR_FEATURES;
 }
 
+function isFreeSyncReadOnly(m) {
+    if (!m) return false;
+    return Boolean(m.freeSyncReadOnly || (m.pnpId || m.id || '').toUpperCase().startsWith('LEN'));
+}
+
+function isFeatureReadOnlyForMonitor(f, m) {
+    return Boolean(f && f.key === 'freeSync' && isFreeSyncReadOnly(m));
+}
+
+function formatReadOnlyFeatureValue(f, val) {
+    const numVal = Number(val);
+    if (Array.isArray(f?.options)) {
+        const match = f.options.find(o => Number(o.value) === numVal);
+        if (match) return `${match.text} (RO)`;
+    }
+    return `${!isNaN(numVal) && numVal >= 0 ? `Mode ${numVal}` : '--'} (RO)`;
+}
+
 const ColorPresetAdapter = {
     normalize(val) {
         const n = Number(val);
@@ -355,7 +373,7 @@ function executeHardwareDispatch(mid, ctrl, numVal) {
             return;
         }
     }
-    if (ctrl === 'freeSync' && targetMon && (targetMon.pnpId || targetMon.id || '').toUpperCase().startsWith('LEN')) {
+    if (ctrl === 'freeSync' && isFreeSyncReadOnly(targetMon)) {
         return;
     }
     if (targetMon) {
@@ -576,11 +594,12 @@ function renderPanelControls(monitors) {
         const od = (typeof m.overdrive === 'number' && m.overdrive >= 0);
         const str = (typeof m.strobing === 'number' && m.strobing >= 0);
         const fs = (typeof m.freeSync === 'number' && m.freeSync >= 0);
+        const fsRo = isFreeSyncReadOnly(m) ? 1 : 0;
         const dcr = (typeof m.dcr === 'number' && m.dcr >= 0);
         const inp = (typeof m.inputSource === 'number' && m.inputSource >= 0);
         const cp = (typeof m.colorPreset === 'number' && m.colorPreset >= 0);
         const cpOpts = (getSupportedColorPresetsForMonitor(m) || []).join(',');
-        return `${m.id}#${m.windowsDisplayNumber || 0}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
+        return `${m.id}#${m.windowsDisplayNumber || 0}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:fsRo=${fsRo}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
     }).join('|');
     const existingGrid = panelControlsEl.querySelector('.panel-controls-grid');
 
@@ -629,6 +648,12 @@ function renderPanelControls(monitors) {
                                 syncRgbGainVisibility(existingGrid);
                             }
                         }
+                    }
+                } else if (el.classList.contains('panel-readonly')) {
+                    const numVal = Number(value);
+                    if (!isNaN(numVal) && numVal >= 0) {
+                        const nextText = formatReadOnlyFeatureValue(f, numVal);
+                        if (el.textContent !== nextText) el.textContent = nextText;
                     }
                 }
             }
@@ -693,7 +718,10 @@ function renderPanelControls(monitors) {
             let cellClass = 'panel-cell';
             let cellStyle = 'padding: 2px 14px;';
 
-            if (f.key === 'gainR' || f.key === 'gainG' || f.key === 'gainB') {
+            if (isFeatureReadOnlyForMonitor(f, m)) {
+                cellClass += ' panel-cell-na';
+                controlContent = `<span class="panel-readonly" data-mid="${m.id}" data-ctrl="${f.key}" title="Read-only hardware status (change in monitor OSD)">${formatReadOnlyFeatureValue(f, val)}</span>`;
+            } else if (f.key === 'gainR' || f.key === 'gainG' || f.key === 'gainB') {
                 cellClass += ' panel-cell-numeric';
                 controlContent = `<input type="text" class="panel-input" data-mid="${m.id}" data-ctrl="${f.key}" data-min="${f.min}" data-max="${f.max}" value="${safeNumVal}">`;
                 if (!m.isInternal && !ColorPresetAdapter.isUserMode(m.colorPreset)) {
@@ -743,7 +771,7 @@ function renderPanelControls(monitors) {
 
     // Index inputs and gain rows in fast-path lookup maps
     panelElementsMap.clear();
-    const inputsAndSelects = newGrid.querySelectorAll('.panel-input, .panel-select');
+    const inputsAndSelects = newGrid.querySelectorAll('.panel-input, .panel-select, .panel-readonly');
     inputsAndSelects.forEach(el => {
         const mid = el.getAttribute('data-mid');
         const ctrl = el.getAttribute('data-ctrl');
