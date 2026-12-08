@@ -783,7 +783,6 @@ struct DisplayDeviceItem {
     int colorPreset = -1;
     int overdrive = -1;
     int strobing = -1;
-    int mprt = -1;
     int freeSync = -1;
     int dcr = -1;
     int vcpMask = -1;
@@ -813,7 +812,7 @@ struct TelemetryUpdateItem {
     int contrastVal = -1;
     int rGain = -1, gGain = -1, bGain = -1;
     int preset = -1;
-    int input = -1, strobing = -1, mprt = -1, od = -1, fs = -1, dcr = -1;
+    int input = -1, strobing = -1, od = -1, fs = -1, dcr = -1;
     int vcpMask = -1;
     bool hasColorPresets = false;
     std::vector<int> colorPresets;
@@ -1413,7 +1412,7 @@ bool FindBoundTargetLocked(const std::string& monitorId, const std::string& pnpI
         if (!pnpId.empty() && b.pnpId == pnpId) { outTarget = b; return true; }
         if (!gdiDev.empty() && b.gdiDevice == gdiDev) { outTarget = b; return true; }
     }
-    if (isInt || ContainsCaseInsensitive(monitorId, "internal") || ContainsCaseInsensitive(gdiDev, "DISPLAY1")) {
+    if (isInt) {
         for (const auto& b : BoundMonitors) {
             if (b.isInternal) { outTarget = b; return true; }
         }
@@ -1610,7 +1609,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             std::lock_guard<std::mutex> lock(SyncMutex);
             for (auto& m : CurrentMonitors) if (m.id == target.id) { m.overdrive = val; break; }
         }
-    } else if (ctrl == "strobing" || ctrl == "mprt") {
+    } else if (ctrl == "strobing") {
         uint8_t mprtCode = (hasTarget && StartsWithCaseInsensitive(target.pnpId, "ACR")) ? 0xE5 : 0xEF;
         ddcOk = WriteVcpWithRetry(target, hasTarget, mprtCode, (uint32_t)val);
         if (!ddcOk && hasTarget) {
@@ -1620,7 +1619,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
         if (ddcOk && hasTarget) {
             std::lock_guard<std::mutex> lock(SyncMutex);
             for (auto& m : CurrentMonitors) {
-                if (m.id == target.id) { m.strobing = val; m.mprt = val; break; }
+                if (m.id == target.id) { m.strobing = val; break; }
             }
         }
     } else if (ctrl == "freesync") {
@@ -1788,7 +1787,7 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                     discoveredMask |= VCP_MASK_FREESYNC;
                 }
             };
-            const int eaMaskBits = isLenovo ? (VCP_MASK_DCR | VCP_MASK_FREESYNC) : VCP_MASK_FREESYNC;
+            const int eaMaskBits = isLenovo ? VCP_MASK_DCR : VCP_MASK_FREESYNC;
             if (!hasMask || (cachedMask & eaMaskBits) != 0) {
                 if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0xEA, &pvct, &vCur, &vMax)) {
                     if (hasPrev && vCur == prevCur && vMax == prevMax) {
@@ -1869,7 +1868,6 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
             }
             if (strVal >= 0) {
                 u.strobing = strVal;
-                u.mprt = strVal;
             }
 
             if (!hasMask || (cachedMask & VCP_MASK_OVERDRIVE) != 0) {
@@ -1935,7 +1933,6 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                         m.inputSource = u.input;
                         m.overdrive = u.od;
                         m.strobing = u.strobing;
-                        m.mprt = u.mprt;
                         m.freeSync = u.fs;
                         m.dcr = u.dcr;
                     }
@@ -2087,18 +2084,13 @@ void StartWorker() {
             if (!ReadExactStdin(hIn, &json[0], (DWORD)len)) break;
 
             std::string action = ExtractJsonString(json, "action");
-            if (action == "init_internal_display" || action == "set_internal_calibration" || action == "set_vcp_cache") {
+            if (action == "init_internal_display") {
                 ApplyVcpMasksFromJson(json);
-                if (action != "set_vcp_cache") {
-                    int c = ExtractJsonInt(json, "contrast", -1);
-                    int r = ExtractJsonInt(json, "gainR", -1);
-                    if (r < 0) r = ExtractJsonInt(json, "gain_r", -1);
-                    int g = ExtractJsonInt(json, "gainG", -1);
-                    if (g < 0) g = ExtractJsonInt(json, "gain_g", -1);
-                    int b = ExtractJsonInt(json, "gainB", -1);
-                    if (b < 0) b = ExtractJsonInt(json, "gain_b", -1);
-                    SetInternalDisplayCalibration(c, r, g, b);
-                }
+                int c = ExtractJsonInt(json, "contrast", -1);
+                int r = ExtractJsonInt(json, "gainR", -1);
+                int g = ExtractJsonInt(json, "gainG", -1);
+                int b = ExtractJsonInt(json, "gainB", -1);
+                SetInternalDisplayCalibration(c, r, g, b);
             } else if (action == "set_panel_control") {
                 std::string monId = ExtractJsonString(json, "monitorId");
                 std::string pnpId = ExtractJsonString(json, "pnpId");
@@ -2109,23 +2101,14 @@ void StartWorker() {
                 if (!control.empty()) {
                     ApplyControl(monId, control, val, pnpId, gdiDev, isInt);
                 }
-            } else if (action == "set_brightness") {
-                std::string monId = ExtractJsonString(json, "monitorId");
-                std::string pnpId = ExtractJsonString(json, "pnpId");
-                std::string gdiDev = ExtractJsonString(json, "gdiDevice");
-                int val = ExtractJsonInt(json, "value", 50);
-                ApplyControl(monId, "brightness", val, pnpId, gdiDev);
-            } else if (action == "wake" || action == "poll_now") {
+            } else if (action == "wake") {
                 if (WakeSignal) SetEvent(WakeSignal);
-            } else if (action == "probe_monitors" || action == "refresh_monitors" || action == "fetch_empirical") {
+            } else if (action == "probe_monitors" || action == "refresh_monitors") {
                 ApplyVcpMasksFromJson(json);
                 int c = ExtractJsonInt(json, "contrast", -1);
                 int r = ExtractJsonInt(json, "gainR", -1);
-                if (r < 0) r = ExtractJsonInt(json, "gain_r", -1);
                 int g = ExtractJsonInt(json, "gainG", -1);
-                if (g < 0) g = ExtractJsonInt(json, "gain_g", -1);
                 int b = ExtractJsonInt(json, "gainB", -1);
-                if (b < 0) b = ExtractJsonInt(json, "gain_b", -1);
                 if (c >= 0 || r >= 0 || g >= 0 || b >= 0) {
                     SetInternalDisplayCalibration(c, r, g, b);
                 }
@@ -2260,16 +2243,14 @@ std::string BuildTelemetryJson(
     sb += std::string("\"isProbing\":") + (IsProbing.load() ? "true," : "false,");
     sb += "\"probeId\":" + std::to_string(CompletedProbeId.load()) + ",";
 
-    int monBrightness = -1;
     if (!HasProbed.load()) {
-        sb += "\"monitors\":null,";
+        sb += "\"monitors\":null}";
     } else {
         sb += "\"monitors\":[";
         std::lock_guard<std::mutex> lock(SyncMutex);
         for (size_t i = 0; i < CurrentMonitors.size(); i++) {
             if (i > 0) sb.push_back(',');
             const auto& m = CurrentMonitors[i];
-            if (i == 0) monBrightness = m.brightness;
             sb += "{\"id\":"; AppendEscapedJson(sb, m.id); sb.push_back(',');
             sb += "\"pnpId\":"; AppendEscapedJson(sb, m.pnpId); sb.push_back(',');
             sb += "\"gdiDevice\":"; AppendEscapedJson(sb, m.gdiDevice); sb.push_back(',');
@@ -2283,7 +2264,6 @@ std::string BuildTelemetryJson(
             sb += "\"gainR\":" + std::to_string(m.gainR) + ",";
             sb += "\"gainG\":" + std::to_string(m.gainG) + ",";
             sb += "\"gainB\":" + std::to_string(m.gainB) + ",";
-            sb += "\"volume\":-1,";
             sb += "\"inputSource\":" + std::to_string(m.inputSource) + ",";
             sb += "\"colorPreset\":" + std::to_string(m.colorPreset) + ",";
             if (!m.colorPresets.empty()) {
@@ -2294,25 +2274,15 @@ std::string BuildTelemetryJson(
                 }
                 sb += "],";
             }
-            sb += "\"powerMode\":-1,";
-            sb += "\"gamma\":-1,";
-            sb += "\"blackBoost\":-1,";
-            sb += "\"darkBoost\":-1,";
-            sb += "\"blackLevel\":-1,";
             sb += "\"overdrive\":" + std::to_string(m.overdrive) + ",";
             sb += "\"strobing\":" + std::to_string(m.strobing) + ",";
-            sb += "\"mprt\":" + std::to_string(m.mprt) + ",";
             sb += "\"freeSync\":" + std::to_string(m.freeSync) + ",";
             sb += "\"dcr\":" + std::to_string(m.dcr) + ",";
-            sb += "\"gameMode\":-1,";
-            sb += "\"superSharpness\":-1,";
-            sb += "\"blueLight\":-1,";
             sb += "\"vcpMask\":" + std::to_string(m.vcpMask);
             sb.push_back('}');
         }
-        sb += "],";
+        sb += "]}";
     }
-    sb += "\"monitorBrightness\":" + std::to_string(monBrightness) + "}";
     return sb;
 }
 

@@ -2793,16 +2793,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'toggleDarkMode':
       if (msg.tabId) toggleDarkMode(msg.tabId);
       break;
-    case 'set_monitor_brightness':
-      dispatchNativeHostMessage({
-        action: 'set_brightness',
-        monitorId: msg.monitorId,
-        pnpId: msg.pnpId,
-        gdiDevice: msg.gdiDevice,
-        value: Number(msg.value)
-      });
-      sendResponse({ success: true });
-      return false;
     case 'set_panel_control':
       recordInternalDisplaySetting(msg);
       dispatchNativeHostMessage({
@@ -3477,11 +3467,6 @@ function scheduleHostTeardown() {
   } catch {}
 }
 
-// Ephemeral telemetry: ensure any legacy persistent cache is purged
-try {
-  chrome.storage?.local?.remove(['cached_empirical_monitors', 'cached_monitors']);
-} catch (e) {}
-
 const internalDisplaySettings = {
   contrast: 50,
   gainR: 50,
@@ -3570,9 +3555,7 @@ function recordInternalDisplaySetting(msg) {
 
   const isInternal = Boolean(
     msg.isInternal ||
-    (lastTelemetryData?.monitors?.find(m => m.id === msg.monitorId || m.pnpId === msg.monitorId || (msg.pnpId && m.pnpId === msg.pnpId))?.isInternal) ||
-    (typeof msg.monitorId === 'string' && msg.monitorId.toLowerCase().includes('internal')) ||
-    (typeof msg.gdiDevice === 'string' && msg.gdiDevice.includes('DISPLAY1'))
+    (lastTelemetryData?.monitors?.find(m => m.id === msg.monitorId || m.pnpId === msg.monitorId || (msg.pnpId && m.pnpId === msg.pnpId))?.isInternal)
   );
 
   if (!isInternal) return;

@@ -184,16 +184,10 @@ const EXTERNAL_MONITOR_FEATURES = [
         { value: 0, text: 'Off' },
         { value: 1, text: 'On' }
     ]},
-    { key: 'volume', label: 'Volume', type: 'volume', min: 0, max: 100 },
     { key: 'inputSource', label: 'Input Source', type: 'select', options: [
         { value: 15, text: 'DisplayPort 1' },
         { value: 17, text: 'HDMI 1' },
         { value: 18, text: 'HDMI 2' }
-    ]},
-    { key: 'powerMode', label: 'Power Mode', type: 'select', options: [
-        { value: 1, text: 'On' },
-        { value: 4, text: 'Standby' },
-        { value: 5, text: 'Power Off' }
     ]}
 ];
 
@@ -206,16 +200,7 @@ const INTERNAL_MONITOR_FEATURES = [
 ];
 
 function getFeaturesForMonitor(m) {
-    if (!m) return EXTERNAL_MONITOR_FEATURES;
-    if (m.isInternal) {
-        return INTERNAL_MONITOR_FEATURES;
-    }
-    const name = (m.name || '').toUpperCase();
-    const pnp = (m.pnpId || '').toUpperCase();
-    if (name.includes('INTERNAL') || pnp.includes('INTERNAL')) {
-        return INTERNAL_MONITOR_FEATURES;
-    }
-    return EXTERNAL_MONITOR_FEATURES;
+    return m?.isInternal ? INTERNAL_MONITOR_FEATURES : EXTERNAL_MONITOR_FEATURES;
 }
 
 const ColorPresetAdapter = {
@@ -230,12 +215,6 @@ const ColorPresetAdapter = {
     }
 };
 
-// Fallback capability presets when native host binary has not yet emitted MCCS `colorPresets`.
-// Empirically verified on Acer VG271U M3 (ACR10B0): `vcp(... 14(05 06 08 0B) ...)` does not expose 0x01 (sRGB).
-const EMPIRICAL_COLOR_PRESET_FALLBACKS = {
-    ACR10B0: [5, 6, 8, 11]
-};
-
 function getSupportedColorPresetsForMonitor(m) {
     if (!m || m.isInternal) return null;
     if (Array.isArray(m.colorPresets) && m.colorPresets.length > 0) {
@@ -243,10 +222,6 @@ function getSupportedColorPresetsForMonitor(m) {
             .map(v => ColorPresetAdapter.normalize(v))
             .filter(v => !isNaN(v) && v >= 0);
         if (cleaned.length > 0) return [...new Set(cleaned)];
-    }
-    const pnp = (m.pnpId || m.id || '').toUpperCase();
-    for (const [prefix, presets] of Object.entries(EMPIRICAL_COLOR_PRESET_FALLBACKS)) {
-        if (pnp.startsWith(prefix)) return presets;
     }
     return null;
 }
@@ -264,28 +239,7 @@ function getFilteredColorPresetOptions(baseOptions, m) {
     return filtered.length > 0 ? filtered : baseOptions;
 }
 
-function normalizeMonitorFeatures(m) {
-    if (!m) return m;
-    const id = m.pnpId || m.id;
-    if (m.isInternal) {
-        return id && id !== m.id ? { ...m, id } : m;
-    }
-    const pnp = (id || '').toUpperCase();
-    // Legacy host binaries map LEN 0xEA into `freeSync`; remap it to `dcr` and hide unverified `freeSync`.
-    if (pnp.startsWith('LEN') && m.dcr === undefined && typeof m.freeSync === 'number' && m.freeSync >= 0) {
-        return {
-            ...m,
-            id,
-            dcr: m.freeSync,
-            freeSync: -1,
-            _legacyDcrViaFreeSync: true
-        };
-    }
-    return id && id !== m.id ? { ...m, id } : m;
-}
-
 let infoState = 1; // Default is always State 1: Weather (1: Weather, 2: Empty, 3: Telemetry)
-try { localStorage.removeItem('newtab_info_state'); } catch {}
 
 let telemetryPort = null;
 let telemetryReconnectTimer = null;
@@ -295,19 +249,6 @@ let latestTelemetry = null;
 let clientProbeCounter = 0;
 let waitingForProbeId = 0;
 let probeTimeoutId = null;
-
-// Ephemeral runtime: purge any legacy stored cache keys
-try {
-    localStorage.removeItem('cached_empirical_monitors');
-    localStorage.removeItem('newtab_info_state');
-    localStorage.removeItem('atk_mouse_state');
-    localStorage.removeItem('mouse_config');
-    sessionStorage.removeItem('cached_hardware_telemetry');
-    sessionStorage.removeItem('latest_telemetry');
-    sessionStorage.removeItem('atk_mouse_state');
-    chrome.storage?.local?.remove(['cached_empirical_monitors', 'cached_monitors', 'atk_mouse_state', 'mouse_config']);
-    chrome.storage?.session?.remove(['latest_telemetry', 'cached_hardware_telemetry']);
-} catch (e) {}
 
 // Explicit In-Flight Lease Manager to eliminate telemetry race conditions & rubber-banding
 class InFlightLeaseManager {
@@ -420,7 +361,6 @@ function executeHardwareDispatch(mid, ctrl, numVal) {
     if (targetMon) {
         targetMon[ctrl] = numVal;
     }
-    const wireCtrl = (ctrl === 'dcr' && targetMon?._legacyDcrViaFreeSync) ? 'freeSync' : ctrl;
     const pnp = targetMon?.pnpId || mid;
     const gdi = targetMon?.gdiDevice;
 
@@ -429,9 +369,9 @@ function executeHardwareDispatch(mid, ctrl, numVal) {
         monitorId: mid,
         pnpId: pnp,
         gdiDevice: gdi,
-        control: wireCtrl,
+        control: ctrl,
         value: numVal,
-        isInternal: Boolean(targetMon?.isInternal || (typeof mid === 'string' && mid.toLowerCase().includes('internal')) || (gdi && gdi.includes('DISPLAY1')))
+        isInternal: Boolean(targetMon?.isInternal)
     };
 
     let sent = false;
@@ -557,32 +497,6 @@ const ALLOWED_FEATURE_KEYS = [
     'inputSource'
 ];
 
-function getUnifiedFeatureList(monitors) {
-    if (!Array.isArray(monitors) || monitors.length === 0) return [];
-
-    const featCounts = new Map();
-    for (const m of monitors) {
-        const feats = getFeaturesForMonitor(m);
-        for (const f of feats) {
-            featCounts.set(f.key, (featCounts.get(f.key) || 0) + 1);
-        }
-    }
-
-    const list = [];
-    for (const [key, count] of featCounts.entries()) {
-        if (key === 'powerMode') continue;
-        if (monitors.length > 1 && count < 2) continue;
-        list.push(key);
-    }
-
-    list.sort((a, b) => {
-        const idxA = ALLOWED_FEATURE_KEYS.indexOf(a);
-        const idxB = ALLOWED_FEATURE_KEYS.indexOf(b);
-        return (idxA >= 0 ? idxA : 999) - (idxB >= 0 ? idxB : 999);
-    });
-    return list;
-}
-
 const panelElementsMap = new Map();
 let panelGainRows = [];
 let panelGainCells = [];
@@ -639,11 +553,8 @@ function renderPanelControls(monitors) {
 
     panelControlsEl.style.marginTop = '0';
 
-    // Ensure every monitor uses normalized canonical fields and pnpId as primary identifier
-    const normalizedMonitors = monitors.map(normalizeMonitorFeatures);
-
     // Sort monitors strictly by authoritative windowsDisplayNumber ascending (1, 2, 3...)
-    const sortedMonitors = [...normalizedMonitors].sort((a, b) => {
+    const sortedMonitors = [...monitors].sort((a, b) => {
         const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
         const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
         if (numA !== numB) return numA - numB;
@@ -1226,7 +1137,7 @@ function renderTelemetry(response) {
     if (response.hasProbed === true && !isProbeInProgress) {
         hasMonitorProbeCompleted = true;
         if (Array.isArray(response.monitors) && response.monitors.length > 0) {
-            latestMonitors = response.monitors.map(normalizeMonitorFeatures);
+            latestMonitors = response.monitors;
         } else if (Array.isArray(response.monitors) && response.monitors.length === 0) {
             latestMonitors = [];
         }

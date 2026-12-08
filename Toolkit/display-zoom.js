@@ -157,7 +157,7 @@
 
       if (internalDisplay) {
         internalDisplay.isInternal = true;
-        internalDisplay.windowsDisplayNumber = internalMon.windowsDisplayNumber || 1;
+        internalDisplay.windowsDisplayNumber = internalMon.windowsDisplayNumber;
         usedMonitors.add(internalMon);
         usedNumbers.add(internalDisplay.windowsDisplayNumber);
       }
@@ -214,8 +214,8 @@
     // Pass 4: Final Deduplication & Monotonic Guarantee
     const assignedNumbers = new Set();
     const sorted = [...displays].sort((a, b) => {
-      const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : (a.isInternal ? 1 : 999);
-      const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : (b.isInternal ? 1 : 999);
+      const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
+      const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
       if (numA !== numB) return numA - numB;
       return (a.bounds?.left || 0) - (b.bounds?.left || 0);
     });
@@ -257,22 +257,6 @@
         ]);
         if (Array.isArray(res?.cachedDisplays) && res.cachedDisplays.length > 0) {
           allDisplays = res.cachedDisplays;
-          const seenCachedNums = new Set();
-          let hasDupes = false;
-          for (const d of allDisplays) {
-            if (d.windowsDisplayNumber && seenCachedNums.has(d.windowsDisplayNumber)) {
-              hasDupes = true;
-              delete d.windowsDisplayNumber;
-            } else if (d.windowsDisplayNumber) {
-              seenCachedNums.add(d.windowsDisplayNumber);
-            }
-          }
-          if (hasDupes) {
-            allDisplays.forEach((d, idx) => {
-              if (!d.windowsDisplayNumber) d.windowsDisplayNumber = idx + 1;
-            });
-            chrome.storage.local.set({ cachedDisplays: allDisplays }).catch(() => {});
-          }
         }
         if (res?.featureDefaultZoom !== undefined) {
           isDefaultZoomEnabled = Boolean(res.featureDefaultZoom);
@@ -537,8 +521,7 @@
       (typeof display.windowsDisplayNumber === 'number' && display.windowsDisplayNumber > 0) ? `#${display.windowsDisplayNumber}` : null,
       (typeof display.windowsDisplayNumber === 'number' && display.windowsDisplayNumber > 0) ? String(display.windowsDisplayNumber) : null,
       display.windowsDisplayNumber,
-      display.id,
-      display.name
+      display.id
     ];
     for (const key of keys) {
       if (key !== null && key !== undefined && cfg[key] !== undefined) {
