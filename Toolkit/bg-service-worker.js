@@ -394,8 +394,8 @@ async function ensureOffscreenDocument() {
 
   offscreenCreationPromise = chrome.offscreen.createDocument({
     url: 'ocr-offscreen.html',
-    reasons: ['WORKERS', 'BLOBS'],
-    justification: 'Run offline Tesseract.js WASM OCR engine'
+    reasons: ['WORKERS', 'BLOBS', 'CLIPBOARD'],
+    justification: 'Run offline Tesseract.js WASM OCR engine and clipboard operations'
   }).catch((err) => {
     if (!err?.message?.includes('Only a single offscreen document')) {
       console.error('Failed to create offscreen document:', err);
@@ -1991,31 +1991,59 @@ function setupContextMenu() {
 chrome.runtime.onInstalled.addListener(setupContextMenu);
 chrome.runtime.onStartup.addListener(setupContextMenu);
 
-async function copyTextToTabClipboard(tabId, frameId, text) {
-  const func = (t) => {
-    if (navigator.clipboard?.writeText) {
-      return navigator.clipboard.writeText(t).catch(() => {
-        const ta = document.createElement('textarea');
-        ta.value = t;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        (document.body || document.documentElement).appendChild(ta);
-        ta.focus();
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      });
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = t;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      (document.body || document.documentElement).appendChild(ta);
-      ta.focus();
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
+async function readClipboardViaOffscreen() {
+  try {
+    await ensureOffscreenDocument();
+    const res = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      action: 'CLIPBOARD_READ'
+    });
+    refreshOffscreenIdleTimer();
+    if (res?.success && typeof res.text === 'string') {
+      return res.text;
     }
+  } catch {}
+  return null;
+}
+
+async function writeClipboardViaOffscreen(text) {
+  const payload = String(text ?? '');
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(payload);
+      return true;
+    }
+  } catch {}
+  try {
+    await ensureOffscreenDocument();
+    const res = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      action: 'CLIPBOARD_WRITE',
+      text: payload
+    });
+    refreshOffscreenIdleTimer();
+    return Boolean(res?.success);
+  } catch {
+    return false;
+  }
+}
+
+async function copyTextToTabClipboard(tabId, frameId, text) {
+  if (await writeClipboardViaOffscreen(text)) {
+    return true;
+  }
+
+  const func = (t) => {
+    const ta = document.createElement('textarea');
+    ta.value = t;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    (document.body || document.documentElement).appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
   };
 
   try {
@@ -2023,23 +2051,23 @@ async function copyTextToTabClipboard(tabId, frameId, text) {
     if (typeof frameId === 'number' && frameId > 0) {
       target.frameIds = [frameId];
     }
-    await chrome.scripting.executeScript({
+    const res = await chrome.scripting.executeScript({
       target,
       func,
       args: [text]
     });
-    return true;
+    if (res?.[0]?.result) return true;
+  } catch {}
+
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId },
+      func,
+      args: [text]
+    });
+    return Boolean(res?.[0]?.result);
   } catch {
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        func,
-        args: [text]
-      });
-      return true;
-    } catch {
-      return false;
-    }
+    return false;
   }
 }
 
@@ -2377,8 +2405,10 @@ chrome.commands.onCommand.addListener(async c => {
     if (tab?.id && tab.url && /^https?:\/\//i.test(tab.url)) {
       try {
         const cleanUrl = clearUrlsData ? cleanUrlWithClearUrls(tab.url, clearUrlsData) : tab.url;
-        await copyTextToTabClipboard(tab.id, null, cleanUrl);
-        showPillToast(tab.id, 'Clean URL copied', 1200);
+        const copied = await copyTextToTabClipboard(tab.id, null, cleanUrl);
+        if (copied) {
+          showPillToast(tab.id, 'Clean URL copied', 1200);
+        }
       } catch {}
     }
     return;
@@ -2489,42 +2519,8 @@ chrome.commands.onCommand.addListener(async c => {
   if (!featurePasteGo) return;
   
   try {
-    let result = null;
     const isExtensionPage = Boolean(tab.url && (tab.url.startsWith('chrome-extension://') || tab.url.startsWith('chrome://') || tab.url.startsWith('about:') || tab.url.startsWith('edge://')));
-
-    if (isExtensionPage) {
-      try {
-        result = await chrome.tabs.sendMessage(tab.id, { action: 'read_clipboard' });
-      } catch {}
-    } else {
-      try {
-        const res = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: async () => {
-            try {
-              if (navigator.clipboard?.readText) {
-                return await navigator.clipboard.readText();
-              }
-            } catch {}
-            try {
-              const ta = document.createElement('textarea');
-              document.body.appendChild(ta);
-              ta.focus();
-              document.execCommand('paste');
-              const text = ta.value;
-              ta.remove();
-              return text;
-            } catch {}
-            return null;
-          }
-        });
-        result = res?.[0]?.result ?? null;
-      } catch {
-        try {
-          result = await chrome.tabs.sendMessage(tab.id, { action: 'read_clipboard' });
-        } catch {}
-      }
-    }
+    let result = await readClipboardViaOffscreen();
 
     if (!result) return;
     result = result.trim();
@@ -2775,6 +2771,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'getLiveMonitors':
       sendResponse({ monitors: globalThis.getLiveTelemetryMonitors ? globalThis.getLiveTelemetryMonitors() : null });
       return false;
+    case 'read_clipboard_offscreen':
+      readClipboardViaOffscreen().then((text) => {
+        sendResponse({ success: typeof text === 'string', text: text || '' });
+      });
+      return true;
     case 'pasteAndGo':
       if (msg.url) {
         const targetUrl = resolvePasteUrl(msg.url);

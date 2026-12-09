@@ -2838,31 +2838,4 @@ if (typeof navigator !== 'undefined' && navigator.hid) {
 initAtkWebHid();
 initKeyboardWebHid();
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (msg.action === 'read_clipboard') {
-        const fallbackExec = () => {
-            let text = '';
-            try {
-                const textarea = document.createElement('textarea');
-                document.body.appendChild(textarea);
-                textarea.focus();
-                document.execCommand('paste');
-                text = textarea.value;
-                textarea.remove();
-            } catch {}
-            return text;
-        };
-
-        if (navigator.clipboard?.readText) {
-            navigator.clipboard.readText()
-                .then(text => sendResponse(text || fallbackExec()))
-                .catch(() => sendResponse(fallbackExec()));
-            return true;
-        }
-
-        sendResponse(fallbackExec());
-        return false;
-    }
-});
-
 })();

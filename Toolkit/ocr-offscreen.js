@@ -49,8 +49,48 @@ function resetIdleTimer() {
   }, 45000);
 }
 
+function getClipboardTextarea() {
+  let ta = document.getElementById('toolkit-clipboard-sandbox');
+  if (!ta) {
+    ta = document.createElement('textarea');
+    ta.id = 'toolkit-clipboard-sandbox';
+    document.body.appendChild(ta);
+  }
+  return ta;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.target !== 'offscreen') return false;
+
+  if (msg.action === 'CLIPBOARD_READ') {
+    try {
+      const ta = getClipboardTextarea();
+      ta.value = '';
+      ta.focus();
+      const ok = document.execCommand('paste');
+      const text = ta.value;
+      ta.value = '';
+      sendResponse({ success: Boolean(ok), text });
+    } catch (err) {
+      sendResponse({ success: false, text: '', error: err?.message || String(err) });
+    }
+    return false;
+  }
+
+  if (msg.action === 'CLIPBOARD_WRITE') {
+    try {
+      const ta = getClipboardTextarea();
+      ta.value = typeof msg.text === 'string' ? msg.text : '';
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.value = '';
+      sendResponse({ success: Boolean(ok) });
+    } catch (err) {
+      sendResponse({ success: false, error: err?.message || String(err) });
+    }
+    return false;
+  }
 
   if (msg.action === 'OCR_RECOGNIZE') {
     resetIdleTimer();

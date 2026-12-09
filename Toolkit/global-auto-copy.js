@@ -376,6 +376,97 @@ function isRichEditor(target) {
 let preSelectedText = '';
 let mouseDownX = 0;
 let mouseDownY = 0;
+let pendingAltPaste = null;
+
+function resolveEditableTarget(el) {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.tagName === 'INPUT') {
+        const type = (el.type || 'text').toLowerCase();
+        const nonTextTypes = ['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color', 'hidden'];
+        if (type === 'password' || nonTextTypes.includes(type) || el.disabled || el.readOnly) return null;
+        return { node: el, kind: 'input' };
+    }
+    if (el.tagName === 'TEXTAREA') {
+        if (el.disabled || el.readOnly) return null;
+        return { node: el, kind: 'input' };
+    }
+    const editableHost = el.isContentEditable ? el : el.closest?.('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]');
+    if (editableHost) {
+        return { node: editableHost, kind: 'contenteditable' };
+    }
+    return null;
+}
+
+function capturePendingAltPaste(targetEl) {
+    const editable = resolveEditableTarget(targetEl) || resolveEditableTarget(document.activeElement);
+    if (!editable) return null;
+
+    if (editable.kind === 'input') {
+        try {
+            const start = editable.node.selectionStart;
+            const end = editable.node.selectionEnd;
+            if (typeof start === 'number' && typeof end === 'number' && start !== end) {
+                return { kind: 'input', node: editable.node, start, end };
+            }
+        } catch {}
+        return null;
+    }
+
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    if (!editable.node.contains(range.commonAncestorContainer)) return null;
+    return { kind: 'contenteditable', node: editable.node, range: range.cloneRange() };
+}
+
+function insertClipboardTextIntoEditable(job, clipText) {
+    if (!job || !job.node?.isConnected || !clipText) return;
+    try {
+        job.node.focus({ preventScroll: true });
+    } catch {}
+
+    if (job.kind === 'input') {
+        if (job.node.disabled || job.node.readOnly) return;
+        try {
+            job.node.setSelectionRange(job.start, job.end);
+        } catch {}
+        const beforeVal = job.node.value;
+        let inserted = false;
+        try {
+            inserted = document.execCommand('insertText', false, clipText);
+        } catch {}
+        if (!inserted && job.node.value === beforeVal && beforeVal.slice(job.start, job.end) !== clipText) {
+            try {
+                job.node.setRangeText(clipText, job.start, job.end, 'end');
+                job.node.dispatchEvent(new InputEvent('input', { bubbles: true, data: clipText, inputType: 'insertFromPaste' }));
+                job.node.dispatchEvent(new Event('change', { bubbles: true }));
+            } catch {}
+        }
+        return;
+    }
+
+    const sel = window.getSelection();
+    if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(job.range);
+    }
+    let inserted = false;
+    try {
+        inserted = document.execCommand('insertText', false, clipText);
+    } catch {}
+    if (!inserted && sel) {
+        try {
+            job.range.deleteContents();
+            const textNode = document.createTextNode(clipText);
+            job.range.insertNode(textNode);
+            job.range.setStartAfter(textNode);
+            job.range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(job.range);
+            job.node.dispatchEvent(new InputEvent('input', { bubbles: true, data: clipText, inputType: 'insertFromPaste' }));
+        } catch {}
+    }
+}
 
 function getSelectedText(target) {
     if (target && target.tagName === 'INPUT' && target.type === 'password') return '';
@@ -397,13 +488,19 @@ document.addEventListener('mousedown', e => {
         mouseDownX = e.clientX;
         mouseDownY = e.clientY;
         preSelectedText = getSelectedText(e.target);
+        pendingAltPaste = null;
     }
 }, true);
 
 document.addEventListener('mouseup', e => {
     if (!isEnabled) return;
-    if (e.altKey) return;
     if (isEditing) return;
+    if (e.altKey) {
+        if (e.button === 0) {
+            pendingAltPaste = capturePendingAltPaste(e.target);
+        }
+        return;
+    }
 
     const target = e.target;
     // Privacy protection: Never auto-copy from password inputs
@@ -426,6 +523,34 @@ document.addEventListener('mouseup', e => {
 
         showAndroidClipboardOverlay(text, e.clientX, e.clientY);
     }, 0);
+});
+
+document.addEventListener('dblclick', e => {
+    if (!isEnabled || isEditing || !e.altKey) return;
+    pendingAltPaste = capturePendingAltPaste(e.target);
+}, true);
+
+document.addEventListener('keydown', e => {
+    if (pendingAltPaste && e.key !== 'Alt') {
+        pendingAltPaste = null;
+    }
+}, true);
+
+document.addEventListener('keyup', e => {
+    if (e.key !== 'Alt' || !pendingAltPaste) return;
+    const job = pendingAltPaste;
+    pendingAltPaste = null;
+    e.preventDefault();
+    try {
+        chrome.runtime.sendMessage({ action: 'read_clipboard_offscreen' }, (res) => {
+            if (chrome.runtime.lastError || !res?.success || !res.text) return;
+            insertClipboardTextIntoEditable(job, res.text);
+        });
+    } catch {}
+}, true);
+
+window.addEventListener('blur', () => {
+    pendingAltPaste = null;
 });
 
 // ==========================================
