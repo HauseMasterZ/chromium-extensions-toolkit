@@ -470,6 +470,112 @@
     ) || displays.find(d => d.isPrimary) || displays[0];
   }
 
+  function intervalOverlap(a0, a1, b0, b1) {
+    return Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+  }
+
+  /** Map displays to discrete (col, row) grid cells distinguishing horizontal vs vertical alignment. */
+  function assignDisplayGridPositions(displays) {
+    const valid = (Array.isArray(displays) ? displays : []).filter(d =>
+      d?.bounds && Number(d.bounds.width) > 0 && Number(d.bounds.height) > 0
+    );
+    if (valid.length === 0) return [];
+
+    const items = valid.map(d => {
+      const left = Number(d.bounds.left) || 0;
+      const top = Number(d.bounds.top) || 0;
+      const width = Number(d.bounds.width);
+      const height = Number(d.bounds.height);
+      return {
+        display: d,
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        midX: left + width / 2,
+        midY: top + height / 2,
+        row: 0,
+        col: 0
+      };
+    });
+
+    // 1. Group into rows (top-to-bottom); stacked monitors separate into distinct rows
+    const byTop = [...items].sort((a, b) => (a.top - b.top) || (a.midY - b.midY) || (a.left - b.left));
+    const rowBands = [];
+    for (const it of byTop) {
+      let bestBand = null;
+      let bestOverlapY = 0;
+      for (const band of rowBands) {
+        const oyBand = intervalOverlap(it.top, it.bottom, band.minTop, band.maxBot);
+        if (oyBand <= 0) continue;
+        const hasVerticalStackConflict = band.members.some(m =>
+          intervalOverlap(it.left, it.right, m.left, m.right) >= intervalOverlap(it.top, it.bottom, m.top, m.bottom)
+        );
+        if (hasVerticalStackConflict) continue;
+        if (oyBand > bestOverlapY) {
+          bestOverlapY = oyBand;
+          bestBand = band;
+        }
+      }
+      if (bestBand) {
+        bestBand.members.push(it);
+        bestBand.minTop = Math.min(bestBand.minTop, it.top);
+        bestBand.maxBot = Math.max(bestBand.maxBot, it.bottom);
+      } else {
+        rowBands.push({ minTop: it.top, maxBot: it.bottom, members: [it] });
+      }
+    }
+
+    rowBands.sort((a, b) => a.minTop - b.minTop);
+    rowBands.forEach((band, rIdx) => {
+      band.members.sort((a, b) => a.left - b.left || a.top - b.top);
+      for (const m of band.members) m.row = rIdx;
+    });
+
+    // 2. Assign discrete columns anchored by the widest row so vertical companions align beneath/above their mate
+    const anchorBand = rowBands.reduce((best, b) => (b.members.length > best.members.length ? b : best), rowBands[0]);
+    const colBands = anchorBand.members.map(m => ({
+      minLeft: m.left,
+      maxRight: m.right,
+      members: [m]
+    }));
+
+    const remaining = items.filter(it => it.row !== anchorBand.members[0].row)
+      .sort((a, b) => (a.left - b.left) || (a.top - b.top));
+
+    for (const it of remaining) {
+      let bestCol = null;
+      let bestScore = -1;
+      for (const band of colBands) {
+        if (band.members.some(m => m.row === it.row)) continue;
+        const ox = intervalOverlap(it.left, it.right, band.minLeft, band.maxRight);
+        if (ox <= 0) continue;
+        const isVertPair = band.members.some(m =>
+          intervalOverlap(it.left, it.right, m.left, m.right) > intervalOverlap(it.top, it.bottom, m.top, m.bottom)
+        );
+        if (!isVertPair) continue;
+        if (ox > bestScore) {
+          bestScore = ox;
+          bestCol = band;
+        }
+      }
+      if (bestCol) {
+        bestCol.members.push(it);
+        bestCol.minLeft = Math.min(bestCol.minLeft, it.left);
+        bestCol.maxRight = Math.max(bestCol.maxRight, it.right);
+      } else {
+        colBands.push({ minLeft: it.left, maxRight: it.right, members: [it] });
+      }
+    }
+
+    colBands.sort((a, b) => Math.min(...a.members.map(m => m.left)) - Math.min(...b.members.map(m => m.left)));
+    colBands.forEach((band, cIdx) => {
+      for (const m of band.members) m.col = cIdx;
+    });
+
+    return items.sort((a, b) => (a.row - b.row) || (a.col - b.col));
+  }
+
   globalThis.CToolkitDisplayCorrelator = {
     sortDisplaysByNumber,
     normalizeDisplayNumbers,
@@ -480,6 +586,7 @@
     saveDisplayZoomConfig,
     migrateLegacyZoomConfig,
     haveDisplayAssignmentsChanged,
-    findDisplayForWindow
+    findDisplayForWindow,
+    assignDisplayGridPositions
   };
 })();

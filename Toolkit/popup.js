@@ -319,6 +319,7 @@
 
       displaysContainer.innerHTML = '';
       const sortedDisplays = correlator.sortDisplaysByNumber(correlator.assignDisplayNumbers(displays.map(d => ({ ...d }))));
+      const gridItems = correlator.assignDisplayGridPositions(sortedDisplays);
       const currentDisplay = correlator.findDisplayForWindow(activeWindow, sortedDisplays);
 
       const stageWrap = document.createElement('div');
@@ -326,7 +327,8 @@
       const stage = document.createElement('div');
       stage.className = 'display-stage';
 
-      sortedDisplays.forEach((d, idx) => {
+      gridItems.forEach((cell, idx) => {
+        const d = cell.display;
         const displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : (idx + 1);
         const resolution = `${d.bounds.width}\u00D7${d.bounds.height}`;
         const resolvedZoom = correlator.resolveDisplayZoom(displaysZoomConfig, d, sortedDisplays);
@@ -339,6 +341,8 @@
         if (isDefault) tile.classList.add('is-default');
         if (isCurrent) tile.classList.add('is-current');
         if (!isEnabled) tile.classList.add('disabled');
+        tile.style.gridColumn = String(cell.col + 1);
+        tile.style.gridRow = String(cell.row + 1);
 
         const hasHelpfulName = d.name && !d.name.toLowerCase().includes('internal') && !d.name.toLowerCase().includes('primary') && d.name !== 'Generic PnP Monitor';
         tile.title = [
