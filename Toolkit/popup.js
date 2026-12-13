@@ -306,20 +306,15 @@
 
       displaysContainer.innerHTML = '';
       const sortedDisplays = correlator.sortDisplaysByNumber(correlator.assignDisplayNumbers(displays.map(d => ({ ...d }))));
-      const measuredStageW = displaysContainer.clientWidth > 32 ? (displaysContainer.clientWidth - 16) : 260;
-      const layout = correlator.computeSpatialMonitorLayout(sortedDisplays, { stageWidth: measuredStageW });
       const currentDisplay = correlator.findDisplayForWindow(activeWindow, sortedDisplays);
 
       const stageWrap = document.createElement('div');
       stageWrap.className = 'display-stage-wrap';
       const stage = document.createElement('div');
       stage.className = 'display-stage';
-      stage.style.width = `${layout.stageWidth}px`;
-      stage.style.height = `${layout.stageHeight}px`;
 
-      layout.tiles.forEach((tileLayout) => {
-        const d = tileLayout.display;
-        const displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : 0;
+      sortedDisplays.forEach((d, idx) => {
+        const displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : (idx + 1);
         const resolution = `${d.bounds.width}\u00D7${d.bounds.height}`;
         const resolvedZoom = correlator.resolveDisplayZoom(displaysZoomConfig, d, sortedDisplays);
         const zoomVal = resolvedZoom ? String(resolvedZoom.percent) : 'default';
@@ -331,10 +326,6 @@
         if (isDefault) tile.classList.add('is-default');
         if (isCurrent) tile.classList.add('is-current');
         if (!isEnabled) tile.classList.add('disabled');
-        tile.style.left = `${tileLayout.x}px`;
-        tile.style.top = `${tileLayout.y}px`;
-        tile.style.width = `${tileLayout.w}px`;
-        tile.style.height = `${tileLayout.h}px`;
 
         const hasHelpfulName = d.name && !d.name.toLowerCase().includes('internal') && !d.name.toLowerCase().includes('primary') && d.name !== 'Generic PnP Monitor';
         tile.title = [

@@ -204,31 +204,35 @@
             margin-top: 2px;
         }
 
-        /* Spatial Monitor Alignment Map */
+        /* Static Connected Monitor Placement Strip */
         .display-stage-wrap {
             width: 100%;
-            overflow-x: auto;
             display: flex;
             justify-content: center;
         }
 
         .display-stage {
-            position: relative;
-            flex-shrink: 0;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            padding: 1px 0 0 1px;
         }
 
         .display-tile {
-            position: absolute;
+            position: relative;
             box-sizing: border-box;
+            width: 84px;
+            height: 50px;
+            margin: -1px 0 0 -1px;
             border: 1px solid rgba(255, 255, 255, 0.24);
-            border-radius: 4px;
+            border-radius: 3px;
             background: #2b2b30;
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            gap: 2px;
-            padding: 3px 2px;
+            gap: 3px;
+            padding: 4px;
             cursor: text;
             z-index: 1;
             transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease;
@@ -236,7 +240,7 @@
 
         .display-tile.is-default {
             background: #202024;
-            border-color: rgba(255, 255, 255, 0.12);
+            border-color: rgba(255, 255, 255, 0.14);
             opacity: 0.72;
         }
 
@@ -267,17 +271,16 @@
             display: inline-flex;
             align-items: baseline;
             justify-content: center;
-            max-width: 100%;
         }
 
         .display-tile-input {
-            width: 3.1ch;
+            width: 3ch;
             min-width: 24px;
             background: transparent;
             border: none;
             outline: none;
             color: var(--text-main);
-            font-size: 12px;
+            font-size: 13px;
             font-weight: 700;
             text-align: right;
             padding: 0;
@@ -301,7 +304,7 @@
         }
 
         .display-tile-unit {
-            font-size: 10px;
+            font-size: 10.5px;
             color: var(--text-secondary);
             font-weight: 600;
             margin-left: 1px;
@@ -309,15 +312,12 @@
         }
 
         .display-tile-res {
-            font-size: 8.5px;
-            line-height: 1.05;
+            font-size: 9.5px;
+            line-height: 1.1;
             color: var(--text-secondary);
             font-weight: 500;
             font-variant-numeric: tabular-nums;
             white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            max-width: 100%;
             pointer-events: none;
         }
 
