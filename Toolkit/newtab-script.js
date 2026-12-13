@@ -216,9 +216,9 @@ function formatReadOnlyFeatureValue(f, val) {
     const numVal = Number(val);
     if (Array.isArray(f?.options)) {
         const match = f.options.find(o => Number(o.value) === numVal);
-        if (match) return `${match.text} (RO)`;
+        if (match) return match.text;
     }
-    return `${!isNaN(numVal) && numVal >= 0 ? `Mode ${numVal}` : '--'} (RO)`;
+    return (!isNaN(numVal) && numVal >= 0) ? `Mode ${numVal}` : '--';
 }
 
 const ColorPresetAdapter = {

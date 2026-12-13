@@ -416,7 +416,7 @@ async function closeOffscreenDocument() {
 }
 
 // ============================================================================
-// Caller Lookup Orchestrator (Truecaller -> NeuralVerge -> WhatsApp / Telegram / Web)
+// Caller Lookup Orchestrator (Number Lookup -> NeuralVerge -> WhatsApp / Telegram / Web)
 // ============================================================================
 const APIFY_API_BASE = 'https://api.apify.com/v2';
 const APIFY_ACTOR_PHONE_EXPERT = 'phone_expert~reverse-phone-lookup-truecaller-scraper';
@@ -426,7 +426,7 @@ const APIFY_ACTOR_TELEGRAM = 'agentx~telegram-info-scraper';
 const APIFY_ACTOR_WEB_BUSINESS = 'automation-lab~business-reverse-phone-lookup';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
 const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
-const LOOKUP_STAGE_LABELS = ['Truecaller', 'NeuralVerge', 'WhatsApp', 'Telegram + Web'];
+const LOOKUP_STAGE_LABELS = ['Number Lookup', 'NeuralVerge', 'WhatsApp', 'Telegram + Web'];
 const APIFY_TOKENS_KEY = 'apifyApiTokens';
 const APIFY_TOKEN_STATES_KEY = 'apifyTokenStates';
 
@@ -455,6 +455,12 @@ const E164_TWO_DIGIT_CODES = new Set([
   '81', '82', '84', '86', '90', '91', '92', '93', '94', '95', '98'
 ]);
 
+function groupPhoneDigits(digits) {
+  const d = String(digits || '').replace(/\D/g, '');
+  if (!d) return '';
+  return [d.slice(0, 3), d.slice(3, 6), d.slice(6)].filter(Boolean).join(' ');
+}
+
 function formatDisplayPhoneNumber(e164) {
   const s = String(e164 || '').trim();
   if (!/^\+\d{7,15}$/.test(s)) return s;
@@ -466,7 +472,7 @@ function formatDisplayPhoneNumber(e164) {
     ccLen = 2;
   }
   if (digits.length <= ccLen) return s;
-  return `+${digits.slice(0, ccLen)} ${digits.slice(ccLen)}`;
+  return `+${digits.slice(0, ccLen)} ${groupPhoneDigits(digits.slice(ccLen))}`;
 }
 
 function isTokenManagerQuery(rawInput) {
@@ -614,10 +620,10 @@ function buildSanitizedPoolSummary(entries, now = Date.now()) {
       stateLabel = 'Quota exhausted';
     } else if (tcCooldownUntilMs > 0 && nvExhausted) {
       stateKind = 'warn';
-      stateLabel = `TC ${tcRemainingMin}m | NV full`;
+      stateLabel = `Lookup ${tcRemainingMin}m | NV full`;
     } else if (tcCooldownUntilMs > 0) {
       stateKind = 'warn';
-      stateLabel = `TC cooldown ${tcRemainingMin}m`;
+      stateLabel = `Lookup cooldown ${tcRemainingMin}m`;
     } else if (nvExhausted) {
       stateKind = 'warn';
       stateLabel = 'NV monthly full';
@@ -1047,12 +1053,12 @@ async function runApifyActorSync(actorId, inputPayload, token, signal) {
 
 function formatPhoneExpertOutcome(item) {
   if (!item || typeof item !== 'object') {
-    return { matched: false, reason: 'Truecaller returned no dataset item.' };
+    return { matched: false, reason: 'Number Lookup returned no dataset item.' };
   }
   if (item.status && item.status !== 'succeeded') {
     const reason = item.status === 'skipped'
-      ? 'Truecaller skipped (1/hr free plan limit or max charge reached)'
-      : `Truecaller status: ${item.status}${item.error ? ` (${item.error})` : ''}`;
+      ? 'Number Lookup skipped (1/hr free plan limit or max charge reached)'
+      : `Number Lookup status: ${item.status}${item.error ? ` (${item.error})` : ''}`;
     return { matched: false, reason };
   }
 
@@ -1064,7 +1070,7 @@ function formatPhoneExpertOutcome(item) {
   const tags = Array.isArray(entry.tags) ? entry.tags.filter(Boolean) : [];
 
   if (!item.found && !primaryName && !phoneMeta?.carrier && internetAddrs.length === 0) {
-    return { matched: false, reason: 'No Truecaller record found' };
+    return { matched: false, reason: 'No Number Lookup record found' };
   }
 
   const lines = [];
@@ -1101,7 +1107,7 @@ function formatPhoneExpertOutcome(item) {
   if (typeof entry.score === 'number') {
     lines.push(`Confidence: ${entry.score}`);
   }
-  lines.push(`Source: ${item.cached ? 'Truecaller (cached)' : 'Truecaller (live)'}`);
+  lines.push(`Source: ${item.cached ? 'Number Lookup (cached)' : 'Number Lookup (live)'}`);
 
   return { matched: lines.length > 1 || Boolean(primaryName), text: lines.join('\n') };
 }
@@ -1427,7 +1433,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
     const nextSourceLabel = hasMoreInfo ? LOOKUP_STAGE_LABELS[session.nextStageIndex] : '';
     const sourceSummary = session.sources.join(' + ');
     const meta = (!isExtraInfo && session.tcHitFreeCap && sourceSummary === 'NeuralVerge')
-      ? `NeuralVerge (Truecaller 1/hr cap) | ${secStr}s`
+      ? `NeuralVerge (Lookup 1/hr cap) | ${secStr}s`
       : `${sourceSummary} | ${secStr}s`;
     return presentPhoneLookupPopup(targetTabId, {
       jobId: session.jobId,
@@ -1463,7 +1469,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
   try {
     let lastFatalError = '';
 
-    // Stage 0: Truecaller (phone_expert, rotating across keys not in 1/hr cooldown)
+    // Stage 0: Number Lookup (phone_expert, rotating across keys not in 1/hr cooldown)
     if (session.nextStageIndex <= 0) {
       const now = Date.now();
       const tcCandidates = sortByLru(
@@ -1472,10 +1478,10 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
 
       if (tcCandidates.length === 0) {
         session.tcHitFreeCap = true;
-        session.missReasons.push('Truecaller skipped (1/hr free plan limit on all pooled keys)');
+        session.missReasons.push('Number Lookup skipped (1/hr free plan limit on all pooled keys)');
         session.nextStageIndex = 1;
       } else {
-        pushLoading('Querying Truecaller...', 'Querying Truecaller via Apify...');
+        pushLoading('Querying Number Lookup...', 'Querying Number Lookup via Apify...');
         let tcCleanOutcome = false;
 
         for (let i = 0; i < tcCandidates.length; i += 1) {
@@ -1516,7 +1522,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
             const outcome = formatPhoneExpertOutcome(firstItem);
             if (outcome.matched) {
               session.sections.push(outcome.text);
-              session.sources.push('Truecaller');
+              session.sources.push('Number Lookup');
               session.nextStageIndex = 1;
               await pushStageSuccess((tcRun.elapsedMs / 1000).toFixed(1));
               return;
@@ -1542,11 +1548,11 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
         }
 
         if (getBaseEligibleEntries(entries).length === 0) {
-          await pushTokenError('Truecaller', lastFatalError || 'All pooled keys exhausted.');
+          await pushTokenError('Number Lookup', lastFatalError || 'All pooled keys exhausted.');
           return;
         }
         if (!tcCleanOutcome && session.tcHitFreeCap) {
-          session.missReasons.push('Truecaller skipped (1/hr free plan limit on all checked keys)');
+          session.missReasons.push('Number Lookup skipped (1/hr free plan limit on all checked keys)');
         }
         session.nextStageIndex = 1;
       }
@@ -1555,7 +1561,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
     // Stage 1: NeuralVerge (5 runs/month Free plan limit, rotating across keys with monthly quota left)
     if (session.nextStageIndex <= 1) {
       if (getBaseEligibleEntries(entries).length === 0) {
-        await pushTokenError('Truecaller', lastFatalError || 'All pooled keys exhausted.');
+        await pushTokenError('NeuralVerge', lastFatalError || 'All pooled keys exhausted.');
         return;
       }
 
@@ -1569,7 +1575,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
         session.nextStageIndex = 2;
       } else {
         pushLoading(
-          session.tcHitFreeCap && !isExtraInfo ? 'NeuralVerge (TC 1/hr cap)' : 'Querying NeuralVerge...',
+          session.tcHitFreeCap && !isExtraInfo ? 'NeuralVerge (Lookup 1/hr cap)' : 'Querying NeuralVerge...',
           isExtraInfo
             ? 'Querying NeuralVerge for extra details...'
             : `${session.missReasons[session.missReasons.length - 1] || 'Trying fallback'}. Querying NeuralVerge...`
@@ -1894,7 +1900,7 @@ async function startPhoneLookupExtraInfo(requestedJobId, senderTabId) {
 if (chrome.omnibox) {
   try {
     chrome.omnibox.setDefaultSuggestion({
-      description: 'Caller Lookup via Apify (Truecaller + NeuralVerge + WhatsApp + Telegram + Web)'
+      description: 'Caller Lookup via Apify (Number Lookup + NeuralVerge + WhatsApp + Telegram + Web)'
     });
   } catch {}
   chrome.omnibox.onInputEntered.addListener(async (text) => {

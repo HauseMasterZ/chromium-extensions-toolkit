@@ -22,6 +22,26 @@
   let outsidePointerHandler = null;
   let outsideAttachRaf = 0;
 
+  function groupPhoneDigits(digits) {
+    const d = String(digits || '').replace(/\D/g, '');
+    if (!d) return '';
+    return [d.slice(0, 3), d.slice(3, 6), d.slice(6)].filter(Boolean).join(' ');
+  }
+
+  function formatPhonePillText(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return 'Lookup';
+    const ccMatch = /^(\+\d{1,3})[\s-]+([\d\s()-]+)$/.exec(s);
+    if (ccMatch) {
+      const grouped = groupPhoneDigits(ccMatch[2]);
+      return grouped ? `${ccMatch[1]} ${grouped}` : ccMatch[1];
+    }
+    if (/^[\d\s()-]+$/.test(s)) {
+      return groupPhoneDigits(s) || s;
+    }
+    return s;
+  }
+
   function normalizeTokenPoolState(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const tokens = Array.isArray(src.tokens) ? src.tokens : [];
@@ -155,7 +175,7 @@
         tokenStatus.textContent = `Pool: 0/${totalCount} active (all invalid or quota-exhausted)`;
         tokenStatus.className = 'token-status err';
       } else {
-        tokenStatus.textContent = `Pool: ${activeCount}/${totalCount} active (${tcReadyCount} TC, ${nvReadyCount} NV ready)`;
+        tokenStatus.textContent = `Pool: ${activeCount}/${totalCount} active (${tcReadyCount} Lookup, ${nvReadyCount} NV ready)`;
         tokenStatus.className = 'token-status';
       }
     }
@@ -674,7 +694,7 @@
     hasMoreInfo = Boolean(payload.hasMoreInfo);
     retryAction = payload.retryAction === 'phone_lookup_extra_info' ? 'phone_lookup_extra_info' : 'phone_lookup_start';
     lastPhoneText = payload.phone || '';
-    phoneEl.textContent = lastPhoneText || 'Lookup';
+    phoneEl.textContent = formatPhonePillText(lastPhoneText);
 
     tokenManageOnly = Boolean(payload.manageOnly);
     if (payload.tokenPool) {
