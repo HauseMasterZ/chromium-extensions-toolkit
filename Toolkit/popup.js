@@ -56,6 +56,12 @@
       }
     };
 
+    const disableToggleRow = (inputEl) => {
+      if (!inputEl) return;
+      inputEl.disabled = true;
+      inputEl.closest('.toggle-row')?.classList.add('disabled');
+    };
+
     // 1. Parallelize tab inspections (Volume, Dark Mode, and Custom Seek)
     if (isInjectable && tab?.id) {
       const initVolume = (async () => {
@@ -112,14 +118,10 @@
 
       Promise.all([initVolume, initDarkMode, initSeek]);
     } else {
-      if (volumeInput) {
-        volumeInput.disabled = true;
-        volumeInput.closest('.toggle-row')?.classList.add('disabled');
-      }
-      darkModeToggle?.closest('.toggle-row')?.classList.add('disabled');
-      if (toggleCustomSeek) {
-        toggleCustomSeek.closest('.toggle-row')?.classList.add('disabled');
-      }
+      disableToggleRow(volumeInput);
+      disableToggleRow(darkModeToggle);
+      disableToggleRow(toggleCustomSeek);
+      if (inputSeekSeconds) inputSeekSeconds.disabled = true;
     }
 
     if (volumeInput) {
@@ -348,9 +350,10 @@
         tile.title = [
           hasHelpfulName ? d.name : null,
           resolution,
-          isCurrent ? 'Current window' : null,
+          d.isInternal ? 'Internal panel' : null,
+          isCurrent ? 'Active window monitor' : null,
           d.isPrimary ? 'Main display' : null,
-          'Scroll or type zoom override (25% - 500%)'
+          'Type % (e.g. -20 for 80%, blank for 100% default), scroll wheel, or press Up/Down (25% - 500%)'
         ].filter(Boolean).join(' - ');
 
         const zoomRow = document.createElement('div');
@@ -438,13 +441,13 @@
     // Context-Aware UI: Grey out irrelevant toggles
     const url = tab?.url || '';
     if (!url.includes('youtube.com') || url.includes('music.youtube.com')) {
-      document.getElementById('toggleYtFloatSearch')?.closest('.toggle-row')?.classList.add('disabled');
+      disableToggleRow(document.getElementById('toggleYtFloatSearch'));
     }
     if (!url.includes('music.youtube.com')) {
-      document.getElementById('toggleYtMusic')?.closest('.toggle-row')?.classList.add('disabled');
+      disableToggleRow(document.getElementById('toggleYtMusic'));
     }
     if (!url.includes('web.whatsapp.com')) {
-      document.getElementById('toggleWhatsapp')?.closest('.toggle-row')?.classList.add('disabled');
+      disableToggleRow(document.getElementById('toggleWhatsapp'));
     }
 
     // Global persistent toggles

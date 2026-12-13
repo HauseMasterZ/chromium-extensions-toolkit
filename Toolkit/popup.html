@@ -99,6 +99,10 @@
 
         .toggle-row.disabled {
             opacity: 0.4;
+            cursor: not-allowed;
+        }
+
+        .toggle-row.disabled > * {
             pointer-events: none;
         }
 
@@ -389,19 +393,19 @@
     <div>
         <div class="section-header">
             <span>Features</span>
-            <a id="btnEditShortcuts" class="edit-shortcuts-btn" title="Edit keyboard shortcuts">Edit Shortcuts</a>
+            <a id="btnEditShortcuts" class="edit-shortcuts-btn" title="Open Chrome extension keyboard shortcuts settings">Edit Shortcuts</a>
         </div>
         <div class="toggle-group">
 
-            <label class="toggle-row" for="volumeInput" id="rowTabVolume">
+            <label class="toggle-row" for="volumeInput" id="rowTabVolume" title="Boost or reduce audio for this tab (0% - 250%; scroll or use Arrow keys for 5% steps, clear for 100%)">
                 <span>Tab Volume</span>
-                <div class="display-zoom-box is-default" id="volumeBox" title="Tab volume override (0% - 250%)">
+                <div class="display-zoom-box is-default" id="volumeBox" title="Tab volume override (0% - 250%; scroll wheel steps 5%, blank resets to 100%)">
                     <input type="number" class="display-zoom-input" id="volumeInput" placeholder="100" value="" min="0" max="250" step="5">
                     <span class="zoom-unit">%</span>
                 </div>
             </label>
 
-            <label class="toggle-row" for="toggleDarkMode">
+            <label class="toggle-row" for="toggleDarkMode" title="Apply instant dark mode CSS to the active tab (does not persist across reloads unless re-toggled or triggered via shortcut)">
                 <span>Dark Mode</span>
                 <div class="switch">
                     <input type="checkbox" id="toggleDarkMode">
@@ -409,7 +413,7 @@
                 </div>
             </label>
 
-            <label class="toggle-row" for="toggleAutoCopy">
+            <label class="toggle-row" for="toggleAutoCopy" title="Auto-copy highlighted text on selection and show a clipboard toast; hold Alt while selecting to paste clipboard text into fields">
                 <span>Auto Copy on Select</span>
                 <div class="switch">
                     <input type="checkbox" id="toggleAutoCopy" checked>
@@ -417,7 +421,7 @@
                 </div>
             </label>
             
-            <label class="toggle-row" for="toggleYtFloatSearch">
+            <label class="toggle-row" for="toggleYtFloatSearch" title="Show a compact floating search bar and profile menu on YouTube (youtube.com only)">
                 <span>YouTube Float Search</span>
                 <div class="switch">
                     <input type="checkbox" id="toggleYtFloatSearch" checked>
@@ -425,7 +429,7 @@
                 </div>
             </label>
 
-            <label class="toggle-row" for="toggleYtMusic">
+            <label class="toggle-row" for="toggleYtMusic" title="Force high-bitrate audio-only streaming and strip video tracks on YouTube Music (music.youtube.com only)">
                 <span>YouTube Music Audio-Only</span>
                 <div class="switch">
                     <input type="checkbox" id="toggleYtMusic" checked>
@@ -433,7 +437,7 @@
                 </div>
             </label>
 
-            <label class="toggle-row" for="toggleNewTabPage">
+            <label class="toggle-row" for="toggleNewTabPage" title="Use the custom CToolkit New Tab dashboard with bookmarks, weather, and hardware telemetry">
                 <span>Custom New Tab Page</span>
                 <div class="switch">
                     <input type="checkbox" id="toggleNewTabPage" checked>
@@ -441,7 +445,7 @@
                 </div>
             </label>
 
-            <label class="toggle-row" for="toggleWhatsapp">
+            <label class="toggle-row" for="toggleWhatsapp" title="Widen WhatsApp Web chat layout and spoof webcam streams on web.whatsapp.com">
                 <span>WhatsApp Tweaks</span>
                 <div class="switch">
                     <input type="checkbox" id="toggleWhatsapp" checked>
@@ -449,7 +453,7 @@
                 </div>
             </label>
 
-            <label class="toggle-row" for="togglePasteGo">
+            <label class="toggle-row" for="togglePasteGo" title="Enable keyboard shortcuts to open URLs, search YouTube, or launch Incognito directly from clipboard contents">
                 <span>Paste & Go Shortcuts</span>
                 <div class="switch">
                     <input type="checkbox" id="togglePasteGo" checked>
@@ -457,10 +461,10 @@
                 </div>
             </label>
 
-            <div class="toggle-row" id="rowCustomSeek">
+            <div class="toggle-row" id="rowCustomSeek" title="Override Left/Right arrow video skip step on the active tab (1s - 300s; click row to toggle)">
                 <span>Custom Seek Duration</span>
                 <div class="toggle-controls-wrap">
-                    <div class="seek-input-box" title="Skip duration in seconds">
+                    <div class="seek-input-box" title="Skip duration in seconds (1s - 300s)">
                         <input type="number" id="inputSeekSeconds" min="1" max="300" value="1">
                         <span class="seek-unit">s</span>
                     </div>
@@ -476,8 +480,8 @@
 
     <div id="sectionDisplays">
         <div class="section-header">
-            <span>Default Zoom</span>
-            <label class="switch" for="toggleDefaultZoom" style="transform: scale(0.85); margin: -3px -4px -3px 0;">
+            <span title="Automatically enforce per-monitor page zoom levels across windows (mapped to each monitor's hardware traits and ordered by placement)">Default Zoom</span>
+            <label class="switch" for="toggleDefaultZoom" title="Enable or disable automatic per-monitor default zoom across Chrome windows" style="transform: scale(0.85); margin: -3px -4px -3px 0;">
                 <input type="checkbox" id="toggleDefaultZoom" checked>
                 <span class="slider-round"></span>
             </label>
