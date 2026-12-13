@@ -5,19 +5,25 @@
 
   const STANDARD_DPI = 96;
 
+  function compareDisplaysSpatially(a, b) {
+    const leftDiff = (a.bounds?.left || 0) - (b.bounds?.left || 0);
+    if (leftDiff !== 0) return leftDiff;
+    const topDiff = (a.bounds?.top || 0) - (b.bounds?.top || 0);
+    if (topDiff !== 0) return topDiff;
+    const ma = getDisplayMetrics(a);
+    const mb = getDisplayMetrics(b);
+    const areaDiff = (mb.physW * mb.physH) - (ma.physW * ma.physH);
+    if (areaDiff !== 0) return areaDiff;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
   function sortDisplaysByNumber(displays) {
     if (!Array.isArray(displays)) return [];
     return [...displays].sort((a, b) => {
       const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
       const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
       if (numA !== numB) return numA - numB;
-      const primDiff = (a.isPrimary ? 0 : 1) - (b.isPrimary ? 0 : 1);
-      if (primDiff !== 0) return primDiff;
-      const leftDiff = (a.bounds?.left || 0) - (b.bounds?.left || 0);
-      if (leftDiff !== 0) return leftDiff;
-      const topDiff = (a.bounds?.top || 0) - (b.bounds?.top || 0);
-      if (topDiff !== 0) return topDiff;
-      return String(a.id || '').localeCompare(String(b.id || ''));
+      return compareDisplaysSpatially(a, b);
     });
   }
 
@@ -100,19 +106,7 @@
   function assignDisplayNumbers(displays) {
     if (!Array.isArray(displays) || displays.length === 0) return displays;
 
-    const ordered = [...displays].sort((a, b) => {
-      const primDiff = (a.isPrimary ? 0 : 1) - (b.isPrimary ? 0 : 1);
-      if (primDiff !== 0) return primDiff;
-      const leftDiff = (a.bounds?.left || 0) - (b.bounds?.left || 0);
-      if (leftDiff !== 0) return leftDiff;
-      const topDiff = (a.bounds?.top || 0) - (b.bounds?.top || 0);
-      if (topDiff !== 0) return topDiff;
-      const ma = getDisplayMetrics(a);
-      const mb = getDisplayMetrics(b);
-      const areaDiff = (mb.physW * mb.physH) - (ma.physW * ma.physH);
-      if (areaDiff !== 0) return areaDiff;
-      return String(a.id || '').localeCompare(String(b.id || ''));
-    });
+    const ordered = [...displays].sort(compareDisplaysSpatially);
 
     ordered.forEach((d, idx) => {
       d.windowsDisplayNumber = idx + 1;
@@ -247,15 +241,7 @@
           dimsClose(o.physW, o.physH, m.physW, m.physH, Math.max(m.scaleTol, o.scaleTol))
         )
         .map(({ display: peer }) => peer)
-        .sort((a, b) => {
-          const primDiff = (a.isPrimary ? 0 : 1) - (b.isPrimary ? 0 : 1);
-          if (primDiff !== 0) return primDiff;
-          const leftDiff = (a.bounds?.left || 0) - (b.bounds?.left || 0);
-          if (leftDiff !== 0) return leftDiff;
-          const topDiff = (a.bounds?.top || 0) - (b.bounds?.top || 0);
-          if (topDiff !== 0) return topDiff;
-          return String(a.id || '').localeCompare(String(b.id || ''));
-        });
+        .sort(compareDisplaysSpatially);
 
       if (twinPeers.length > 1) {
         const twinIdx = twinPeers.findIndex(p => p === display || (displayId && String(p.id || '') === displayId));
@@ -447,6 +433,188 @@
     return serialize(prevDisplays) !== serialize(nextDisplays);
   }
 
+  /** Find the display overlapping the given browser window most strongly. */
+  function findDisplayForWindow(win, displays) {
+    if (!Array.isArray(displays) || displays.length === 0) return null;
+    if (!win || typeof win.left !== 'number' || typeof win.top !== 'number') {
+      return displays.find(d => d.isPrimary) || displays[0];
+    }
+
+    const wLeft = win.state === 'maximized' ? win.left + 8 : win.left;
+    const wTop = win.state === 'maximized' ? win.top + 8 : win.top;
+    const wWidth = Math.max(1, win.state === 'maximized' ? ((win.width || 0) - 16) : (win.width || 1));
+    const wHeight = Math.max(1, win.state === 'maximized' ? ((win.height || 0) - 16) : (win.height || 1));
+
+    let bestDisplay = null;
+    let maxArea = 0;
+    for (const d of displays) {
+      if (!d?.bounds) continue;
+      const oLeft = Math.max(wLeft, d.bounds.left);
+      const oRight = Math.min(wLeft + wWidth, d.bounds.left + d.bounds.width);
+      const oTop = Math.max(wTop, d.bounds.top);
+      const oBottom = Math.min(wTop + wHeight, d.bounds.top + d.bounds.height);
+      const area = Math.max(0, oRight - oLeft) * Math.max(0, oBottom - oTop);
+      if (area > maxArea) {
+        maxArea = area;
+        bestDisplay = d;
+      }
+    }
+    if (bestDisplay && maxArea > 0) return bestDisplay;
+
+    const midX = wLeft + wWidth / 2;
+    const midY = wTop + wHeight / 2;
+    return displays.find(d =>
+      d?.bounds &&
+      midX >= d.bounds.left && midX < (d.bounds.left + d.bounds.width) &&
+      midY >= d.bounds.top && midY < (d.bounds.top + d.bounds.height)
+    ) || displays.find(d => d.isPrimary) || displays[0];
+  }
+
+  function buildAxisSegments(items, getStart, getEnd, uniformScale, minSpan, maxTotalSpan) {
+    const coords = Array.from(new Set(items.flatMap(it => [getStart(it), getEnd(it)]))).sort((a, b) => a - b);
+    if (coords.length < 2) {
+      return { coords, pixels: coords.map(() => 0), total: 0 };
+    }
+
+    const segCount = coords.length - 1;
+    const segLengths = new Array(segCount);
+    for (let i = 0; i < segCount; i++) {
+      segLengths[i] = Math.max(0, (coords[i + 1] - coords[i]) * uniformScale);
+    }
+
+    const spanIndices = items.map(it => {
+      const i0 = coords.indexOf(getStart(it));
+      const i1 = coords.indexOf(getEnd(it));
+      return { i0, i1 };
+    });
+
+    // Lift any undersized monitor spans up to minSpan while preserving edge alignment
+    for (const { i0, i1 } of spanIndices) {
+      if (i1 <= i0) continue;
+      let cur = 0;
+      for (let j = i0; j < i1; j++) cur += segLengths[j];
+      if (cur < minSpan) {
+        if (cur > 0) {
+          const factor = minSpan / cur;
+          for (let j = i0; j < i1; j++) segLengths[j] *= factor;
+        } else {
+          const each = minSpan / (i1 - i0);
+          for (let j = i0; j < i1; j++) segLengths[j] += each;
+        }
+      }
+    }
+
+    // Rebalance flexible segments when lifting pushed total span past maxTotalSpan
+    let total = segLengths.reduce((acc, v) => acc + v, 0);
+    if (total > maxTotalSpan) {
+      for (let iter = 0; iter < 8 && total > maxTotalSpan + 0.25; iter++) {
+        const excess = total - maxTotalSpan;
+        const headrooms = new Array(segCount).fill(Infinity);
+        for (const { i0, i1 } of spanIndices) {
+          if (i1 <= i0) continue;
+          let spanLen = 0;
+          for (let j = i0; j < i1; j++) spanLen += segLengths[j];
+          const tileHeadroom = Math.max(0, spanLen - minSpan);
+          for (let j = i0; j < i1; j++) {
+            headrooms[j] = Math.min(headrooms[j], tileHeadroom);
+          }
+        }
+        let totalHeadroom = 0;
+        for (let j = 0; j < segCount; j++) {
+          const safe = Number.isFinite(headrooms[j]) ? Math.min(segLengths[j], headrooms[j]) : segLengths[j];
+          headrooms[j] = safe;
+          totalHeadroom += safe;
+        }
+        if (totalHeadroom <= 0.1) break;
+        const trimRatio = Math.min(0.5, excess / totalHeadroom);
+        for (let j = 0; j < segCount; j++) {
+          segLengths[j] = Math.max(0, segLengths[j] - headrooms[j] * trimRatio);
+        }
+        total = segLengths.reduce((acc, v) => acc + v, 0);
+      }
+    }
+
+    const pixels = new Array(coords.length);
+    let acc = 0;
+    pixels[0] = 0;
+    for (let i = 0; i < segCount; i++) {
+      acc += segLengths[i];
+      pixels[i + 1] = Math.round(acc);
+    }
+
+    return {
+      coords,
+      pixels,
+      total: pixels[coords.length - 1]
+    };
+  }
+
+  /** Project displays into connected pixel rectangles for the popup spatial map. */
+  function computeSpatialMonitorLayout(displays, opts = {}) {
+    const validDisplays = (Array.isArray(displays) ? displays : []).filter(d =>
+      d?.bounds && Number(d.bounds.width) > 0 && Number(d.bounds.height) > 0
+    );
+    if (validDisplays.length === 0) {
+      return { stageWidth: 0, stageHeight: 0, tiles: [] };
+    }
+
+    const stageWidth = Number(opts.stageWidth) || 260;
+    const maxStageHeight = Number(opts.maxStageHeight) || 120;
+    const minTileWidth = Number(opts.minTileWidth) || 52;
+    const minTileHeight = Number(opts.minTileHeight) || 44;
+
+    if (validDisplays.length === 1) {
+      const d = validDisplays[0];
+      const maxSingleW = Math.min(stageWidth, Math.round(stageWidth * 0.48));
+      const scale = Math.min(maxSingleW / d.bounds.width, maxStageHeight / d.bounds.height);
+      const w = Math.max(minTileWidth, Math.round(d.bounds.width * scale));
+      const h = Math.max(minTileHeight, Math.round(d.bounds.height * scale));
+      return {
+        stageWidth: w,
+        stageHeight: h,
+        tiles: [{ display: d, x: 0, y: 0, w, h }]
+      };
+    }
+
+    const items = validDisplays.map(d => ({
+      display: d,
+      left: Number(d.bounds.left) || 0,
+      top: Number(d.bounds.top) || 0,
+      right: (Number(d.bounds.left) || 0) + Number(d.bounds.width),
+      bottom: (Number(d.bounds.top) || 0) + Number(d.bounds.height)
+    }));
+
+    const minX = Math.min(...items.map(it => it.left));
+    const maxX = Math.max(...items.map(it => it.right));
+    const minY = Math.min(...items.map(it => it.top));
+    const maxY = Math.max(...items.map(it => it.bottom));
+
+    const rawW = Math.max(1, maxX - minX);
+    const rawH = Math.max(1, maxY - minY);
+    const uniformScale = Math.min(stageWidth / rawW, maxStageHeight / rawH);
+
+    const axisX = buildAxisSegments(items, it => it.left, it => it.right, uniformScale, minTileWidth, stageWidth);
+    const axisY = buildAxisSegments(items, it => it.top, it => it.bottom, uniformScale, minTileHeight, maxStageHeight);
+
+    const tiles = items.map(it => {
+      const x1 = axisX.pixels[axisX.coords.indexOf(it.left)];
+      const x2 = axisX.pixels[axisX.coords.indexOf(it.right)];
+      const y1 = axisY.pixels[axisY.coords.indexOf(it.top)];
+      const y2 = axisY.pixels[axisY.coords.indexOf(it.bottom)];
+      return {
+        display: it.display,
+        x: x1,
+        y: y1,
+        w: Math.max(1, x2 - x1),
+        h: Math.max(1, y2 - y1)
+      };
+    });
+
+    const outW = Math.max(axisX.total, ...tiles.map(t => t.x + t.w));
+    const outH = Math.max(axisY.total, ...tiles.map(t => t.y + t.h));
+    return { stageWidth: outW, stageHeight: outH, tiles };
+  }
+
   globalThis.CToolkitDisplayCorrelator = {
     sortDisplaysByNumber,
     normalizeDisplayNumbers,
@@ -456,6 +624,8 @@
     resolveDisplayZoom,
     saveDisplayZoomConfig,
     migrateLegacyZoomConfig,
-    haveDisplayAssignmentsChanged
+    haveDisplayAssignmentsChanged,
+    findDisplayForWindow,
+    computeSpatialMonitorLayout
   };
 })();

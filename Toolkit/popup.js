@@ -21,10 +21,11 @@
       displaysZoomConfig: {}
     };
 
-    // Parallelize tab resolution and local storage rehydration (never spin up native host for display listing)
-    const [tabQueryRes, storageRes] = await Promise.all([
+    // Parallelize tab/window resolution and local storage rehydration (never spin up native host for display listing)
+    const [tabQueryRes, storageRes, activeWindow] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
-      chrome.storage.local.get(storageDefaults)
+      chrome.storage.local.get(storageDefaults),
+      chrome.windows.getLastFocused({ populate: false }).catch(() => null)
     ]);
 
     const tab = tabQueryRes?.[0];
@@ -184,14 +185,13 @@
       inputSeekSeconds.addEventListener('click', (e) => e.stopPropagation());
     }
 
-    // Resolution-Agnostic Multi-Monitor Auto-Detection & Zoom UI
+    // Resolution-Agnostic Spatial Monitor Alignment Map & Zoom UI
     const correlator = globalThis.CToolkitDisplayCorrelator;
 
     if (displaysContainer) {
       const handleZoomInputChange = (input) => {
         if (!input) return;
-        const row = input.closest('.display-row');
-        const box = input.closest('.display-zoom-box');
+        const tile = input.closest('.display-tile');
         const raw = input.value.trim();
 
         let storedVal = 'default';
@@ -225,11 +225,8 @@
           input.value = '';
         }
 
-        if (row) {
-          row.classList.toggle('is-default', newIsDefault);
-        }
-        if (box) {
-          box.classList.toggle('is-default', newIsDefault);
+        if (tile) {
+          tile.classList.toggle('is-default', newIsDefault);
         }
 
         const displayId = input.getAttribute('data-id');
@@ -251,14 +248,14 @@
       };
 
       displaysContainer.addEventListener('change', (e) => {
-        const input = e.target.closest('.display-zoom-input');
+        const input = e.target.closest('.display-tile-input');
         if (input) {
           handleZoomInputChange(input);
         }
       });
 
       displaysContainer.addEventListener('keydown', (e) => {
-        const input = e.target.closest('.display-zoom-input');
+        const input = e.target.closest('.display-tile-input');
         if (!input) return;
         if (e.key === 'Enter') {
           input.blur();
@@ -274,7 +271,8 @@
       });
 
       displaysContainer.addEventListener('wheel', (e) => {
-        const input = e.target.closest('.display-zoom-input');
+        const tile = e.target.closest('.display-tile');
+        const input = tile?.querySelector('.display-tile-input');
         if (!input || input.disabled) return;
         e.preventDefault();
         let cur = parseInt(input.value, 10);
@@ -288,13 +286,13 @@
       }, { passive: false });
 
       displaysContainer.addEventListener('click', (e) => {
-        const box = e.target.closest('.display-zoom-box');
-        if (box) {
-          e.stopPropagation();
-          const input = box.querySelector('.display-zoom-input');
-          if (input && document.activeElement !== input) {
-            input.focus();
-          }
+        const tile = e.target.closest('.display-tile');
+        if (!tile) return;
+        e.stopPropagation();
+        const input = tile.querySelector('.display-tile-input');
+        if (input && !input.disabled && document.activeElement !== input) {
+          input.focus();
+          input.select();
         }
       });
     }
@@ -308,39 +306,77 @@
 
       displaysContainer.innerHTML = '';
       const sortedDisplays = correlator.sortDisplaysByNumber(correlator.assignDisplayNumbers(displays.map(d => ({ ...d }))));
+      const measuredStageW = displaysContainer.clientWidth > 32 ? (displaysContainer.clientWidth - 16) : 260;
+      const layout = correlator.computeSpatialMonitorLayout(sortedDisplays, { stageWidth: measuredStageW });
+      const currentDisplay = correlator.findDisplayForWindow(activeWindow, sortedDisplays);
 
-      sortedDisplays.forEach((d, idx) => {
-        const row = document.createElement('div');
-        row.className = 'display-row';
+      const stageWrap = document.createElement('div');
+      stageWrap.className = 'display-stage-wrap';
+      const stage = document.createElement('div');
+      stage.className = 'display-stage';
+      stage.style.width = `${layout.stageWidth}px`;
+      stage.style.height = `${layout.stageHeight}px`;
 
-        const displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : (idx + 1);
-        const displayName = `#${displayNum}`;
-        const hoverTitle = (d.name && !d.name.toLowerCase().includes('internal') && !d.name.toLowerCase().includes('primary') && d.name !== 'Generic PnP Monitor') ? `#${displayNum} (${d.name})` : `#${displayNum}`;
+      layout.tiles.forEach((tileLayout) => {
+        const d = tileLayout.display;
+        const displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : 0;
         const resolution = `${d.bounds.width}\u00D7${d.bounds.height}`;
-
         const resolvedZoom = correlator.resolveDisplayZoom(displaysZoomConfig, d, sortedDisplays);
         const zoomVal = resolvedZoom ? String(resolvedZoom.percent) : 'default';
         const isDefault = (zoomVal === 'default');
-        if (isDefault) {
-          row.classList.add('is-default');
-        }
+        const isCurrent = Boolean(currentDisplay && (d === currentDisplay || (d.id && d.id === currentDisplay.id)));
 
-        const badgesHtml = `<span class="display-badge">${resolution}</span>`;
+        const tile = document.createElement('div');
+        tile.className = 'display-tile';
+        if (isDefault) tile.classList.add('is-default');
+        if (isCurrent) tile.classList.add('is-current');
+        if (!isEnabled) tile.classList.add('disabled');
+        tile.style.left = `${tileLayout.x}px`;
+        tile.style.top = `${tileLayout.y}px`;
+        tile.style.width = `${tileLayout.w}px`;
+        tile.style.height = `${tileLayout.h}px`;
 
-        row.innerHTML = `
-          <div class="display-info">
-            <div class="display-name" title="${hoverTitle}">${displayName}</div>
-            <div class="display-badges">${badgesHtml}</div>
-          </div>
-          <div class="display-zoom-box ${isDefault ? 'is-default' : ''}" title="Monitor zoom override (25% - 500%)">
-            <input type="number" class="display-zoom-input" data-id="${d.id}" data-display-num="${displayNum || ''}" placeholder="100" value="${isDefault ? '' : zoomVal}" min="-75" max="500" step="5" ${isEnabled ? '' : 'disabled'}>
-            <span class="zoom-unit">%</span>
-          </div>
-        `;
+        const hasHelpfulName = d.name && !d.name.toLowerCase().includes('internal') && !d.name.toLowerCase().includes('primary') && d.name !== 'Generic PnP Monitor';
+        tile.title = [
+          hasHelpfulName ? d.name : null,
+          resolution,
+          isCurrent ? 'Current window' : null,
+          d.isPrimary ? 'Main display' : null,
+          'Scroll or type zoom override (25% - 500%)'
+        ].filter(Boolean).join(' - ');
 
-        displaysContainer.appendChild(row);
+        const zoomRow = document.createElement('div');
+        zoomRow.className = 'display-tile-zoom';
+
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.className = 'display-tile-input';
+        input.setAttribute('data-id', d.id || '');
+        input.setAttribute('data-display-num', displayNum ? String(displayNum) : '');
+        input.placeholder = '100';
+        input.value = isDefault ? '' : zoomVal;
+        input.min = '-75';
+        input.max = '500';
+        input.step = '5';
+        input.disabled = !isEnabled;
+
+        const unit = document.createElement('span');
+        unit.className = 'display-tile-unit';
+        unit.textContent = '%';
+
+        const resEl = document.createElement('div');
+        resEl.className = 'display-tile-res';
+        resEl.textContent = resolution;
+
+        zoomRow.appendChild(input);
+        zoomRow.appendChild(unit);
+        tile.appendChild(zoomRow);
+        tile.appendChild(resEl);
+        stage.appendChild(tile);
       });
 
+      stageWrap.appendChild(stage);
+      displaysContainer.appendChild(stageWrap);
       displaysContainer.style.opacity = isEnabled ? '1' : '0.4';
     };
 
@@ -443,10 +479,10 @@
         });
         if (displaysContainer) {
           displaysContainer.style.opacity = enabled ? '1' : '0.4';
-          const inputs = displaysContainer.querySelectorAll('.display-zoom-input');
+          const inputs = displaysContainer.querySelectorAll('.display-tile-input');
           inputs.forEach(inp => inp.disabled = !enabled);
-          const boxes = displaysContainer.querySelectorAll('.display-zoom-box');
-          boxes.forEach(box => box.classList.toggle('disabled', !enabled));
+          const tiles = displaysContainer.querySelectorAll('.display-tile');
+          tiles.forEach(tile => tile.classList.toggle('disabled', !enabled));
         }
       });
     }
