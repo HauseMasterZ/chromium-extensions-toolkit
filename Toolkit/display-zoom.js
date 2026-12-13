@@ -109,137 +109,14 @@
 
   // 1. Resolution-agnostic telemetry monitor correlator
   function annotateDisplaysWithTelemetry(displays, telemetryMonitors) {
-    if (!Array.isArray(displays) || displays.length === 0) return displays;
-    if (!Array.isArray(telemetryMonitors) || telemetryMonitors.length === 0) return displays;
-
-    const usedMonitors = new Set();
-    const usedNumbers = new Set();
-
-    // Pass 1: Explicit internal monitor matching
-    const internalMon = telemetryMonitors.find(mon => mon.isInternal);
-    let internalDisplay = null;
-
-    if (internalMon) {
-      // 1A. High-confidence physical resolution match (exact or rotated)
-      if (internalMon.width && internalMon.height) {
-        internalDisplay = displays.find(d => d.bounds && (
-          (d.bounds.width === internalMon.width && d.bounds.height === internalMon.height) ||
-          (d.bounds.width === internalMon.height && d.bounds.height === internalMon.width)
-        ));
-      }
-
-      // 1B. PnP ID or GDI device match
-      if (!internalDisplay && internalMon.pnpId) {
-        internalDisplay = displays.find(d => d.id && (d.id.includes(internalMon.pnpId) || d.id === internalMon.pnpId));
-      }
-      if (!internalDisplay && internalMon.gdiDevice) {
-        internalDisplay = displays.find(d => d.id && d.id.includes(internalMon.gdiDevice));
-      }
-
-      // 1C. Match against last known internal display ID if resolution is consistent
-      if (!internalDisplay) {
-        internalDisplay = displays.find(d => d.isInternal && d.bounds && (
-          !internalMon.width || !internalMon.height ||
-          (d.bounds.width === internalMon.width && d.bounds.height === internalMon.height) ||
-          (d.bounds.width === internalMon.height && d.bounds.height === internalMon.width)
-        ));
-      }
-
-      // 1D. Single display system fallback
-      if (!internalDisplay && displays.length === 1) {
-        internalDisplay = displays[0];
-      }
-
-      // Strip any bogus isInternal flags from other displays
-      displays.forEach(d => {
-        if (d !== internalDisplay) d.isInternal = false;
-      });
-
-      if (internalDisplay) {
-        internalDisplay.isInternal = true;
-        internalDisplay.windowsDisplayNumber = internalMon.windowsDisplayNumber;
-        usedMonitors.add(internalMon);
-        usedNumbers.add(internalDisplay.windowsDisplayNumber);
-      }
-    }
-
-    // Pass 2: High-confidence matching for remaining displays (resolution bounds, PNP ID, GDI device, or model name)
-    for (const d of displays) {
-      if (d === internalDisplay) continue;
-      const dId = d.id || '';
-      const dName = (d.name || '').toLowerCase();
-      const match = telemetryMonitors.find(mon => {
-        if (usedMonitors.has(mon)) return false;
-        if (mon.isInternal) return false;
-        if (mon.pnpId && (dId.includes(mon.pnpId) || dId === mon.pnpId)) return true;
-        if (mon.gdiDevice && dId.includes(mon.gdiDevice)) return true;
-        if (mon.width && mon.height && d.bounds) {
-          const matchExact = (d.bounds.width === mon.width && d.bounds.height === mon.height);
-          const matchRotated = (d.bounds.width === mon.height && d.bounds.height === mon.width);
-          if (matchExact || matchRotated) return true;
-        }
-        if (mon.name && d.name && d.name !== 'Generic PnP Monitor' && d.name !== 'Internal Display') {
-          const monName = mon.name.toLowerCase();
-          if (dName === monName || dName.includes(monName) || monName.includes(dName)) {
-            return true;
-          }
-        }
-        return false;
-      });
-
-      if (match) {
-        usedMonitors.add(match);
-        d.windowsDisplayNumber = match.windowsDisplayNumber;
-        usedNumbers.add(d.windowsDisplayNumber);
-        d.isInternal = Boolean(match.isInternal);
-      } else {
-        delete d.windowsDisplayNumber;
-      }
-    }
-
-    // Pass 3: Align remaining displays with remaining telemetry monitors by spatial order
-    const remainingMonitors = telemetryMonitors
-      .filter(m => !usedMonitors.has(m) && !m.isInternal)
-      .sort((a, b) => (a.windowsDisplayNumber || 0) - (b.windowsDisplayNumber || 0));
-    const remainingDisplays = displays
-      .filter(d => d !== internalDisplay && (!d.windowsDisplayNumber || (usedNumbers.has(d.windowsDisplayNumber) && displays.filter(x => x.windowsDisplayNumber === d.windowsDisplayNumber).length > 1)))
-      .sort((a, b) => (a.bounds?.left || 0) - (b.bounds?.left || 0) || (a.bounds?.top || 0) - (b.bounds?.top || 0));
-
-    for (let i = 0; i < Math.min(remainingMonitors.length, remainingDisplays.length); i++) {
-      remainingDisplays[i].windowsDisplayNumber = remainingMonitors[i].windowsDisplayNumber;
-      usedMonitors.add(remainingMonitors[i]);
-      usedNumbers.add(remainingMonitors[i].windowsDisplayNumber);
-    }
-
-    // Pass 4: Final Deduplication & Monotonic Guarantee
-    const assignedNumbers = new Set();
-    const sorted = [...displays].sort((a, b) => {
-      const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
-      const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
-      if (numA !== numB) return numA - numB;
-      return (a.bounds?.left || 0) - (b.bounds?.left || 0);
-    });
-
-    let nextFallbackNum = 1;
-    for (const d of sorted) {
-      if (!d.windowsDisplayNumber || assignedNumbers.has(d.windowsDisplayNumber)) {
-        while (assignedNumbers.has(nextFallbackNum)) {
-          nextFallbackNum++;
-        }
-        d.windowsDisplayNumber = nextFallbackNum;
-      }
-      assignedNumbers.add(d.windowsDisplayNumber);
-    }
-
-    // Persist known internal display ID to preserve across host reconnects
-    const foundInternal = displays.find(d => d.isInternal);
+    const annotated = globalThis.CToolkitDisplayCorrelator.annotateDisplaysWithTelemetry(displays, telemetryMonitors);
+    const foundInternal = Array.isArray(annotated) ? annotated.find(d => d.isInternal) : null;
     if (foundInternal?.id) {
       try {
         chrome.storage.local.set({ lastKnownInternalDisplayId: foundInternal.id });
       } catch {}
     }
-
-    return displays;
+    return annotated;
   }
 
   // 2. Ensure storage and display layout are pre-hydrated across service worker wakeups
@@ -327,8 +204,9 @@
         pendingPurgedWindows.clear();
       }
 
-      if (!allDisplays || allDisplays.length === 0) {
-        await updateDisplayLayout();
+      await updateDisplayLayout();
+      if (isDefaultZoomEnabled && allDisplays.length > 1 && !globalThis.getLiveTelemetryMonitors?.()) {
+        globalThis.onDisplayTopologyChanged?.();
       }
       isInitialized = true;
     })();
@@ -344,39 +222,15 @@
       try {
         const liveDisplays = await chrome.system.display.getInfo();
         if (Array.isArray(liveDisplays) && liveDisplays.length > 0) {
-          // Carry over previous annotations so telemetry is never wiped out
-          const displays = liveDisplays.map(d => {
-            const prev = allDisplays.find(p => p.id === d.id);
-            if (prev) {
-              if (prev.windowsDisplayNumber) d.windowsDisplayNumber = prev.windowsDisplayNumber;
-              if (prev.isInternal) d.isInternal = true;
-            }
-            return d;
-          });
-
+          const displays = liveDisplays.map(d => ({ ...d }));
           try {
             const liveMonitors = globalThis.getLiveTelemetryMonitors?.();
-            if (Array.isArray(liveMonitors)) {
+            if (Array.isArray(liveMonitors) && liveMonitors.length > 0) {
               annotateDisplaysWithTelemetry(displays, liveMonitors);
             } else {
-              const { lastKnownInternalDisplayId } = await chrome.storage.local.get('lastKnownInternalDisplayId');
-              if (lastKnownInternalDisplayId && !displays.some(d => d.isInternal)) {
-                const matched = displays.find(d => d.id === lastKnownInternalDisplayId);
-                if (matched) matched.isInternal = true;
-              }
+              globalThis.CToolkitDisplayCorrelator.reconcileFallbackDisplayNumbers(displays, allDisplays);
             }
           } catch {}
-
-          if (!displays.some(d => typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0)) {
-            const sortedByPos = [...displays].sort((a, b) => {
-              if (a.isInternal && !b.isInternal) return -1;
-              if (b.isInternal && !a.isInternal) return 1;
-              return (a.bounds?.left || 0) - (b.bounds?.left || 0);
-            });
-            sortedByPos.forEach((d, idx) => {
-              d.windowsDisplayNumber = idx + 1;
-            });
-          }
 
           allDisplays = displays;
           try {
@@ -629,25 +483,17 @@
 
     let display = null;
     if (resolvedWindowId) {
-      if (!options.force) {
-        const cachedDisplayId = windowCurrentDisplay.get(resolvedWindowId);
-        if (cachedDisplayId) {
-          display = allDisplays.find(d => d.id === cachedDisplayId);
-        }
-      }
-      if (!display) {
-        try {
-          const win = await chrome.windows.get(resolvedWindowId);
-          if (win?.incognito) return;
-          if (isManagedWindow(win)) {
-            display = getDisplayForWindow(win);
-            if (display?.id) {
-              windowCurrentDisplay.set(resolvedWindowId, display.id);
-              persistWindowCurrentDisplay();
-            }
+      try {
+        const win = await chrome.windows.get(resolvedWindowId);
+        if (win?.incognito) return;
+        if (isManagedWindow(win)) {
+          display = getDisplayForWindow(win);
+          if (display?.id && windowCurrentDisplay.get(resolvedWindowId) !== display.id) {
+            windowCurrentDisplay.set(resolvedWindowId, display.id);
+            persistWindowCurrentDisplay();
           }
-        } catch {}
-      }
+        }
+      } catch {}
     }
 
     if (!display) {
@@ -760,6 +606,16 @@
     } catch {}
   }
 
+  async function syncAllManagedWindows() {
+    await syncAllActiveTabs();
+    try {
+      const windows = await chrome.windows.getAll();
+      for (const win of windows) {
+        if (win.id && !win.incognito) await syncWindowAllTabs(win.id);
+      }
+    } catch {}
+  }
+
   // --- Resilient Lifecycle Hooks ---
 
   // Initial setup: ensure layout and sync existing tabs
@@ -771,11 +627,16 @@
   chrome.system.display.onDisplayChanged.addListener(() => {
     if (displayChangeDebounceTimer) clearTimeout(displayChangeDebounceTimer);
     displayChangeDebounceTimer = setTimeout(async () => {
-      await updateDisplayLayout();
+      await ensureInitialized();
+      lastMonitorsSignature = '';
       windowCurrentDisplay.clear();
+      appliedTabZoomCache.clear();
       persistWindowCurrentDisplay();
-      await syncAllActiveTabs();
       globalThis.onDisplayTopologyChanged?.();
+      await updateDisplayLayout();
+      if (isDefaultZoomEnabled) {
+        await syncAllManagedWindows();
+      }
     }, 200);
   });
 
@@ -866,18 +727,20 @@
 
       let display = null;
       if (tab.windowId) {
-        const cachedDisplayId = windowCurrentDisplay.get(tab.windowId);
-        display = allDisplays.find(d => d.id === cachedDisplayId);
-        if (!display) {
+        try {
           const win = await chrome.windows.get(tab.windowId);
           if (win?.incognito) return;
           if (isManagedWindow(win)) {
             display = getDisplayForWindow(win);
-            if (display?.id) {
+            if (display?.id && windowCurrentDisplay.get(tab.windowId) !== display.id) {
               windowCurrentDisplay.set(tab.windowId, display.id);
               persistWindowCurrentDisplay();
             }
           }
+        } catch {}
+        if (!display) {
+          const cachedDisplayId = windowCurrentDisplay.get(tab.windowId);
+          display = allDisplays.find(d => d.id === cachedDisplayId);
         }
       }
       if (!display) {
@@ -1043,22 +906,39 @@
 
   // Live monitor topology bridge (ephemeral RAM updates from background telemetry host)
   globalThis.onLiveTelemetryMonitors = async (monitors) => {
-    if (!Array.isArray(monitors)) return;
+    if (!Array.isArray(monitors) || monitors.length === 0) return;
     await ensureInitialized();
-    const sig = monitors.map(m => `${m.id || ''}:${m.windowsDisplayNumber || ''}:${m.isInternal ? 1 : 0}`).join('|');
+    const sig = monitors.map(m =>
+      `${m.id || ''}:${m.windowsDisplayNumber || ''}:${m.left ?? ''},${m.top ?? ''},${m.width || 0}x${m.height || 0}:${m.isPrimary ? 1 : 0}:${m.isInternal ? 1 : 0}`
+    ).join('|');
     if (sig === lastMonitorsSignature && allDisplays.length > 0) return;
     lastMonitorsSignature = sig;
 
-    if (!allDisplays.length) {
-      await updateDisplayLayout();
-    } else {
-      allDisplays = annotateDisplaysWithTelemetry(allDisplays, monitors);
-      try {
-        await chrome.storage.local.set({ cachedDisplays: allDisplays });
-      } catch {}
-      if (isDefaultZoomEnabled) {
-        await syncAllActiveTabs();
+    const prevDisplays = allDisplays;
+    let baseDisplays = [];
+    try {
+      const liveDisplays = await chrome.system.display.getInfo();
+      if (Array.isArray(liveDisplays) && liveDisplays.length > 0) {
+        baseDisplays = liveDisplays.map(d => ({ ...d }));
       }
+    } catch {}
+    if (baseDisplays.length === 0) {
+      baseDisplays = prevDisplays.map(d => ({ ...d }));
+    }
+    if (baseDisplays.length === 0) return;
+
+    annotateDisplaysWithTelemetry(baseDisplays, monitors);
+    const changed = globalThis.CToolkitDisplayCorrelator.haveDisplayAssignmentsChanged(prevDisplays, baseDisplays);
+    allDisplays = baseDisplays;
+    try {
+      await chrome.storage.local.set({ cachedDisplays: allDisplays });
+    } catch {}
+
+    if (isDefaultZoomEnabled && changed) {
+      windowCurrentDisplay.clear();
+      appliedTabZoomCache.clear();
+      persistWindowCurrentDisplay();
+      await syncAllManagedWindows();
     }
   };
 
@@ -1100,19 +980,20 @@
       reapply = true;
     }
     if ('cachedDisplays' in changes) {
-      if (Array.isArray(changes.cachedDisplays.newValue) && changes.cachedDisplays.newValue.length > 0) {
-        allDisplays = changes.cachedDisplays.newValue;
+      const nextDisplays = changes.cachedDisplays.newValue;
+      if (Array.isArray(nextDisplays) && nextDisplays.length > 0) {
+        if (globalThis.CToolkitDisplayCorrelator.haveDisplayAssignmentsChanged(allDisplays, nextDisplays)) {
+          windowCurrentDisplay.clear();
+          appliedTabZoomCache.clear();
+          persistWindowCurrentDisplay();
+          reapply = true;
+        }
+        allDisplays = nextDisplays;
       }
     }
 
     if (reapply && isDefaultZoomEnabled) {
-      await syncAllActiveTabs();
-      try {
-        const windows = await chrome.windows.getAll();
-        for (const win of windows) {
-          if (win.id && !win.incognito) await syncWindowAllTabs(win.id);
-        }
-      } catch {}
+      await syncAllManagedWindows();
     }
   });
 
@@ -1126,11 +1007,7 @@
           appliedTabZoomCache.clear();
           persistTabUserManualZoom();
           if (isDefaultZoomEnabled) {
-            await syncAllActiveTabs();
-            const windows = await chrome.windows.getAll().catch(() => []);
-            for (const win of windows) {
-              if (win.id && !win.incognito) await syncWindowAllTabs(win.id);
-            }
+            await syncAllManagedWindows();
           }
         } catch {}
       })();

@@ -1,4 +1,5 @@
 importScripts('clearurls-engine.js');
+importScripts('display-correlator.js');
 importScripts('display-zoom.js');
 
 let clearUrlsData = null;
@@ -3406,13 +3407,13 @@ let lastTelemetryData = null;
 let hostTeardownTimer = null;
 
 globalThis.getLiveTelemetryMonitors = () => (
-  lastTelemetryData?.hasProbed && Array.isArray(lastTelemetryData.monitors)
+  lastTelemetryData?.hasProbed && !lastTelemetryData.isProbing && Array.isArray(lastTelemetryData.monitors)
     ? lastTelemetryData.monitors
     : null
 );
 
 globalThis.onDisplayTopologyChanged = () => {
-  if (!nativeTelemetryPort || telemetryClients.size === 0) return;
+  lastTelemetryData = null;
   dispatchNativeHostMessage({
     action: 'refresh_monitors',
     probeId: 0,
@@ -3671,7 +3672,7 @@ function startNativeTelemetry() {
       }
       if (data && !data.error) {
         lastTelemetryData = data;
-        if (data.hasProbed && Array.isArray(data.monitors)) {
+        if (data.hasProbed && !data.isProbing && Array.isArray(data.monitors)) {
           let maskChanged = false;
           let capsChanged = false;
           for (const m of data.monitors) {
