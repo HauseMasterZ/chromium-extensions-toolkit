@@ -180,9 +180,22 @@
         }
       };
 
+      const rowCustomSeek = document.getElementById('rowCustomSeek');
       toggleCustomSeek.addEventListener('change', updateTabSeek);
       inputSeekSeconds.addEventListener('change', updateTabSeek);
-      inputSeekSeconds.addEventListener('click', (e) => e.stopPropagation());
+      rowCustomSeek?.addEventListener('click', (e) => {
+        if (rowCustomSeek.classList.contains('disabled')) return;
+        const seekBox = e.target.closest('.seek-input-box');
+        if (seekBox) {
+          if (document.activeElement !== inputSeekSeconds) {
+            inputSeekSeconds.focus();
+          }
+          return;
+        }
+        if (e.target.closest('.switch')) return;
+        toggleCustomSeek.checked = !toggleCustomSeek.checked;
+        updateTabSeek();
+      });
     }
 
     // Resolution-Agnostic Spatial Monitor Alignment Map & Zoom UI
