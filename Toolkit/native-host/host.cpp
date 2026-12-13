@@ -6,9 +6,15 @@
 #endif
 
 #include <windows.h>
+#include <winioctl.h>
 #include <objbase.h>
 #include <oleauto.h>
 #include <setupapi.h>
+#include <hidclass.h>
+extern "C" {
+#include <hidsdi.h>
+#include <hidpi.h>
+}
 #include <physicalmonitorenumerationapi.h>
 #include <highlevelmonitorconfigurationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
@@ -23,10 +29,12 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -41,6 +49,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dxva2.lib")
 #pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "hid.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "pdh.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -231,7 +240,962 @@ bool ExtractJsonBool(const std::string& json, const std::string& key, bool defau
     return defaultVal;
 }
 
+std::mutex StdoutWriteMutex;
+
+bool SendNativeStdoutJson(const std::string& json) {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!hOut || hOut == INVALID_HANDLE_VALUE) return false;
+    uint32_t len = (uint32_t)json.size();
+    std::vector<uint8_t> frame(4 + len);
+    std::memcpy(frame.data(), &len, 4);
+    if (len > 0) std::memcpy(frame.data() + 4, json.data(), len);
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex);
+    DWORD writtenTotal = 0;
+    while (writtenTotal < (DWORD)frame.size()) {
+        DWORD w = 0;
+        if (!WriteFile(hOut, frame.data() + writtenTotal, (DWORD)frame.size() - writtenTotal, &w, nullptr) || w == 0) {
+            return false;
+        }
+        writtenTotal += w;
+    }
+    return true;
+}
+
 } // namespace
+
+// ============================================================================
+// Native Win32 HID Peripheral Host (Primary route for ATK Mouse & Keyboard)
+// ============================================================================
+namespace HidHost {
+
+constexpr uint16_t ATK_VENDOR_ID = 0x373B;
+constexpr uint16_t ATK_USAGE_PAGE = 0xFF02;
+constexpr uint16_t ATK_USAGE = 0x0002;
+constexpr uint8_t ATK_REPORT_ID = 8;
+constexpr size_t ATK_PACKET_SIZE = 16;
+constexpr uint8_t ATK_CHECKSUM_BASE = 85;
+constexpr uint8_t ATK_CMD_BATTERY = 4;
+constexpr uint8_t ATK_CMD_EEPROM_READ = 8;
+constexpr uint8_t ATK_CMD_GET_CONFIG = 14;
+constexpr uint8_t ATK_CMD_SET_CONFIG = 15;
+constexpr uint8_t ATK_CMD_CID_MID = 16;
+constexpr uint8_t ATK_CMD_FIRMWARE = 18;
+constexpr uint8_t ATK_CMD_SET_FAR_DISTANCE = 0x16;
+constexpr uint8_t ATK_CMD_GET_FAR_DISTANCE = 0x17;
+constexpr uint8_t ATK_FAR_DISTANCE_LEN = 10;
+constexpr int ATK_GAMING_CONFIG_INDEX = 1;
+constexpr DWORD ATK_QUERY_TIMEOUT_MS = 150;
+constexpr DWORD ATK_FAR_DISTANCE_READ_TIMEOUT_MS = 150;
+constexpr DWORD ATK_FAR_DISTANCE_WRITE_TIMEOUT_MS = 400;
+constexpr DWORD ATK_SWITCH_CONFIG_TIMEOUT_MS = 400;
+constexpr DWORD ATK_SWITCH_CONFIG_READBACK_TIMEOUT_MS = 250;
+constexpr DWORD ATK_SWITCH_RATE_READBACK_TIMEOUT_MS = 200;
+constexpr DWORD ATK_SWITCH_SETTLE_DELAY_MS = 20;
+constexpr uint16_t ATK_EEPROM_ADDR_RATE = 0;
+constexpr uint8_t ATK_EEPROM_LEN_RATE = 10;
+constexpr uint16_t ATK_EEPROM_ADDR_DEBOUNCE = 169;
+constexpr uint8_t ATK_EEPROM_LEN_DEBOUNCE = 10;
+constexpr uint16_t ATK_EEPROM_ADDR_DPI_CLASSIC = 12;
+constexpr uint16_t ATK_EEPROM_ADDR_DPI_3955 = 6912;
+
+constexpr uint16_t MCHOSE_KEYBOARD_VID = 0x41E4;
+constexpr uint16_t MCHOSE_KEYBOARD_USAGE_PAGE = 0x0001;
+constexpr uint16_t MCHOSE_KEYBOARD_USAGE = 0x0000;
+
+struct ScopedWinHandle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~ScopedWinHandle() {
+        reset();
+    }
+    void reset(HANDLE next = INVALID_HANDLE_VALUE) {
+        if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+            CloseHandle(h);
+        }
+        h = next;
+    }
+    HANDLE release() {
+        HANDLE tmp = h;
+        h = INVALID_HANDLE_VALUE;
+        return tmp;
+    }
+};
+
+struct ScopedDevInfoSet {
+    HDEVINFO h = INVALID_HANDLE_VALUE;
+    ~ScopedDevInfoSet() {
+        if (h != INVALID_HANDLE_VALUE) {
+            SetupDiDestroyDeviceInfoList(h);
+        }
+    }
+};
+
+struct ScopedPreparsed {
+    PHIDP_PREPARSED_DATA p = nullptr;
+    ~ScopedPreparsed() {
+        if (p) {
+            HidD_FreePreparsedData(p);
+        }
+    }
+};
+
+struct HidTask {
+    std::string action;
+    int requestId = 0;
+    int config = 0;
+    int farValue = 0;
+};
+
+std::mutex QueueMutex;
+std::condition_variable QueueCv;
+std::deque<HidTask> TaskQueue;
+std::thread WorkerThread;
+std::atomic<bool> StopFlag{false};
+HANDLE StopEvent = nullptr;
+
+std::wstring CachedAtkPath;
+std::string CachedAtkName;
+uint16_t CachedAtkInLen = 0;
+uint16_t CachedAtkOutLen = 0;
+
+std::string LookupAtkSensor(uint8_t cid, uint8_t mid) {
+    struct Entry { uint8_t c; uint8_t m; const char* name; };
+    static const Entry kMap[] = {
+        {1, 62, "PAW3955"}, {1, 63, "PAW3955"}, {1, 64, "PAW3955"},
+        {1, 12, "PAW3950 Ultra"}, {1, 33, "PAW3950 Ultra"},
+        {2, 36, "PAW3395"}, {2, 37, "PAW3395"},
+        {2, 42, "PAW3950 Ultra"}, {2, 45, "PAW3950 Ultra"}, {2, 50, "PAW3950 Ultra"},
+        {2, 48, "PAW3395"}, {2, 52, "PAW3395"},
+        {2, 104, "PAW3395"}, {2, 105, "PAW3395"},
+        {2, 5, "PAW3395"}, {2, 6, "PAW3395"}, {2, 33, "PAW3395"},
+        {2, 106, "PAW3395"}, {2, 95, "PAW3395"}, {2, 93, "PAW3395"}, {2, 94, "PAW3395"},
+        {1, 6, "PAW3950 Ultra"}, {1, 15, "PAW3950 Ultra"},
+        {1, 27, "PAW3395"}, {1, 28, "PAW3395"},
+    };
+    for (const auto& e : kMap) {
+        if (e.c == cid && e.m == mid) return e.name;
+    }
+    return "Optical Sensor";
+}
+
+std::string LookupAtkRate(uint8_t code) {
+    switch (code) {
+        case 64: return "8000Hz";
+        case 32: return "4000Hz";
+        case 16: return "2000Hz";
+        case 1:  return "1000Hz";
+        case 2:  return "500Hz";
+        case 4:  return "250Hz";
+        case 8:  return "125Hz";
+        default: return std::to_string((unsigned int)code) + "Hz";
+    }
+}
+
+std::string DeriveAtkConnection(const std::string& productName) {
+    if (productName.find("Dongle") != std::string::npos ||
+        productName.find("Receiver") != std::string::npos ||
+        productName.find("Wireless") != std::string::npos) {
+        return "2.4G Wireless";
+    }
+    return "USB / 2.4G";
+}
+
+bool CollectionMatchesUsage(const HIDP_CAPS& caps, PHIDP_PREPARSED_DATA ppd, uint16_t targetPage, uint16_t targetUsage) {
+    if (caps.UsagePage == targetPage && caps.Usage == targetUsage) {
+        return true;
+    }
+    if (caps.NumberLinkCollectionNodes > 0 && ppd) {
+        ULONG count = caps.NumberLinkCollectionNodes;
+        std::vector<HIDP_LINK_COLLECTION_NODE> nodes(count);
+        if (HidP_GetLinkCollectionNodes(nodes.data(), &count, ppd) == HIDP_STATUS_SUCCESS) {
+            for (ULONG i = 0; i < count; i++) {
+                if (nodes[i].LinkUsagePage == targetPage && nodes[i].LinkUsage == targetUsage) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::string ReadHidProductName(HANDLE hDev) {
+    wchar_t buf[MAX_PATH]{};
+    if (!HidD_GetProductString(hDev, buf, (ULONG)sizeof(buf))) {
+        return std::string();
+    }
+    std::string utf8 = WideToUtf8(std::wstring(buf));
+    while (!utf8.empty() && (utf8.back() == ' ' || utf8.back() == '\t' || utf8.back() == '\0')) {
+        utf8.pop_back();
+    }
+    return utf8;
+}
+
+void ClearCachedAtkInterface() {
+    CachedAtkPath.clear();
+    CachedAtkName.clear();
+    CachedAtkInLen = 0;
+    CachedAtkOutLen = 0;
+}
+
+bool OpenAtkDevice(HANDLE& outHandle, uint16_t& outInLen, uint16_t& outOutLen, std::string& outName, bool& outOpenFailed) {
+    outHandle = INVALID_HANDLE_VALUE;
+    outOpenFailed = false;
+
+    if (!CachedAtkPath.empty() && CachedAtkInLen >= (uint16_t)(1 + ATK_PACKET_SIZE) && CachedAtkOutLen >= (uint16_t)(1 + ATK_PACKET_SIZE)) {
+        HANDLE hCached = CreateFileW(
+            CachedAtkPath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (hCached != INVALID_HANDLE_VALUE) {
+            outHandle = hCached;
+            outInLen = CachedAtkInLen;
+            outOutLen = CachedAtkOutLen;
+            outName = CachedAtkName;
+            return true;
+        }
+        ClearCachedAtkInterface();
+    }
+
+    GUID hidGuid{};
+    HidD_GetHidGuid(&hidGuid);
+    ScopedDevInfoSet devInfo{ SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
+    if (devInfo.h == INVALID_HANDLE_VALUE) {
+        outOpenFailed = true;
+        return false;
+    }
+
+    SP_DEVICE_INTERFACE_DATA did{};
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo.h, nullptr, &hidGuid, idx, &did); idx++) {
+        DWORD reqSize = 0;
+        SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, nullptr, 0, &reqSize, nullptr);
+        if (reqSize == 0) continue;
+
+        std::vector<uint8_t> detailBuf(reqSize, 0);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, detail, reqSize, nullptr, nullptr)) continue;
+
+        ScopedWinHandle hMeta{ CreateFileW(
+            detail->DevicePath,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr) };
+        if (hMeta.h == INVALID_HANDLE_VALUE) continue;
+
+        HIDD_ATTRIBUTES attr{};
+        attr.Size = sizeof(attr);
+        if (!HidD_GetAttributes(hMeta.h, &attr) || attr.VendorID != ATK_VENDOR_ID) continue;
+
+        PHIDP_PREPARSED_DATA ppdRaw = nullptr;
+        if (!HidD_GetPreparsedData(hMeta.h, &ppdRaw)) continue;
+        ScopedPreparsed ppd{ ppdRaw };
+
+        HIDP_CAPS caps{};
+        if (HidP_GetCaps(ppd.p, &caps) != HIDP_STATUS_SUCCESS) continue;
+        if (!CollectionMatchesUsage(caps, ppd.p, ATK_USAGE_PAGE, ATK_USAGE)) continue;
+        if (caps.InputReportByteLength < (USHORT)(1 + ATK_PACKET_SIZE) ||
+            caps.OutputReportByteLength < (USHORT)(1 + ATK_PACKET_SIZE)) {
+            continue;
+        }
+
+        std::string prodName = ReadHidProductName(hMeta.h);
+        ScopedWinHandle hRw{ CreateFileW(
+            detail->DevicePath,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr) };
+        if (hRw.h == INVALID_HANDLE_VALUE) {
+            outOpenFailed = true;
+            return false;
+        }
+
+        CachedAtkPath = detail->DevicePath;
+        CachedAtkName = prodName;
+        CachedAtkInLen = caps.InputReportByteLength;
+        CachedAtkOutLen = caps.OutputReportByteLength;
+
+        outHandle = hRw.release();
+        outInLen = CachedAtkInLen;
+        outOutLen = CachedAtkOutLen;
+        outName = CachedAtkName;
+        return true;
+    }
+
+    return false;
+}
+
+bool SendAtkCommand(
+    HANDLE hDev,
+    uint16_t inLen,
+    uint16_t outLen,
+    uint8_t commandId,
+    uint16_t address,
+    uint8_t dataLen,
+    const uint8_t* payloadBytes,
+    size_t payloadCount,
+    DWORD timeoutMs,
+    std::vector<uint8_t>& outPayload,
+    bool& outIoFailed)
+{
+    outIoFailed = false;
+    outPayload.clear();
+    if (hDev == INVALID_HANDLE_VALUE || StopFlag.load()) return false;
+    if (inLen < (uint16_t)(1 + ATK_PACKET_SIZE) || outLen < (uint16_t)(1 + ATK_PACKET_SIZE)) {
+        outIoFailed = true;
+        return false;
+    }
+
+    uint8_t pkt[ATK_PACKET_SIZE]{};
+    pkt[0] = commandId;
+    pkt[1] = 0;
+    pkt[2] = (uint8_t)((address >> 8) & 0xFF);
+    pkt[3] = (uint8_t)(address & 0xFF);
+    pkt[4] = dataLen;
+    if (payloadBytes && payloadCount > 0) {
+        size_t n = std::min<size_t>(payloadCount, 10);
+        std::memcpy(&pkt[5], payloadBytes, n);
+    }
+    uint32_t sum = ATK_REPORT_ID;
+    for (size_t i = 0; i < 15; i++) {
+        sum += pkt[i];
+    }
+    pkt[15] = (uint8_t)((ATK_CHECKSUM_BASE - (sum & 0xFFu)) & 0xFFu);
+
+    std::vector<uint8_t> outBuf(outLen, 0);
+    outBuf[0] = ATK_REPORT_ID;
+    std::memcpy(&outBuf[1], pkt, ATK_PACKET_SIZE);
+
+    ScopedWinHandle hWriteEv{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+    ScopedWinHandle hReadEv{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+    if (!hWriteEv.h || !hReadEv.h) {
+        outIoFailed = true;
+        return false;
+    }
+
+    HidD_FlushQueue(hDev);
+    const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeoutMs;
+
+    std::vector<uint8_t> inBuf(inLen, 0);
+    OVERLAPPED ovRead{};
+    ovRead.hEvent = hReadEv.h;
+    DWORD readBytes = 0;
+    bool readPending = false;
+    bool readComplete = false;
+    if (ReadFile(hDev, inBuf.data(), (DWORD)inBuf.size(), &readBytes, &ovRead)) {
+        readComplete = true;
+    } else if (GetLastError() == ERROR_IO_PENDING) {
+        readPending = true;
+    } else {
+        outIoFailed = true;
+        return false;
+    }
+
+    OVERLAPPED ovWrite{};
+    ovWrite.hEvent = hWriteEv.h;
+    DWORD written = 0;
+    BOOL writeOk = WriteFile(hDev, outBuf.data(), (DWORD)outBuf.size(), &written, &ovWrite);
+    if (!writeOk) {
+        DWORD wErr = GetLastError();
+        if (wErr == ERROR_IO_PENDING) {
+            ULONGLONG now = GetTickCount64();
+            DWORD rem = (now < deadline) ? (DWORD)(deadline - now) : 1;
+            HANDLE waits[2] = { ovWrite.hEvent, StopEvent };
+            DWORD waitCount = StopEvent ? 2 : 1;
+            DWORD wWait = WaitForMultipleObjects(waitCount, waits, FALSE, rem);
+            if (wWait != WAIT_OBJECT_0 || !GetOverlappedResult(hDev, &ovWrite, &written, FALSE)) {
+                CancelIoEx(hDev, &ovWrite);
+                GetOverlappedResult(hDev, &ovWrite, &written, TRUE);
+                if (readPending) {
+                    CancelIoEx(hDev, &ovRead);
+                    GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+                }
+                if (wWait == WAIT_FAILED || wWait == WAIT_OBJECT_0) outIoFailed = true;
+                return false;
+            }
+        } else {
+            if (readPending) {
+                CancelIoEx(hDev, &ovRead);
+                GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+            }
+            outIoFailed = true;
+            return false;
+        }
+    }
+
+    while (!StopFlag.load()) {
+        if (readComplete) {
+            if (readBytes >= 7 && inBuf[0] == ATK_REPORT_ID && inBuf[1] == commandId) {
+                outPayload.assign(inBuf.begin() + 1, inBuf.begin() + readBytes);
+                return true;
+            }
+            readComplete = false;
+            readPending = false;
+            if (GetTickCount64() >= deadline) return false;
+            ResetEvent(hReadEv.h);
+            std::memset(&ovRead, 0, sizeof(ovRead));
+            ovRead.hEvent = hReadEv.h;
+            std::fill(inBuf.begin(), inBuf.end(), 0);
+            readBytes = 0;
+            if (ReadFile(hDev, inBuf.data(), (DWORD)inBuf.size(), &readBytes, &ovRead)) {
+                readComplete = true;
+                continue;
+            } else if (GetLastError() == ERROR_IO_PENDING) {
+                readPending = true;
+            } else {
+                outIoFailed = true;
+                return false;
+            }
+        }
+
+        if (!readPending) break;
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            CancelIoEx(hDev, &ovRead);
+            GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+            return false;
+        }
+        DWORD rem = (DWORD)(deadline - now);
+        HANDLE waits[2] = { ovRead.hEvent, StopEvent };
+        DWORD waitCount = StopEvent ? 2 : 1;
+        DWORD rWait = WaitForMultipleObjects(waitCount, waits, FALSE, rem);
+        if (rWait == WAIT_OBJECT_0) {
+            if (GetOverlappedResult(hDev, &ovRead, &readBytes, FALSE)) {
+                readPending = false;
+                readComplete = true;
+            } else {
+                outIoFailed = true;
+                return false;
+            }
+        } else {
+            CancelIoEx(hDev, &ovRead);
+            BOOL gotLate = GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+            readPending = false;
+            if (rWait == WAIT_OBJECT_0 + 1) return false;
+            if (rWait == WAIT_TIMEOUT && gotLate && readBytes >= 7 && inBuf[0] == ATK_REPORT_ID && inBuf[1] == commandId) {
+                outPayload.assign(inBuf.begin() + 1, inBuf.begin() + readBytes);
+                return true;
+            }
+            if (rWait == WAIT_FAILED) outIoFailed = true;
+            return false;
+        }
+    }
+
+    if (readPending) {
+        CancelIoEx(hDev, &ovRead);
+        GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+    }
+    return false;
+}
+
+std::string FormatDpiPair(int xVal, int yVal) {
+    if (xVal > 0 && xVal < 50000) {
+        if (yVal > 0 && yVal < 50000 && xVal != yVal) {
+            return std::to_string(xVal) + "x" + std::to_string(yVal) + " DPI";
+        }
+        return std::to_string(xVal) + " DPI";
+    }
+    return std::string();
+}
+
+std::string DecodeAtkDpi(uint8_t xDpi, uint8_t yDpi, uint8_t dpiEx, const std::string& sensor) {
+    int a = (dpiEx & 12) >> 2;
+    int s = (dpiEx & 192) >> 6;
+    int o = (int)xDpi | (a << 8);
+    int g = (int)yDpi | (s << 8);
+
+    std::string sensorUpper = sensor;
+    for (char& ch : sensorUpper) {
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - ('a' - 'A'));
+    }
+
+    int xVal = 0;
+    int yVal = 0;
+    if (sensorUpper.find("ULTRA") != std::string::npos) {
+        const int ze = 10050;
+        int l = dpiEx & 2;
+        int h = dpiEx & 32;
+        xVal = l ? (o * 50 + ze) : ((o + 1) * 10);
+        yVal = h ? (g * 50 + ze) : ((g + 1) * 10);
+        if (dpiEx & 1) xVal *= 2;
+        if (dpiEx & 16) yVal *= 2;
+    } else if (sensorUpper.find("CORE26K") != std::string::npos) {
+        int multX = (dpiEx & 2) ? 100 : 50;
+        int multY = (dpiEx & 32) ? 100 : 50;
+        xVal = (o + 1) * multX * ((dpiEx & 1) ? 2 : 1);
+        yVal = (g + 1) * multY * ((dpiEx & 16) ? 2 : 1);
+    } else {
+        xVal = (o + 1) * 50 * ((dpiEx & 1) ? 2 : 1);
+        yVal = (g + 1) * 50 * ((dpiEx & 16) ? 2 : 1);
+    }
+
+    return FormatDpiPair(xVal, yVal);
+}
+
+std::string FetchAtkDpi(HANDLE hDev, uint16_t inLen, uint16_t outLen, int activeStage, const std::string& sensor) {
+    if (hDev == INVALID_HANDLE_VALUE || activeStage < 0) return std::string();
+    std::vector<uint8_t> resp;
+    bool ioFailed = false;
+
+    if (sensor.find("3955") != std::string::npos) {
+        uint16_t addr3955 = (uint16_t)(ATK_EEPROM_ADDR_DPI_3955 + activeStage * 6);
+        if (SendAtkCommand(hDev, inLen, outLen, ATK_CMD_EEPROM_READ, addr3955, 6, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+            resp.size() >= 11) {
+            int m = (int)resp[5] | ((int)resp[6] << 8);
+            int w = (int)resp[7] | ((int)resp[8] << 8);
+            int g = (int)resp[9];
+            int b = ((g & 1) != 0) ? 2 : 1;
+            int D = ((g & 16) != 0) ? 2 : 1;
+            std::string formatted = FormatDpiPair((m + 1) * b, (w + 1) * D);
+            if (!formatted.empty()) return formatted;
+        }
+    }
+
+    uint16_t dpiAddr = (uint16_t)(ATK_EEPROM_ADDR_DPI_CLASSIC + (activeStage / 2) * 8);
+    if (SendAtkCommand(hDev, inLen, outLen, ATK_CMD_EEPROM_READ, dpiAddr, 8, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 13) {
+        size_t stageOffset = (size_t)((activeStage % 2) * 4);
+        return DecodeAtkDpi(resp[5 + stageOffset], resp[5 + stageOffset + 1], resp[5 + stageOffset + 2], sensor);
+    }
+    return std::string();
+}
+
+int ReadAtkFarDistance(HANDLE hDev, uint16_t inLen, uint16_t outLen) {
+    std::vector<uint8_t> resp;
+    bool ioFailed = false;
+    if (SendAtkCommand(hDev, inLen, outLen, ATK_CMD_GET_FAR_DISTANCE, 0, 0, nullptr, 0, ATK_FAR_DISTANCE_READ_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 6) {
+        return (resp[5] == 1) ? 1 : 0;
+    }
+    return -1;
+}
+
+void WriteAtkFarDistanceOnce(HANDLE hDev, uint16_t inLen, uint16_t outLen, int targetVal, bool& outOk, int& outActual, bool* outIoFailed = nullptr) {
+    uint8_t val = (uint8_t)(targetVal ? 1 : 0);
+    std::vector<uint8_t> resp;
+    bool writeIoFailed = false;
+    bool writeOk = SendAtkCommand(
+        hDev, inLen, outLen, ATK_CMD_SET_FAR_DISTANCE, 0, ATK_FAR_DISTANCE_LEN, &val, 1,
+        ATK_FAR_DISTANCE_WRITE_TIMEOUT_MS, resp, writeIoFailed);
+    int actual = ReadAtkFarDistance(hDev, inLen, outLen);
+    if (outIoFailed) *outIoFailed = writeIoFailed;
+    if (actual >= 0) {
+        outOk = (actual == (int)val);
+        outActual = actual;
+    } else {
+        outOk = writeOk;
+        outActual = writeOk ? (int)val : -1;
+    }
+}
+
+struct AtkMouseSnapshot {
+    bool hasBattery = false;
+    int battery = 0;
+    std::string voltage;
+    bool hasConfig = false;
+    int config = 0;
+    int farDistance = -1; // -1 = unknown, 0 = false, 1 = true
+    std::string name;
+    std::string sensor;
+    std::string firmware;
+    std::string pollingRate;
+    std::string stage;
+    std::string debounce;
+    int motionSync = -1; // -1 = unknown, 0 = false, 1 = true
+    std::string dpi;
+    std::string connection;
+};
+
+void ReadAtkProfileTelemetry(HANDLE hDev, uint16_t inLen, uint16_t outLen, DWORD rateTimeoutMs, AtkMouseSnapshot& snap) {
+    std::vector<uint8_t> resp;
+    bool ioFailed = false;
+    int activeStage = 0;
+
+    if (SendAtkCommand(hDev, inLen, outLen, ATK_CMD_EEPROM_READ, ATK_EEPROM_ADDR_RATE, ATK_EEPROM_LEN_RATE, nullptr, 0, rateTimeoutMs, resp, ioFailed) &&
+        resp.size() >= 10) {
+        snap.pollingRate = LookupAtkRate(resp[5]);
+        int maxDpi = (int)resp[7];
+        activeStage = (int)resp[9];
+        snap.stage = "Stage " + std::to_string(activeStage + 1) + " / " + std::to_string(maxDpi);
+        std::string dpiStr = FetchAtkDpi(hDev, inLen, outLen, activeStage, snap.sensor);
+        if (!dpiStr.empty()) snap.dpi = std::move(dpiStr);
+    }
+
+    if (SendAtkCommand(hDev, inLen, outLen, ATK_CMD_EEPROM_READ, ATK_EEPROM_ADDR_DEBOUNCE, ATK_EEPROM_LEN_DEBOUNCE, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 8) {
+        snap.debounce = std::to_string((unsigned int)resp[5]) + "ms";
+        snap.motionSync = (resp[7] == 1) ? 1 : 0;
+    }
+}
+
+void AppendMouseSnapshotFields(std::string& sb, const AtkMouseSnapshot& snap) {
+    if (!snap.name.empty()) {
+        sb += ",\"name\":"; AppendEscapedJson(sb, snap.name);
+    }
+    if (!snap.sensor.empty()) {
+        sb += ",\"sensor\":"; AppendEscapedJson(sb, snap.sensor);
+    }
+    if (snap.hasBattery) {
+        sb += ",\"battery\":" + std::to_string(snap.battery);
+    }
+    if (!snap.voltage.empty()) {
+        sb += ",\"voltage\":"; AppendEscapedJson(sb, snap.voltage);
+    }
+    if (snap.hasConfig) {
+        sb += ",\"config\":" + std::to_string(snap.config);
+    }
+    if (snap.farDistance >= 0) {
+        sb += std::string(",\"farDistance\":") + (snap.farDistance == 1 ? "true" : "false");
+    }
+    if (!snap.firmware.empty()) {
+        sb += ",\"firmware\":"; AppendEscapedJson(sb, snap.firmware);
+    }
+    if (!snap.pollingRate.empty()) {
+        sb += ",\"pollingRate\":"; AppendEscapedJson(sb, snap.pollingRate);
+    }
+    if (!snap.stage.empty()) {
+        sb += ",\"stage\":"; AppendEscapedJson(sb, snap.stage);
+    }
+    if (!snap.debounce.empty()) {
+        sb += ",\"debounce\":"; AppendEscapedJson(sb, snap.debounce);
+    }
+    if (snap.motionSync >= 0) {
+        sb += std::string(",\"motionSync\":") + (snap.motionSync == 1 ? "true" : "false");
+    }
+    if (!snap.dpi.empty()) {
+        sb += ",\"dpi\":"; AppendEscapedJson(sb, snap.dpi);
+    }
+    if (!snap.connection.empty()) {
+        sb += ",\"connection\":"; AppendEscapedJson(sb, snap.connection);
+    }
+}
+
+void SendSimpleHidError(int requestId, const char* kind, bool openFailed, bool interfacePresent) {
+    std::string sb;
+    sb.reserve(160);
+    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
+    sb += ",\"kind\":"; AppendEscapedJson(sb, kind);
+    sb += ",\"nativeOk\":"; sb += (openFailed ? "false" : "true");
+    sb += ",\"openFailed\":"; sb += (openFailed ? "true" : "false");
+    sb += ",\"interfacePresent\":"; sb += (interfacePresent ? "true" : "false");
+    sb += ",\"paired\":false}";
+    SendNativeStdoutJson(sb);
+}
+
+void HandleQueryKeyboard(int requestId) {
+    GUID hidGuid{};
+    HidD_GetHidGuid(&hidGuid);
+    ScopedDevInfoSet devInfo{ SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
+    if (devInfo.h == INVALID_HANDLE_VALUE) {
+        SendSimpleHidError(requestId, "keyboard", true, false);
+        return;
+    }
+
+    bool matched = false;
+    std::string matchedName;
+    std::string anyVendorName;
+
+    SP_DEVICE_INTERFACE_DATA did{};
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo.h, nullptr, &hidGuid, idx, &did); idx++) {
+        DWORD reqSize = 0;
+        SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, nullptr, 0, &reqSize, nullptr);
+        if (reqSize == 0) continue;
+
+        std::vector<uint8_t> detailBuf(reqSize, 0);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, detail, reqSize, nullptr, nullptr)) continue;
+
+        ScopedWinHandle hDev{ CreateFileW(detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr) };
+        if (hDev.h == INVALID_HANDLE_VALUE) continue;
+
+        HIDD_ATTRIBUTES attr{};
+        attr.Size = sizeof(attr);
+        if (!HidD_GetAttributes(hDev.h, &attr) || attr.VendorID != MCHOSE_KEYBOARD_VID) continue;
+
+        std::string prod = ReadHidProductName(hDev.h);
+        if (anyVendorName.empty() && !prod.empty()) {
+            anyVendorName = prod;
+        }
+
+        PHIDP_PREPARSED_DATA ppdRaw = nullptr;
+        if (!HidD_GetPreparsedData(hDev.h, &ppdRaw)) continue;
+        ScopedPreparsed ppd{ ppdRaw };
+
+        HIDP_CAPS caps{};
+        if (HidP_GetCaps(ppd.p, &caps) != HIDP_STATUS_SUCCESS) continue;
+        if (CollectionMatchesUsage(caps, ppd.p, MCHOSE_KEYBOARD_USAGE_PAGE, MCHOSE_KEYBOARD_USAGE)) {
+            matched = true;
+            if (!prod.empty()) matchedName = prod;
+        }
+    }
+
+    if (!matched) {
+        SendSimpleHidError(requestId, "keyboard", false, false);
+        return;
+    }
+
+    std::string finalName = !matchedName.empty() ? matchedName : (!anyVendorName.empty() ? anyVendorName : "USB Keyboard");
+    std::string sb;
+    sb.reserve(256);
+    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
+    sb += ",\"kind\":\"keyboard\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    sb += ",\"name\":"; AppendEscapedJson(sb, finalName);
+    sb += ",\"layout\":\"60% ANSI (61 Keys)\",\"connection\":\"USB Wired\",\"battery\":\"Wired\"}";
+    SendNativeStdoutJson(sb);
+}
+
+template <typename Fn>
+bool RunWithAtkReprobe(
+    int requestId,
+    const char* kind,
+    ScopedWinHandle& devGuard,
+    uint16_t& inLen,
+    uint16_t& outLen,
+    std::string& prodName,
+    Fn&& fn)
+{
+    HANDLE rawDev = INVALID_HANDLE_VALUE;
+    bool openFailed = false;
+    bool hadCached = !CachedAtkPath.empty();
+    if (!OpenAtkDevice(rawDev, inLen, outLen, prodName, openFailed)) {
+        SendSimpleHidError(requestId, kind, openFailed, false);
+        return false;
+    }
+    devGuard.reset(rawDev);
+
+    bool ioFailed = false;
+    fn(devGuard.h, inLen, outLen, ioFailed);
+    if (ioFailed && hadCached) {
+        devGuard.reset();
+        ClearCachedAtkInterface();
+        if (OpenAtkDevice(rawDev, inLen, outLen, prodName, openFailed)) {
+            devGuard.reset(rawDev);
+            ioFailed = false;
+            fn(devGuard.h, inLen, outLen, ioFailed);
+        }
+    }
+    if (ioFailed) {
+        ClearCachedAtkInterface();
+        SendSimpleHidError(requestId, kind, true, true);
+        return false;
+    }
+    return true;
+}
+
+void HandleQueryMouse(int requestId) {
+    ScopedWinHandle devGuard;
+    uint16_t inLen = 0, outLen = 0;
+    std::string prodName;
+    std::vector<uint8_t> resp;
+    bool gotBattery = false;
+
+    // 1. Fail-fast Reachability & Battery Level / Voltage (cmd: 4)
+    if (!RunWithAtkReprobe(requestId, "mouse", devGuard, inLen, outLen, prodName, [&](HANDLE h, uint16_t il, uint16_t ol, bool& ioFailed) {
+        gotBattery = SendAtkCommand(h, il, ol, ATK_CMD_BATTERY, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed);
+    })) {
+        return;
+    }
+
+    if (!gotBattery || resp.size() < 6) {
+        SendSimpleHidError(requestId, "mouse", false, true);
+        return;
+    }
+
+    AtkMouseSnapshot snap;
+    snap.hasBattery = true;
+    snap.battery = (int)resp[5];
+    if (resp.size() >= 9) {
+        int mv = ((int)resp[7] << 8) | (int)resp[8];
+        if (mv > 2000 && mv < 5000) {
+            char vBuf[16];
+            std::snprintf(vBuf, sizeof(vBuf), "%.2f", mv / 1000.0);
+            snap.voltage = vBuf;
+        }
+    }
+
+    // 2. Active Config (cmd: 14 / 0x0E)
+    bool ioFailed = false;
+    if (SendAtkCommand(devGuard.h, inLen, outLen, ATK_CMD_GET_CONFIG, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 6) {
+        snap.hasConfig = true;
+        snap.config = (int)resp[5];
+    }
+
+    // 2b. Ultra Long Range / FarDistanceMode (cmd: 0x17)
+    snap.farDistance = ReadAtkFarDistance(devGuard.h, inLen, outLen);
+
+    // 3. Model & Sensor via CID/MID (cmd: 16)
+    if (SendAtkCommand(devGuard.h, inLen, outLen, ATK_CMD_CID_MID, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 7) {
+        snap.sensor = LookupAtkSensor(resp[5], resp[6]);
+    } else {
+        snap.sensor = "Optical Sensor";
+    }
+    snap.name = !prodName.empty() ? prodName : "Wireless Mouse";
+
+    // 4. Firmware Version (cmd: 18)
+    if (SendAtkCommand(devGuard.h, inLen, outLen, ATK_CMD_FIRMWARE, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 7) {
+        char fBuf[32];
+        std::snprintf(fBuf, sizeof(fBuf), "v%u.%02x", (unsigned int)resp[5], (unsigned int)resp[6]);
+        snap.firmware = fBuf;
+    }
+
+    // 5-7. Rate, Stage, DPI, Debounce, MotionSync
+    ReadAtkProfileTelemetry(devGuard.h, inLen, outLen, ATK_QUERY_TIMEOUT_MS, snap);
+    snap.connection = DeriveAtkConnection(prodName);
+
+    std::string sb;
+    sb.reserve(512);
+    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
+    sb += ",\"kind\":\"mouse\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    AppendMouseSnapshotFields(sb, snap);
+    sb.push_back('}');
+    SendNativeStdoutJson(sb);
+}
+
+void HandleSwitchConfig(int requestId, int targetConfig) {
+    ScopedWinHandle devGuard;
+    uint16_t inLen = 0, outLen = 0;
+    std::string prodName;
+    std::vector<uint8_t> resp;
+    uint8_t cfgByte = (uint8_t)(targetConfig & 0xFF);
+
+    if (!RunWithAtkReprobe(requestId, "mouse_switch", devGuard, inLen, outLen, prodName, [&](HANDLE h, uint16_t il, uint16_t ol, bool& ioFailed) {
+        Sleep(ATK_SWITCH_SETTLE_DELAY_MS);
+        SendAtkCommand(h, il, ol, ATK_CMD_SET_CONFIG, 0, 1, &cfgByte, 1, ATK_SWITCH_CONFIG_TIMEOUT_MS, resp, ioFailed);
+    })) {
+        return;
+    }
+
+    AtkMouseSnapshot snap;
+    if (!prodName.empty()) {
+        snap.name = prodName;
+        snap.connection = DeriveAtkConnection(prodName);
+    }
+    snap.hasConfig = true;
+    bool ioFailed = false;
+    if (SendAtkCommand(devGuard.h, inLen, outLen, ATK_CMD_GET_CONFIG, 0, 0, nullptr, 0, ATK_SWITCH_CONFIG_READBACK_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 6) {
+        snap.config = (int)resp[5];
+    } else {
+        snap.config = targetConfig;
+    }
+
+    int expectedFar = (snap.config == ATK_GAMING_CONFIG_INDEX) ? 1 : 0;
+    bool farOk = false;
+    int farActual = -1;
+    WriteAtkFarDistanceOnce(devGuard.h, inLen, outLen, expectedFar, farOk, farActual);
+    snap.farDistance = (farActual >= 0) ? farActual : expectedFar;
+
+    if (SendAtkCommand(devGuard.h, inLen, outLen, ATK_CMD_CID_MID, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 7) {
+        snap.sensor = LookupAtkSensor(resp[5], resp[6]);
+    }
+    ReadAtkProfileTelemetry(devGuard.h, inLen, outLen, ATK_SWITCH_RATE_READBACK_TIMEOUT_MS, snap);
+
+    std::string sb;
+    sb.reserve(512);
+    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
+    sb += ",\"kind\":\"mouse_switch\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    sb += std::string(",\"farOk\":") + (farOk ? "true" : "false");
+    sb += ",\"farActual\":" + std::to_string(farActual);
+    AppendMouseSnapshotFields(sb, snap);
+    sb.push_back('}');
+    SendNativeStdoutJson(sb);
+}
+
+void HandleSetFarDistance(int requestId, int farValue) {
+    ScopedWinHandle devGuard;
+    uint16_t inLen = 0, outLen = 0;
+    std::string prodName;
+    bool ok = false;
+    int actual = -1;
+
+    if (!RunWithAtkReprobe(requestId, "mouse_far", devGuard, inLen, outLen, prodName, [&](HANDLE h, uint16_t il, uint16_t ol, bool& ioFailed) {
+        WriteAtkFarDistanceOnce(h, il, ol, farValue, ok, actual, &ioFailed);
+    })) {
+        return;
+    }
+
+    std::string sb;
+    sb.reserve(256);
+    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
+    sb += ",\"kind\":\"mouse_far\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    sb += std::string(",\"ok\":") + (ok ? "true" : "false");
+    sb += ",\"actual\":" + std::to_string(actual) + "}";
+    SendNativeStdoutJson(sb);
+}
+
+void StartWorker() {
+    StopFlag.store(false);
+    if (!StopEvent) {
+        StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ResetEvent(StopEvent);
+    }
+    WorkerThread = std::thread([]() {
+        while (!StopFlag.load()) {
+            HidTask task;
+            {
+                std::unique_lock<std::mutex> lock(QueueMutex);
+                QueueCv.wait(lock, []() { return StopFlag.load() || !TaskQueue.empty(); });
+                if (StopFlag.load()) break;
+                task = std::move(TaskQueue.front());
+                TaskQueue.pop_front();
+            }
+            if (task.action == "hid_query_keyboard") {
+                HandleQueryKeyboard(task.requestId);
+            } else if (task.action == "hid_query_mouse") {
+                HandleQueryMouse(task.requestId);
+            } else if (task.action == "hid_switch_mouse_config") {
+                HandleSwitchConfig(task.requestId, task.config);
+            } else if (task.action == "hid_set_mouse_far_distance") {
+                HandleSetFarDistance(task.requestId, task.farValue);
+            }
+        }
+    });
+}
+
+void EnqueueCommand(const std::string& action, const std::string& json) {
+    HidTask task;
+    task.action = action;
+    task.requestId = ExtractJsonInt(json, "requestId", 0);
+    task.config = ExtractJsonInt(json, "config", 0);
+    task.farValue = ExtractJsonInt(json, "value", 0);
+    {
+        std::lock_guard<std::mutex> lock(QueueMutex);
+        TaskQueue.push_back(std::move(task));
+    }
+    QueueCv.notify_one();
+}
+
+void Shutdown() {
+    StopFlag.store(true);
+    if (StopEvent) SetEvent(StopEvent);
+    QueueCv.notify_all();
+    if (WorkerThread.joinable()) {
+        WorkerThread.join();
+    }
+    if (StopEvent) {
+        CloseHandle(StopEvent);
+        StopEvent = nullptr;
+    }
+    ClearCachedAtkInterface();
+}
+
+} // namespace HidHost
 
 // ============================================================================
 // NVML Dynamic GPU Host (0ms per-sample latency)
@@ -2289,6 +3253,7 @@ bool ReadExactStdin(HANDLE hIn, void* buf, DWORD count) {
 }
 
 void StartWorker() {
+    HidHost::StartWorker();
     StdinThread = std::thread([]() {
         HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
         uint8_t lenBuf[4]{};
@@ -2342,9 +3307,17 @@ void StartWorker() {
                 int probeId = ExtractJsonInt(json, "probeId", 0);
                 bool isRefresh = (action == "refresh_monitors");
                 RequestEmpiricalProbe(probeId, isRefresh);
+            } else if (action == "hid_query_keyboard" ||
+                       action == "hid_query_mouse" ||
+                       action == "hid_switch_mouse_config" ||
+                       action == "hid_set_mouse_far_distance") {
+                HidHost::EnqueueCommand(action, json);
             }
         }
         IsRunning.store(false);
+        HidHost::StopFlag.store(true);
+        if (HidHost::StopEvent) SetEvent(HidHost::StopEvent);
+        HidHost::QueueCv.notify_all();
         if (ProbeReadyEvent) SetEvent(ProbeReadyEvent);
         if (WakeSignal) SetEvent(WakeSignal);
     });
@@ -2363,6 +3336,7 @@ void JoinWorkerThreads() {
     if (CapThread.joinable()) {
         CapThread.join();
     }
+    HidHost::Shutdown();
 }
 
 struct CT_PROCESSOR_POWER_INFORMATION {
@@ -2469,6 +3443,7 @@ std::string BuildTelemetryJson(
     sb += "\"pState\":"; AppendEscapedJson(sb, pState); sb.push_back(',');
     sb += "\"vrmBrake\":"; AppendEscapedJson(sb, vrmBrake); sb.push_back(',');
     sb += "\"hwThermal\":"; AppendEscapedJson(sb, hwThermal); sb.push_back(',');
+    sb += std::string("\"nativeHid\":true,");
     sb += std::string("\"hasProbed\":") + (HasProbed.load() ? "true," : "false,");
     sb += std::string("\"isProbing\":") + (IsProbing.load() ? "true," : "false,");
     sb += "\"probeId\":" + std::to_string(CompletedProbeId.load()) + ",";
@@ -2600,19 +3575,8 @@ static bool TryNvidiaSmiFallback(
 }
 
 static bool WriteStdoutFrame(HANDLE hOut, const std::string& json) {
-    uint32_t len = (uint32_t)json.size();
-    std::vector<uint8_t> frame(4 + len);
-    std::memcpy(frame.data(), &len, 4);
-    if (len > 0) std::memcpy(frame.data() + 4, json.data(), len);
-    DWORD writtenTotal = 0;
-    while (writtenTotal < (DWORD)frame.size()) {
-        DWORD w = 0;
-        if (!WriteFile(hOut, frame.data() + writtenTotal, (DWORD)frame.size() - writtenTotal, &w, nullptr) || w == 0) {
-            return false;
-        }
-        writtenTotal += w;
-    }
-    return true;
+    (void)hOut;
+    return SendNativeStdoutJson(json);
 }
 
 int main() {

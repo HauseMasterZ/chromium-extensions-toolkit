@@ -267,6 +267,64 @@ let latestTelemetry = null;
 let clientProbeCounter = 0;
 let waitingForProbeId = 0;
 let probeTimeoutId = null;
+const NATIVE_HID_TIMEOUT_MS = 4000;
+let nativeHidSupported = null; // null = pending first host signal, true = native HID ready, false = fallback to WebHID
+let nativeHidRequestCounter = 0;
+const pendingNativeHidRequests = new Map();
+let mouseTransport = null; // 'native' | 'webhid' | null
+let keyboardTransport = null; // 'native' | 'webhid' | null
+
+function rejectAllPendingNativeHid(reason) {
+    for (const [reqId, entry] of pendingNativeHidRequests.entries()) {
+        clearTimeout(entry.timer);
+        pendingNativeHidRequests.delete(reqId);
+        entry.reject(reason);
+    }
+}
+
+function handleNativeHidMessage(data) {
+    if (!data || !data.hidResponse) return false;
+    nativeHidSupported = true;
+    const reqId = Number(data.requestId || 0);
+    const entry = pendingNativeHidRequests.get(reqId);
+    if (entry) {
+        clearTimeout(entry.timer);
+        pendingNativeHidRequests.delete(reqId);
+        entry.resolve(data);
+    }
+    return true;
+}
+
+function sendNativeHidRequest(payload, timeoutMs = NATIVE_HID_TIMEOUT_MS) {
+    if (infoState !== 3) {
+        return Promise.reject('not_in_state3');
+    }
+    if (nativeHidSupported === false) {
+        return Promise.reject('native_unsupported');
+    }
+    if (!telemetryPort) {
+        return Promise.reject('port_unavailable');
+    }
+    const requestId = ++nativeHidRequestCounter;
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            if (pendingNativeHidRequests.has(requestId)) {
+                pendingNativeHidRequests.delete(requestId);
+                reject('native_timeout');
+            }
+        }, timeoutMs);
+        pendingNativeHidRequests.set(requestId, { resolve, reject, timer });
+        try {
+            telemetryPort.postMessage({ ...payload, requestId });
+        } catch (err) {
+            clearTimeout(timer);
+            pendingNativeHidRequests.delete(requestId);
+            telemetryPort = null;
+            nativeHidSupported = false;
+            reject('port_post_failed');
+        }
+    });
+}
 
 // Explicit In-Flight Lease Manager to eliminate telemetry race conditions & rubber-banding
 class InFlightLeaseManager {
@@ -1110,7 +1168,12 @@ function checkAndSynchronizeStatsDisplay() {
 }
 
 function renderTelemetry(response) {
+    if (handleNativeHidMessage(response)) {
+        return;
+    }
     if (!response || response.error) {
+        nativeHidSupported = false;
+        rejectAllPendingNativeHid('native_offline');
         if (infoState === 3) {
             const msg = (response && response.message) ? response.message : 'Host Offline';
             if (hardwareEl) {
@@ -1129,6 +1192,12 @@ function renderTelemetry(response) {
     }
 
     if (response.telemetryStatus) {
+        if (response.nativeHid === true) {
+            nativeHidSupported = true;
+        } else if (response.nativeHid === false) {
+            nativeHidSupported = false;
+            rejectAllPendingNativeHid('native_unsupported');
+        }
         if (infoState !== 3) return;
         if (response.telemetryStatus === 'cold' && !isStatsSynchronized) {
             showTelemetryLoadingState = true;
@@ -1141,6 +1210,10 @@ function renderTelemetry(response) {
     }
 
     if (response.cpuLoad !== undefined) {
+        nativeHidSupported = response.nativeHid === true;
+        if (!nativeHidSupported) {
+            rejectAllPendingNativeHid('native_unsupported');
+        }
         latestTelemetry = response;
     } else if (response.monitors) {
         if (latestTelemetry) {
@@ -1220,7 +1293,7 @@ function requestEmpiricalMonitorProbe() {
             }
         }
         probeTimeoutId = null;
-    }, 4000);
+    }, NATIVE_HID_TIMEOUT_MS);
 
     const probeMsg = { action: 'probe_monitors', probeId: probeId };
     if (telemetryPort) {
@@ -1245,7 +1318,8 @@ function startTelemetryStream() {
     }
     if (telemetryPort || document.hidden || infoState !== 3) return;
 
-    if (!isStatsSynchronized) {
+    const shouldInitialSyncPeripherals = !isStatsSynchronized;
+    if (shouldInitialSyncPeripherals) {
         showTelemetryLoadingState = false;
         if (hardwareEl) {
             hardwareEl.style.display = 'none';
@@ -1256,10 +1330,10 @@ function startTelemetryStream() {
             panelControlsEl.style.display = 'none';
             panelControlsEl.innerHTML = '';
         }
-        startPeripheralsInitialSync();
     }
 
     try {
+        nativeHidSupported = null;
         telemetryPort = chrome.runtime.connect({ name: 'telemetry' });
 
         telemetryPort.onMessage.addListener((data) => {
@@ -1268,6 +1342,8 @@ function startTelemetryStream() {
 
         telemetryPort.onDisconnect.addListener(() => {
             telemetryPort = null;
+            nativeHidSupported = false;
+            rejectAllPendingNativeHid('port_disconnected');
             isStatsSynchronized = false;
             hasMonitorProbeCompleted = false;
             isPeripheralInitialSynced = false;
@@ -1292,6 +1368,8 @@ function startTelemetryStream() {
         });
     } catch (e) {
         telemetryPort = null;
+        nativeHidSupported = false;
+        rejectAllPendingNativeHid('port_connect_failed');
         if (infoState === 3) {
             if (hardwareEl) {
                 hardwareEl.textContent = 'Connection Error';
@@ -1300,9 +1378,14 @@ function startTelemetryStream() {
             if (panelControlsEl) panelControlsEl.style.display = 'none';
         }
     }
+    if (shouldInitialSyncPeripherals) {
+        startPeripheralsInitialSync();
+    }
 }
 
 function stopTelemetryStream() {
+    rejectAllPendingNativeHid('stream_stopped');
+    nativeHidSupported = null;
     if (telemetryReconnectTimer) {
         clearTimeout(telemetryReconnectTimer);
         telemetryReconnectTimer = null;
@@ -1577,6 +1660,87 @@ let lastKeyboardQueryTime = 0;
 const KEYBOARD_QUERY_COOLDOWN_MS = 10000;
 let pairedKeyboardDevice = null;
 const MCHOSE_KEYBOARD_VID = 0x41E4;
+let activeMouseOnDemandPromise = null;
+let lastMouseNativeFallbackEligible = false;
+let lastKeyboardNativeFallbackEligible = false;
+
+function shouldFallbackToWebHid(err, res) {
+    if (err !== null && err !== undefined) {
+        return err !== 'stream_stopped' && err !== 'not_in_state3';
+    }
+    if (!res) return true;
+    return res.nativeOk !== true || res.openFailed === true;
+}
+
+async function tryNativeHidCommand(payload) {
+    if (nativeHidSupported === false) {
+        return { ok: false, fallbackEligible: true, aborted: false, res: null };
+    }
+    try {
+        const res = await sendNativeHidRequest(payload, NATIVE_HID_TIMEOUT_MS);
+        if (!shouldFallbackToWebHid(null, res)) {
+            return { ok: true, fallbackEligible: false, aborted: false, res };
+        }
+        return { ok: false, fallbackEligible: true, aborted: false, res };
+    } catch (err) {
+        const aborted = (err === 'stream_stopped' || err === 'not_in_state3');
+        return { ok: false, fallbackEligible: !aborted && shouldFallbackToWebHid(err, null), aborted, res: null };
+    }
+}
+
+function resetMouseTelemetryState() {
+    mouseState.isPaired = false;
+    mouseState.name = null;
+    mouseState.sensor = null;
+    mouseState.battery = null;
+    mouseState.voltage = null;
+    mouseState.pollingRate = null;
+    mouseState.dpi = null;
+    mouseState.stage = null;
+    mouseState.debounce = null;
+    mouseState.motionSync = null;
+    mouseState.farDistance = null;
+    mouseState.firmware = null;
+    mouseState.connection = null;
+}
+
+function resetKeyboardTelemetryState() {
+    keyboardState.isPaired = false;
+    keyboardState.name = 'Keyboard';
+    keyboardState.layout = null;
+    keyboardState.connection = null;
+    keyboardState.battery = null;
+    keyboardState.voltage = null;
+    keyboardState.pollingRate = null;
+    keyboardState.latency = null;
+    keyboardState.debounce = null;
+    keyboardState.firmware = null;
+    keyboardState.rgbMode = null;
+}
+
+function applyNativeMouseSnapshot(res, syncConfigAndFar = true) {
+    if (!res) return;
+    if (typeof res.name === 'string' && res.name) mouseState.name = res.name;
+    if (typeof res.sensor === 'string' && res.sensor) mouseState.sensor = res.sensor;
+    if (typeof res.battery === 'number') mouseState.battery = res.battery;
+    if (typeof res.voltage === 'string' && res.voltage) mouseState.voltage = res.voltage;
+    if (typeof res.firmware === 'string' && res.firmware) mouseState.firmware = res.firmware;
+    if (typeof res.pollingRate === 'string' && res.pollingRate) mouseState.pollingRate = res.pollingRate;
+    if (typeof res.stage === 'string' && res.stage) mouseState.stage = res.stage;
+    if (typeof res.debounce === 'string' && res.debounce) mouseState.debounce = res.debounce;
+    if (typeof res.motionSync === 'boolean') mouseState.motionSync = res.motionSync;
+    if (typeof res.dpi === 'string' && res.dpi) mouseState.dpi = res.dpi;
+    if (typeof res.connection === 'string' && res.connection) mouseState.connection = res.connection;
+    if (syncConfigAndFar && pendingTargetConfig === null) {
+        if (typeof res.config === 'number') {
+            mouseState.config = res.config;
+            try { localStorage.setItem('atkMouseConfig', String(mouseState.config)); } catch {}
+        }
+        if (typeof res.farDistance === 'boolean') {
+            mouseState.farDistance = res.farDistance;
+        }
+    }
+}
 
 const mouseState = {
     name: null,
@@ -1773,12 +1937,12 @@ function scheduleAtkFarDistanceRetry(targetVal, attempt, syncGen) {
     }
     farDistanceRetryTimer = setTimeout(async () => {
         farDistanceRetryTimer = null;
-        if (syncGen !== farDistanceSyncGen || infoState !== 3 || !pairedAtkDevice || pendingTargetConfig !== null) {
+        if (syncGen !== farDistanceSyncGen || infoState !== 3 || pendingTargetConfig !== null) {
             return;
         }
         if (activeMouseQueryPromise) {
             try { await activeMouseQueryPromise; } catch {}
-            if (syncGen !== farDistanceSyncGen || infoState !== 3 || !pairedAtkDevice || pendingTargetConfig !== null) {
+            if (syncGen !== farDistanceSyncGen || infoState !== 3 || pendingTargetConfig !== null) {
                 return;
             }
         }
@@ -1792,13 +1956,31 @@ function scheduleAtkFarDistanceRetry(targetVal, attempt, syncGen) {
         isFarDistanceRetryRunning = true;
         let res = { ok: false, actual: null };
         try {
-            if (!pairedAtkDevice.opened) {
-                await pairedAtkDevice.open();
+            const nativeOutcome = (mouseTransport !== 'webhid')
+                ? await tryNativeHidCommand({ action: 'hid_set_mouse_far_distance', value: targetVal ? 1 : 0 })
+                : { ok: false, fallbackEligible: true, aborted: false, res: null };
+
+            if (syncGen !== farDistanceSyncGen || infoState !== 3 || nativeOutcome.aborted) {
+                return;
             }
-            if (syncGen === farDistanceSyncGen && infoState === 3) {
-                res = await writeAtkFarDistanceOnce(pairedAtkDevice, targetVal);
-                if (res.actual !== null && syncGen === farDistanceSyncGen) {
-                    mouseState.farDistance = res.actual === 1;
+            if (nativeOutcome.ok) {
+                const nativeRes = nativeOutcome.res;
+                if (nativeRes.paired && typeof nativeRes.actual === 'number' && nativeRes.actual >= 0) {
+                    mouseState.farDistance = nativeRes.actual === 1;
+                }
+                res = {
+                    ok: Boolean(nativeRes.ok),
+                    actual: (typeof nativeRes.actual === 'number' && nativeRes.actual >= 0) ? nativeRes.actual : null
+                };
+            } else if (nativeOutcome.fallbackEligible && pairedAtkDevice) {
+                if (!pairedAtkDevice.opened) {
+                    await pairedAtkDevice.open();
+                }
+                if (syncGen === farDistanceSyncGen && infoState === 3) {
+                    res = await writeAtkFarDistanceOnce(pairedAtkDevice, targetVal);
+                    if (res.actual !== null && syncGen === farDistanceSyncGen) {
+                        mouseState.farDistance = res.actual === 1;
+                    }
                 }
             }
         } catch (err) {
@@ -2155,24 +2337,60 @@ async function queryAtkMouseState(device, force = false) {
 }
 
 async function checkAndQueryAtkMouseOnDemand(force = false) {
-    if (infoState !== 3 || typeof navigator === 'undefined' || !navigator.hid) return;
+    if (infoState !== 3) return;
+    if (activeMouseOnDemandPromise) return activeMouseOnDemandPromise;
     if (activeMouseQueryPromise) return activeMouseQueryPromise;
-    try {
-        if (!pairedAtkDevice) {
-            pairedAtkDevice = await getPairedAtkCommDevice();
-        }
-        if (pairedAtkDevice && (!lastMouseQueryTime || force || Date.now() - lastMouseQueryTime > ATK_MOUSE_QUERY_COOLDOWN_MS)) {
-            await queryAtkMouseState(pairedAtkDevice, force);
-        } else {
-            renderMouseControls();
-        }
-    } catch {
+
+    const now = Date.now();
+    if (!force && lastMouseQueryTime && (now - lastMouseQueryTime < ATK_MOUSE_QUERY_COOLDOWN_MS) && mouseState.isPaired) {
         renderMouseControls();
+        return;
     }
+
+    activeMouseOnDemandPromise = (async () => {
+        try {
+            const nativeOutcome = await tryNativeHidCommand({ action: 'hid_query_mouse' });
+            if (infoState !== 3 || nativeOutcome.aborted) return;
+
+            if (nativeOutcome.ok) {
+                lastMouseNativeFallbackEligible = false;
+                mouseTransport = 'native';
+                const nativeRes = nativeOutcome.res;
+                if (nativeRes.paired) {
+                    applyNativeMouseSnapshot(nativeRes, true);
+                    mouseState.isPaired = true;
+                    lastMouseQueryTime = Date.now();
+                } else if (!nativeRes.interfacePresent) {
+                    resetMouseTelemetryState();
+                    lastMouseQueryTime = 0;
+                }
+                renderMouseControls();
+                return;
+            }
+
+            lastMouseNativeFallbackEligible = nativeOutcome.fallbackEligible;
+            if (nativeOutcome.fallbackEligible && infoState === 3 && !document.hidden && typeof navigator !== 'undefined' && navigator.hid) {
+                if (!pairedAtkDevice) {
+                    pairedAtkDevice = await getPairedAtkCommDevice();
+                }
+                if (pairedAtkDevice && (!lastMouseQueryTime || force || !mouseState.isPaired || Date.now() - lastMouseQueryTime > ATK_MOUSE_QUERY_COOLDOWN_MS)) {
+                    mouseTransport = 'webhid';
+                    await queryAtkMouseState(pairedAtkDevice, force);
+                    return;
+                }
+            }
+            renderMouseControls();
+        } catch {
+            renderMouseControls();
+        } finally {
+            activeMouseOnDemandPromise = null;
+        }
+    })();
+    return activeMouseOnDemandPromise;
 }
 
 async function requestAtkDevicePairing() {
-    if (typeof navigator === 'undefined' || !navigator.hid) {
+    if (infoState !== 3 || typeof navigator === 'undefined' || !navigator.hid) {
         return;
     }
     try {
@@ -2184,6 +2402,7 @@ async function requestAtkDevicePairing() {
         const matched = selected.find(isAtkCommDevice) || (selected.length > 0 ? selected[0] : null);
         if (matched) {
             pairedAtkDevice = matched;
+            mouseTransport = 'webhid';
             await queryAtkMouseState(matched, true);
         }
     } catch (e) {
@@ -2216,16 +2435,48 @@ async function queryKeyboardState(device, force = false) {
 }
 
 async function checkAndQueryKeyboardOnDemand(force = false) {
-    if (infoState !== 3 || typeof navigator === 'undefined' || !navigator.hid) return;
+    if (infoState !== 3) return;
+    const now = Date.now();
+    if (!force && lastKeyboardQueryTime && keyboardState.isPaired && (now - lastKeyboardQueryTime < KEYBOARD_QUERY_COOLDOWN_MS)) {
+        updatePeripheralDockUI();
+        return;
+    }
     try {
-        if (!pairedKeyboardDevice) {
-            pairedKeyboardDevice = await getPairedKeyboardDevice();
-        }
-        if (pairedKeyboardDevice && (!lastKeyboardQueryTime || !keyboardState.isPaired || force || Date.now() - lastKeyboardQueryTime >= KEYBOARD_QUERY_COOLDOWN_MS)) {
-            await queryKeyboardState(pairedKeyboardDevice, force);
-        } else {
+        const nativeOutcome = await tryNativeHidCommand({ action: 'hid_query_keyboard' });
+        if (infoState !== 3 || nativeOutcome.aborted) return;
+
+        if (nativeOutcome.ok) {
+            lastKeyboardNativeFallbackEligible = false;
+            keyboardTransport = 'native';
+            const nativeRes = nativeOutcome.res;
+            if (nativeRes.paired) {
+                keyboardState.name = nativeRes.name || 'USB Keyboard';
+                keyboardState.layout = nativeRes.layout || '60% ANSI (61 Keys)';
+                keyboardState.connection = nativeRes.connection || 'USB Wired';
+                keyboardState.battery = nativeRes.battery || 'Wired';
+                keyboardState.voltage = null;
+                keyboardState.isPaired = true;
+                lastKeyboardQueryTime = Date.now();
+            } else {
+                resetKeyboardTelemetryState();
+                lastKeyboardQueryTime = 0;
+            }
             updatePeripheralDockUI();
+            return;
         }
+
+        lastKeyboardNativeFallbackEligible = nativeOutcome.fallbackEligible;
+        if (nativeOutcome.fallbackEligible && infoState === 3 && !document.hidden && typeof navigator !== 'undefined' && navigator.hid) {
+            if (!pairedKeyboardDevice) {
+                pairedKeyboardDevice = await getPairedKeyboardDevice();
+            }
+            if (pairedKeyboardDevice && (!lastKeyboardQueryTime || !keyboardState.isPaired || force || Date.now() - lastKeyboardQueryTime >= KEYBOARD_QUERY_COOLDOWN_MS)) {
+                keyboardTransport = 'webhid';
+                await queryKeyboardState(pairedKeyboardDevice, force);
+                return;
+            }
+        }
+        updatePeripheralDockUI();
     } catch {
         updatePeripheralDockUI();
     }
@@ -2245,6 +2496,7 @@ async function requestKeyboardDevicePairing() {
         const matched = selected.find(isMchoseKeyboardDevice) || (await getPairedKeyboardDevice()) || (selected.length > 0 ? selected[0] : null);
         if (matched) {
             pairedKeyboardDevice = matched;
+            keyboardTransport = 'webhid';
             await queryKeyboardState(matched, true);
         }
     } catch (e) {
@@ -2283,76 +2535,99 @@ async function switchAtkConfig(targetConfig) {
     let farVerified = true;
 
     try {
-        if (!(await ensurePairedAtkDevice())) {
-            return;
-        }
-
         mouseState.farDistance = targetFar === 1;
         updatePeripheralDockUI();
 
-        await new Promise(r => setTimeout(r, 20));
-        if (!pairedAtkDevice.opened) {
-            await pairedAtkDevice.open();
-        }
+        const nativeOutcome = await tryNativeHidCommand({ action: 'hid_switch_mouse_config', config: finalTarget });
+        if (nativeOutcome.aborted) return;
 
-        // Send SetCurrentConfig (cmd: 15 / 0x0F, addr: 0, len: 1, payload: [finalTarget])
-        try {
-            await sendAtkHidCommand(pairedAtkDevice, ATK_CMD_SET_CONFIG, 0, 1, [finalTarget], 400);
-        } catch (err) {
-            console.debug('[CToolkit] SetCurrentConfig cmd 15 timeout/error:', err);
-        }
-
-        // Synchronous read-back verification (cmd: 14 / 0x0E) lets profile/rate switch settle before cmd 0x16
-        try {
-            const cfgResp = await sendAtkHidCommand(pairedAtkDevice, ATK_CMD_GET_CONFIG, 0, 0, null, 250);
-            if (cfgResp && cfgResp.byteLength >= 6) {
-                mouseState.config = cfgResp.getUint8(5);
+        if (nativeOutcome.ok) {
+            lastMouseNativeFallbackEligible = false;
+            mouseTransport = 'native';
+            const nativeRes = nativeOutcome.res;
+            if (nativeRes.paired) {
+                applyNativeMouseSnapshot(nativeRes, false);
+                mouseState.config = (typeof nativeRes.config === 'number') ? nativeRes.config : finalTarget;
+                mouseState.farDistance = (typeof nativeRes.farDistance === 'boolean') ? nativeRes.farDistance : (targetFar === 1);
+                mouseState.isPaired = true;
+                lastMouseQueryTime = Date.now();
+                try { localStorage.setItem('atkMouseConfig', String(mouseState.config)); } catch {}
+                farVerified = Boolean(nativeRes.farOk);
             } else {
                 mouseState.config = finalTarget;
+                farVerified = false;
             }
-        } catch {
-            mouseState.config = finalTarget;
-        }
+        } else if (nativeOutcome.fallbackEligible) {
+            lastMouseNativeFallbackEligible = true;
+            if (!(await ensurePairedAtkDevice())) {
+                return;
+            }
+            mouseTransport = 'webhid';
 
-        // Enforce FarDistanceMode (cmd: 0x16, addr: 0, len: 10) for switched config & verify via cmd 0x17
-        const expectedFarAfterSwitch = getExpectedAtkFarDistance(mouseState.config);
-        mouseState.farDistance = expectedFarAfterSwitch === 1;
-        const farWriteRes = await writeAtkFarDistanceOnce(pairedAtkDevice, expectedFarAfterSwitch);
-        if (farWriteRes.actual !== null) {
-            mouseState.farDistance = farWriteRes.actual === 1;
-        }
-        farVerified = farWriteRes.ok;
+            await new Promise(r => setTimeout(r, 20));
+            if (!pairedAtkDevice.opened) {
+                await pairedAtkDevice.open();
+            }
 
-        // Refresh polling rate, stage & DPI for the newly switched profile (cmd: 8)
-        let activeStage = 0;
-        try {
-            const rateResp = await sendAtkHidCommand(pairedAtkDevice, 8, 0, 10, null, 200);
-            if (rateResp && rateResp.byteLength >= 10) {
-                const rateCode = rateResp.getUint8(5);
-                mouseState.pollingRate = ATK_RATE_MAP[rateCode] || `${rateCode}Hz`;
-                activeStage = rateResp.getUint8(9);
-                const maxDpi = rateResp.getUint8(7);
-                mouseState.stage = `Stage ${activeStage + 1} / ${maxDpi}`;
+            // Send SetCurrentConfig (cmd: 15 / 0x0F, addr: 0, len: 1, payload: [finalTarget])
+            try {
+                await sendAtkHidCommand(pairedAtkDevice, ATK_CMD_SET_CONFIG, 0, 1, [finalTarget], 400);
+            } catch (err) {
+                console.debug('[CToolkit] SetCurrentConfig cmd 15 timeout/error:', err);
+            }
 
-                const dpiStr = await fetchAtkDpi(pairedAtkDevice, activeStage, mouseState.sensor);
-                if (dpiStr) {
-                    mouseState.dpi = dpiStr;
+            // Synchronous read-back verification (cmd: 14 / 0x0E) lets profile/rate switch settle before cmd 0x16
+            try {
+                const cfgResp = await sendAtkHidCommand(pairedAtkDevice, ATK_CMD_GET_CONFIG, 0, 0, null, 250);
+                if (cfgResp && cfgResp.byteLength >= 6) {
+                    mouseState.config = cfgResp.getUint8(5);
+                } else {
+                    mouseState.config = finalTarget;
                 }
+            } catch {
+                mouseState.config = finalTarget;
             }
-        } catch {}
 
-        // Debounce & MotionSync from EEPROM addr 169 (cmd: 8)
-        try {
-            const debResp = await sendAtkHidCommand(pairedAtkDevice, 8, 169, 10, null, 150);
-            if (debResp && debResp.byteLength >= 8) {
-                mouseState.debounce = `${debResp.getUint8(5)}ms`;
-                mouseState.motionSync = debResp.getUint8(7) === 1;
+            // Enforce FarDistanceMode (cmd: 0x16, addr: 0, len: 10) for switched config & verify via cmd 0x17
+            const expectedFarAfterSwitch = getExpectedAtkFarDistance(mouseState.config);
+            mouseState.farDistance = expectedFarAfterSwitch === 1;
+            const farWriteRes = await writeAtkFarDistanceOnce(pairedAtkDevice, expectedFarAfterSwitch);
+            if (farWriteRes.actual !== null) {
+                mouseState.farDistance = farWriteRes.actual === 1;
             }
-        } catch {}
+            farVerified = farWriteRes.ok;
 
-        mouseState.isPaired = true;
-        lastMouseQueryTime = Date.now();
-        try { localStorage.setItem('atkMouseConfig', String(mouseState.config)); } catch {}
+            // Refresh polling rate, stage & DPI for the newly switched profile (cmd: 8)
+            let activeStage = 0;
+            try {
+                const rateResp = await sendAtkHidCommand(pairedAtkDevice, 8, 0, 10, null, 200);
+                if (rateResp && rateResp.byteLength >= 10) {
+                    const rateCode = rateResp.getUint8(5);
+                    mouseState.pollingRate = ATK_RATE_MAP[rateCode] || `${rateCode}Hz`;
+                    activeStage = rateResp.getUint8(9);
+                    const maxDpi = rateResp.getUint8(7);
+                    mouseState.stage = `Stage ${activeStage + 1} / ${maxDpi}`;
+
+                    const dpiStr = await fetchAtkDpi(pairedAtkDevice, activeStage, mouseState.sensor);
+                    if (dpiStr) {
+                        mouseState.dpi = dpiStr;
+                    }
+                }
+            } catch {}
+
+            // Debounce & MotionSync from EEPROM addr 169 (cmd: 8)
+            try {
+                const debResp = await sendAtkHidCommand(pairedAtkDevice, 8, 169, 10, null, 150);
+                if (debResp && debResp.byteLength >= 8) {
+                    mouseState.debounce = `${debResp.getUint8(5)}ms`;
+                    mouseState.motionSync = debResp.getUint8(7) === 1;
+                }
+            } catch {}
+
+            mouseState.isPaired = true;
+            lastMouseQueryTime = Date.now();
+            try { localStorage.setItem('atkMouseConfig', String(mouseState.config)); } catch {}
+        }
     } catch (e) {
         console.debug('[CToolkit] Failed to switch mouse config:', e);
         mouseState.config = finalTarget;
@@ -2365,16 +2640,19 @@ async function switchAtkConfig(targetConfig) {
         updatePeripheralDockUI();
     }
 
-    if (!farVerified && pairedAtkDevice && infoState === 3 && syncGen === farDistanceSyncGen) {
+    if (!farVerified && infoState === 3 && syncGen === farDistanceSyncGen && (mouseTransport === 'native' || pairedAtkDevice)) {
         scheduleAtkFarDistanceRetry(getExpectedAtkFarDistance(mouseState.config), 1, syncGen);
     }
 }
 
 async function ensurePairedAtkDevice() {
+    if (infoState !== 3 || typeof navigator === 'undefined' || !navigator.hid) {
+        return null;
+    }
     if (!pairedAtkDevice) {
         pairedAtkDevice = await getPairedAtkCommDevice();
     }
-    if (!pairedAtkDevice && typeof navigator !== 'undefined' && navigator.hid?.requestDevice) {
+    if (!pairedAtkDevice && navigator.hid?.requestDevice) {
         try {
             const selected = await navigator.hid.requestDevice({
                 filters: [
@@ -2393,13 +2671,11 @@ async function ensurePairedAtkDevice() {
 }
 
 async function toggleAtkFarDistance() {
-    if (infoState !== 3 || typeof navigator === 'undefined' || !navigator.hid) return;
+    if (infoState !== 3) return;
     if (isMouseQuerying || isFarDistanceRetryRunning || pendingTargetConfig !== null) return;
 
     cancelPendingFarDistanceRetry();
     const syncGen = farDistanceSyncGen;
-
-    if (!(await ensurePairedAtkDevice())) return;
 
     const nextFar = mouseState.farDistance === true ? 0 : 1;
     mouseState.farDistance = nextFar === 1;
@@ -2408,15 +2684,38 @@ async function toggleAtkFarDistance() {
     isMouseQuerying = true;
     let writeResult = { ok: false, actual: null };
     try {
-        if (!pairedAtkDevice.opened) {
-            await pairedAtkDevice.open();
+        const nativeOutcome = await tryNativeHidCommand({ action: 'hid_set_mouse_far_distance', value: nextFar });
+        if (nativeOutcome.aborted) return;
+
+        if (nativeOutcome.ok) {
+            lastMouseNativeFallbackEligible = false;
+            mouseTransport = 'native';
+            const nativeRes = nativeOutcome.res;
+            if (nativeRes.paired) {
+                if (typeof nativeRes.actual === 'number' && nativeRes.actual >= 0 && syncGen === farDistanceSyncGen) {
+                    mouseState.farDistance = nativeRes.actual === 1;
+                }
+                mouseState.isPaired = true;
+                lastMouseQueryTime = Date.now();
+                writeResult = {
+                    ok: Boolean(nativeRes.ok),
+                    actual: (typeof nativeRes.actual === 'number' && nativeRes.actual >= 0) ? nativeRes.actual : null
+                };
+            }
+        } else if (nativeOutcome.fallbackEligible) {
+            lastMouseNativeFallbackEligible = true;
+            if (!(await ensurePairedAtkDevice())) return;
+            mouseTransport = 'webhid';
+            if (!pairedAtkDevice.opened) {
+                await pairedAtkDevice.open();
+            }
+            writeResult = await writeAtkFarDistanceOnce(pairedAtkDevice, nextFar);
+            if (writeResult.actual !== null && syncGen === farDistanceSyncGen) {
+                mouseState.farDistance = writeResult.actual === 1;
+            }
+            mouseState.isPaired = true;
+            lastMouseQueryTime = Date.now();
         }
-        writeResult = await writeAtkFarDistanceOnce(pairedAtkDevice, nextFar);
-        if (writeResult.actual !== null && syncGen === farDistanceSyncGen) {
-            mouseState.farDistance = writeResult.actual === 1;
-        }
-        mouseState.isPaired = true;
-        lastMouseQueryTime = Date.now();
     } catch (err) {
         console.debug('[CToolkit] Failed to toggle Long Range mode:', err);
     } finally {
@@ -2427,7 +2726,7 @@ async function toggleAtkFarDistance() {
         updatePeripheralDockUI();
     }
 
-    if (!writeResult.ok && pairedAtkDevice && infoState === 3 && syncGen === farDistanceSyncGen) {
+    if (!writeResult.ok && infoState === 3 && syncGen === farDistanceSyncGen && (mouseTransport === 'native' || pairedAtkDevice)) {
         scheduleAtkFarDistanceRetry(nextFar, 1, syncGen);
     }
 }
@@ -2670,15 +2969,35 @@ function attachPeripheralDockListeners(container = document) {
         };
     }
 
+    const triggerPeripheralAction = async (getState, queryFn, pairFn, getPairedDev, isFallbackEligible) => {
+        if (infoState !== 3) return;
+        if (getState().isPaired) {
+            await queryFn(true);
+            return;
+        }
+        if (nativeHidSupported === false) {
+            await pairFn();
+            return;
+        }
+        await queryFn(true);
+        if (!getState().isPaired && !getPairedDev() && isFallbackEligible()) {
+            await pairFn();
+        }
+    };
+
+    const handleKeyboardTrigger = () => triggerPeripheralAction(
+        () => keyboardState,
+        checkAndQueryKeyboardOnDemand,
+        requestKeyboardDevicePairing,
+        () => pairedKeyboardDevice,
+        () => lastKeyboardNativeFallbackEligible
+    );
+
     const pillKeyboard = dockEl.querySelector('#pill-keyboard');
     if (pillKeyboard) {
         pillKeyboard.onclick = (e) => {
             e.preventDefault();
-            if (!pairedKeyboardDevice || !keyboardState.isPaired) {
-                requestKeyboardDevicePairing();
-            } else {
-                checkAndQueryKeyboardOnDemand(true);
-            }
+            handleKeyboardTrigger();
         };
     }
 
@@ -2688,11 +3007,7 @@ function attachPeripheralDockListeners(container = document) {
         badgeKeyboard.onclick = (e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (!pairedKeyboardDevice || !keyboardState.isPaired) {
-                requestKeyboardDevicePairing();
-            } else {
-                checkAndQueryKeyboardOnDemand(true);
-            }
+            handleKeyboardTrigger();
         };
     }
 
@@ -2705,15 +3020,19 @@ function attachPeripheralDockListeners(container = document) {
         };
     }
 
+    const handleMouseTrigger = () => triggerPeripheralAction(
+        () => mouseState,
+        checkAndQueryAtkMouseOnDemand,
+        requestAtkDevicePairing,
+        () => pairedAtkDevice,
+        () => lastMouseNativeFallbackEligible
+    );
+
     const pillMouse = dockEl.querySelector('#pill-mouse');
     if (pillMouse) {
         pillMouse.onclick = (e) => {
             e.preventDefault();
-            if (!pairedAtkDevice || !mouseState.isPaired) {
-                requestAtkDevicePairing();
-            } else {
-                checkAndQueryAtkMouseOnDemand(true);
-            }
+            handleMouseTrigger();
         };
     }
 
@@ -2723,11 +3042,7 @@ function attachPeripheralDockListeners(container = document) {
         badgeMouse.onclick = (e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (!pairedAtkDevice || !mouseState.isPaired) {
-                requestAtkDevicePairing();
-            } else {
-                checkAndQueryAtkMouseOnDemand(true);
-            }
+            handleMouseTrigger();
         };
     }
 
@@ -2798,39 +3113,29 @@ if (typeof navigator !== 'undefined' && navigator.hid) {
     });
     navigator.hid.addEventListener('disconnect', (event) => {
         if ((pairedAtkDevice && event.device === pairedAtkDevice) || isAtkCommDevice(event.device)) {
-            cancelPendingFarDistanceRetry();
             pairedAtkDevice = null;
-            mouseState.isPaired = false;
-            mouseState.name = null;
-            mouseState.sensor = null;
-            mouseState.battery = null;
-            mouseState.voltage = null;
-            mouseState.pollingRate = null;
-            mouseState.dpi = null;
-            mouseState.stage = null;
-            mouseState.debounce = null;
-            mouseState.motionSync = null;
-            mouseState.farDistance = null;
-            mouseState.firmware = null;
-            mouseState.connection = null;
-            lastMouseQueryTime = 0;
-            updatePeripheralDockUI();
+            if (mouseTransport === 'native') {
+                if (infoState === 3) {
+                    checkAndQueryAtkMouseOnDemand(true);
+                }
+            } else {
+                cancelPendingFarDistanceRetry();
+                resetMouseTelemetryState();
+                lastMouseQueryTime = 0;
+                updatePeripheralDockUI();
+            }
         }
         if ((pairedKeyboardDevice && event.device === pairedKeyboardDevice) || isMchoseKeyboardDevice(event.device)) {
             pairedKeyboardDevice = null;
-            keyboardState.isPaired = false;
-            keyboardState.name = 'Keyboard';
-            keyboardState.layout = null;
-            keyboardState.connection = null;
-            keyboardState.battery = null;
-            keyboardState.voltage = null;
-            keyboardState.pollingRate = null;
-            keyboardState.latency = null;
-            keyboardState.debounce = null;
-            keyboardState.firmware = null;
-            keyboardState.rgbMode = null;
-            lastKeyboardQueryTime = 0;
-            updatePeripheralDockUI();
+            if (keyboardTransport === 'native') {
+                if (infoState === 3) {
+                    checkAndQueryKeyboardOnDemand(true);
+                }
+            } else {
+                resetKeyboardTelemetryState();
+                lastKeyboardQueryTime = 0;
+                updatePeripheralDockUI();
+            }
         }
     });
 }

@@ -3600,8 +3600,12 @@ chrome.runtime.onConnect.addListener((clientPort) => {
     lastTelemetryData.hasProbed === true &&
     !lastTelemetryData.isProbing
   );
+  const knownNativeHid = lastTelemetryData ? (lastTelemetryData.nativeHid === true) : null;
   try {
-    clientPort.postMessage({ telemetryStatus: isHostWarmAndProbed ? 'warm' : 'cold' });
+    clientPort.postMessage({
+      telemetryStatus: isHostWarmAndProbed ? 'warm' : 'cold',
+      nativeHid: knownNativeHid
+    });
   } catch (e) {}
 
   // If host is active and warm, wake it immediately; otherwise wait for session/local hydration (~1ms on SW boot) before launch
@@ -3646,6 +3650,19 @@ function startNativeTelemetry() {
     }
 
     nativeTelemetryPort.onMessage.addListener((data) => {
+      if (data && data.hidResponse) {
+        for (const client of telemetryClients) {
+          try {
+            client.postMessage(data);
+          } catch (e) {
+            telemetryClients.delete(client);
+          }
+        }
+        if (telemetryClients.size === 0) {
+          scheduleHostTeardown();
+        }
+        return;
+      }
       if (data && !data.error) {
         lastTelemetryData = data;
         if (data.hasProbed && Array.isArray(data.monitors)) {
