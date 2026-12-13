@@ -21,11 +21,10 @@
       displaysZoomConfig: {}
     };
 
-    // Parallelize tab resolution, local storage rehydration, and live in-memory telemetry
-    const [tabQueryRes, storageRes, liveMonitorsRes] = await Promise.all([
+    // Parallelize tab resolution and local storage rehydration (never spin up native host for display listing)
+    const [tabQueryRes, storageRes] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
-      chrome.storage.local.get(storageDefaults),
-      chrome.runtime.sendMessage({ action: 'getLiveMonitors' }).catch(() => null)
+      chrome.storage.local.get(storageDefaults)
     ]);
 
     const tab = tabQueryRes?.[0];
@@ -187,7 +186,6 @@
 
     // Resolution-Agnostic Multi-Monitor Auto-Detection & Zoom UI
     const correlator = globalThis.CToolkitDisplayCorrelator;
-    const annotateDisplays = (displays, telemetryMonitors) => correlator.annotateDisplaysWithTelemetry(displays, telemetryMonitors);
 
     if (displaysContainer) {
       const handleZoomInputChange = (input) => {
@@ -235,15 +233,16 @@
         }
 
         const displayId = input.getAttribute('data-id');
-        const displayNum = input.getAttribute('data-display-num');
+        const displayNum = Number(input.getAttribute('data-display-num')) || 0;
+        const targetDisplay =
+          currentDisplays.find(d => d && displayId && String(d.id || '') === String(displayId)) ||
+          currentDisplays.find(d => d && displayNum > 0 && d.windowsDisplayNumber === displayNum) ||
+          { id: displayId, windowsDisplayNumber: displayNum };
 
         chrome.storage.local.get({ displaysZoomConfig: {} }, (res) => {
-          const cfg = res.displaysZoomConfig || {};
-          if (displayId) cfg[displayId] = storedVal;
-          if (displayNum) {
-            cfg[`#${displayNum}`] = storedVal;
-          }
-          chrome.storage.local.set({ displaysZoomConfig: cfg }, () => {
+          const nextCfg = correlator.saveDisplayZoomConfig(res.displaysZoomConfig || {}, targetDisplay, currentDisplays, storedVal);
+          currentZoomConfig = nextCfg;
+          chrome.storage.local.set({ displaysZoomConfig: nextCfg }, () => {
             chrome.runtime.sendMessage({ action: 'syncDisplayZoom' }, () => {
               if (chrome.runtime.lastError) return;
             });
@@ -308,51 +307,19 @@
       }
 
       displaysContainer.innerHTML = '';
-      const sortedDisplays = correlator.sortDisplaysByNumber(displays);
+      const sortedDisplays = correlator.sortDisplaysByNumber(correlator.assignDisplayNumbers(displays.map(d => ({ ...d }))));
 
-      const seenNums = new Set();
       sortedDisplays.forEach((d, idx) => {
         const row = document.createElement('div');
         row.className = 'display-row';
 
-        let displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : (idx + 1);
-        if (seenNums.has(displayNum)) {
-          displayNum = idx + 1;
-          while (seenNums.has(displayNum)) {
-            displayNum++;
-          }
-        }
-        seenNums.add(displayNum);
-        d.windowsDisplayNumber = displayNum;
+        const displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : (idx + 1);
         const displayName = `#${displayNum}`;
         const hoverTitle = (d.name && !d.name.toLowerCase().includes('internal') && !d.name.toLowerCase().includes('primary') && d.name !== 'Generic PnP Monitor') ? `#${displayNum} (${d.name})` : `#${displayNum}`;
         const resolution = `${d.bounds.width}\u00D7${d.bounds.height}`;
 
-        let zoomVal = 'default';
-        if (displaysZoomConfig && typeof displaysZoomConfig === 'object') {
-          const keys = [
-            displayNum ? `#${displayNum}` : null,
-            d.id
-          ];
-          for (const k of keys) {
-            if (k !== null && k !== undefined && displaysZoomConfig[k] !== undefined) {
-              zoomVal = displaysZoomConfig[k];
-              break;
-            }
-          }
-        }
-
-        if (zoomVal !== 'default' && zoomVal !== null && zoomVal !== undefined && zoomVal !== '') {
-          const parsed = Number(zoomVal);
-          if (!isNaN(parsed) && parsed >= 25 && parsed <= 500) {
-            zoomVal = String(parsed);
-          } else {
-            zoomVal = 'default';
-          }
-        } else {
-          zoomVal = 'default';
-        }
-
+        const resolvedZoom = correlator.resolveDisplayZoom(displaysZoomConfig, d, sortedDisplays);
+        const zoomVal = resolvedZoom ? String(resolvedZoom.percent) : 'default';
         const isDefault = (zoomVal === 'default');
         if (isDefault) {
           row.classList.add('is-default');
@@ -378,33 +345,24 @@
     };
 
     // Instant initial render from cached storage
-    let currentDisplays = Array.isArray(storageRes.cachedDisplays) && storageRes.cachedDisplays.length > 0 ? storageRes.cachedDisplays : [];
+    let currentDisplays = Array.isArray(storageRes.cachedDisplays) && storageRes.cachedDisplays.length > 0
+      ? correlator.assignDisplayNumbers(storageRes.cachedDisplays.map(d => ({ ...d })))
+      : [];
     let currentZoomConfig = storageRes.displaysZoomConfig || {};
     const isZoomEnabled = Boolean(storageRes.featureDefaultZoom);
 
-    const initialTelemetryMonitors = liveMonitorsRes?.monitors;
-    if (initialTelemetryMonitors && currentDisplays.length > 0) {
-      annotateDisplays(currentDisplays, initialTelemetryMonitors);
-    }
     renderDisplays(currentDisplays, currentZoomConfig, isZoomEnabled);
 
-    // Asynchronous background layout refresh
+    // Asynchronous background layout refresh using Chrome system.display only
     const refreshDisplaysAsync = async () => {
       try {
         const liveDisplays = await chrome.system.display.getInfo();
         if (Array.isArray(liveDisplays) && liveDisplays.length > 0) {
-          const annotated = liveDisplays.map(d => ({ ...d }));
-
-          const activeMonitors = liveMonitorsRes?.monitors;
-          if (Array.isArray(activeMonitors) && activeMonitors.length > 0) {
-            annotateDisplays(annotated, activeMonitors);
-          } else {
-            correlator.reconcileFallbackDisplayNumbers(annotated, currentDisplays);
-            if (annotated.length > 1) {
-              chrome.runtime.sendMessage({ action: 'refresh_monitors' }, () => {
-                if (chrome.runtime.lastError) return;
-              });
-            }
+          const annotated = correlator.assignDisplayNumbers(liveDisplays.map(d => ({ ...d })));
+          const migrated = correlator.migrateLegacyZoomConfig(currentZoomConfig, annotated);
+          if (migrated.changed) {
+            currentZoomConfig = migrated.cfg;
+            chrome.storage.local.set({ displaysZoomConfig: currentZoomConfig });
           }
 
           currentDisplays = annotated;

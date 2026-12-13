@@ -1,7 +1,9 @@
-// --- CToolkit: Shared Display Telemetry Correlator & Ordering Helper ---
+// --- CToolkit: Display Ordering & Hardware-Resilient Identity Helper ---
 
 (() => {
   'use strict';
+
+  const STANDARD_DPI = 96;
 
   function sortDisplaysByNumber(displays) {
     if (!Array.isArray(displays)) return [];
@@ -9,25 +11,14 @@
       const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
       const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
       if (numA !== numB) return numA - numB;
-      return (a.bounds?.left || 0) - (b.bounds?.left || 0);
+      const primDiff = (a.isPrimary ? 0 : 1) - (b.isPrimary ? 0 : 1);
+      if (primDiff !== 0) return primDiff;
+      const leftDiff = (a.bounds?.left || 0) - (b.bounds?.left || 0);
+      if (leftDiff !== 0) return leftDiff;
+      const topDiff = (a.bounds?.top || 0) - (b.bounds?.top || 0);
+      if (topDiff !== 0) return topDiff;
+      return String(a.id || '').localeCompare(String(b.id || ''));
     });
-  }
-
-  function isResolutionMatch(display, monitor) {
-    if (!display?.bounds || !monitor?.width || !monitor?.height) return false;
-    return (
-      (display.bounds.width === monitor.width && display.bounds.height === monitor.height) ||
-      (display.bounds.width === monitor.height && display.bounds.height === monitor.width)
-    );
-  }
-
-  function isExactGeometryMatch(display, monitor) {
-    if (typeof monitor?.left !== 'number' || typeof monitor?.top !== 'number') return false;
-    return (
-      isResolutionMatch(display, monitor) &&
-      display.bounds.left === monitor.left &&
-      display.bounds.top === monitor.top
-    );
   }
 
   function normalizeDisplayNumbers(displays) {
@@ -47,199 +38,424 @@
     return displays;
   }
 
-  function annotateDisplaysWithTelemetry(displays, telemetryMonitors) {
-    if (!Array.isArray(displays) || displays.length === 0) return displays;
-    if (!Array.isArray(telemetryMonitors) || telemetryMonitors.length === 0) return displays;
-
-    const matchedDisplayIndices = new Set();
-    const matchedMonitorIndices = new Set();
-
-    const assignMatch = (dIdx, mIdx) => {
-      matchedDisplayIndices.add(dIdx);
-      matchedMonitorIndices.add(mIdx);
-      displays[dIdx].windowsDisplayNumber = telemetryMonitors[mIdx].windowsDisplayNumber;
-    };
-
-    const runMatchPass = (predicate) => {
-      for (let dIdx = 0; dIdx < displays.length; dIdx++) {
-        if (matchedDisplayIndices.has(dIdx)) continue;
-        const d = displays[dIdx];
-        let foundIdx = -1;
-        for (let mIdx = 0; mIdx < telemetryMonitors.length; mIdx++) {
-          if (matchedMonitorIndices.has(mIdx)) continue;
-          if (predicate(d, telemetryMonitors[mIdx])) {
-            foundIdx = mIdx;
-            break;
-          }
-        }
-        if (foundIdx >= 0) {
-          assignMatch(dIdx, foundIdx);
-        }
-      }
-    };
-
-    displays.forEach((d) => {
-      delete d.windowsDisplayNumber;
-    });
-
-    // Pass 1: Exact desktop coordinates, dimensions, and primary status (CCD/GDI backed)
-    runMatchPass((d, mon) =>
-      isExactGeometryMatch(d, mon) &&
-      (typeof mon.isPrimary !== 'boolean' || Boolean(d.isPrimary) === mon.isPrimary)
-    );
-
-    // Pass 2: Explicit PnP ID or GDI device substring match in Chromium display ID
-    runMatchPass((d, mon) => {
-      const dId = d.id || '';
-      return Boolean(
-        (mon.pnpId && (dId.includes(mon.pnpId) || dId === mon.pnpId)) ||
-        (mon.gdiDevice && dId.includes(mon.gdiDevice))
-      );
-    });
-
-    // Pass 3: Dimensions + hardware internal/external role + primary affinity
-    runMatchPass((d, mon) =>
-      isResolutionMatch(d, mon) &&
-      Boolean(d.isInternal) === Boolean(mon.isInternal) &&
-      (typeof mon.isPrimary !== 'boolean' || Boolean(d.isPrimary) === mon.isPrimary)
-    );
-
-    // Pass 4: Dimensions + primary affinity (protects against stale internal flags on external primaries)
-    runMatchPass((d, mon) =>
-      isResolutionMatch(d, mon) &&
-      (typeof mon.isPrimary !== 'boolean' || Boolean(d.isPrimary) === mon.isPrimary)
-    );
-
-    // Pass 5: Any remaining dimension match (exact or rotated)
-    runMatchPass((d, mon) => isResolutionMatch(d, mon));
-
-    // Pass 6: Non-generic EDID/model name match
-    runMatchPass((d, mon) => {
-      if (!mon.name || !d.name || d.name === 'Generic PnP Monitor' || d.name === 'Internal Display') {
-        return false;
-      }
-      const dName = d.name.toLowerCase();
-      const monName = mon.name.toLowerCase();
-      return dName === monName || dName.includes(monName) || monName.includes(dName);
-    });
-
-    // Pass 7: Hardware role/primary fallback when OS DPI scaling differs between physical pixels and Chrome DIPs
-    runMatchPass((d, mon) =>
-      d.isInternal === true &&
-      mon.isInternal === true &&
-      (typeof mon.isPrimary !== 'boolean' || Boolean(d.isPrimary) === mon.isPrimary)
-    );
-    runMatchPass((d, mon) =>
-      typeof mon.isPrimary === 'boolean' &&
-      mon.isPrimary === true &&
-      d.isPrimary === true &&
-      Boolean(d.isInternal) === Boolean(mon.isInternal)
-    );
-
-    // Pass 8: Deterministic pairing for any remaining unmatched displays/monitors
-    const remainingMonitors = telemetryMonitors
-      .map((mon, idx) => ({ mon, idx }))
-      .filter(({ idx }) => !matchedMonitorIndices.has(idx))
-      .sort((a, b) => (a.mon.windowsDisplayNumber || 0) - (b.mon.windowsDisplayNumber || 0));
-
-    const remainingDisplays = displays
-      .map((d, idx) => ({ d, idx }))
-      .filter(({ idx }) => !matchedDisplayIndices.has(idx))
-      .sort((a, b) => {
-        const primDiff = (a.d.isPrimary ? 0 : 1) - (b.d.isPrimary ? 0 : 1);
-        if (primDiff !== 0) return primDiff;
-        const leftDiff = (a.d.bounds?.left || 0) - (b.d.bounds?.left || 0);
-        if (leftDiff !== 0) return leftDiff;
-        return (a.d.bounds?.top || 0) - (b.d.bounds?.top || 0);
-      });
-
-    for (let i = 0; i < Math.min(remainingMonitors.length, remainingDisplays.length); i++) {
-      assignMatch(remainingDisplays[i].idx, remainingMonitors[i].idx);
+  function normalizeDisplayName(name) {
+    if (!name || typeof name !== 'string') return '';
+    const cleaned = name.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (
+      !cleaned ||
+      cleaned === 'generic pnp monitor' ||
+      cleaned === 'generic non-pnp monitor' ||
+      cleaned === 'internal display' ||
+      cleaned === 'built-in display' ||
+      cleaned === 'default monitor' ||
+      cleaned === 'pnp-monitor (standard)'
+    ) {
+      return '';
     }
-
-    // Only adopt mon.isInternal if Chromium failed to flag any internal display itself
-    if (!displays.some(d => Boolean(d.isInternal))) {
-      for (let mIdx = 0; mIdx < telemetryMonitors.length; mIdx++) {
-        const mon = telemetryMonitors[mIdx];
-        if (!mon.isInternal) continue;
-        const match = displays.find(d => d.windowsDisplayNumber === mon.windowsDisplayNumber);
-        if (match) {
-          match.isInternal = true;
-          break;
-        }
-      }
-    }
-
-    return normalizeDisplayNumbers(displays);
+    return cleaned;
   }
 
-  function reconcileFallbackDisplayNumbers(displays, prevDisplays) {
-    if (!Array.isArray(displays) || displays.length === 0) return displays;
+  function getDisplayMetrics(display) {
+    const boundsW = Math.round(Number(display?.bounds?.width) || 0);
+    const boundsH = Math.round(Number(display?.bounds?.height) || 0);
 
-    // Preserve prior OS-derived numbers strictly when the entire display set matches 1-to-1
-    if (Array.isArray(prevDisplays) && prevDisplays.length === displays.length) {
-      const candidateNums = [];
-      const seenNums = new Set();
-      let allMatchedCleanly = true;
+    let physW = 0;
+    let physH = 0;
+    let scaleX = 1;
+    let scaleY = 1;
 
-      for (const d of displays) {
-        const prev = prevDisplays.find(p =>
-          p &&
-          p.id === d.id &&
-          Boolean(p.isPrimary) === Boolean(d.isPrimary) &&
-          Boolean(p.isInternal) === Boolean(d.isInternal) &&
-          p.bounds?.width === d.bounds?.width &&
-          p.bounds?.height === d.bounds?.height &&
-          p.bounds?.left === d.bounds?.left &&
-          p.bounds?.top === d.bounds?.top &&
-          typeof p.windowsDisplayNumber === 'number' &&
-          p.windowsDisplayNumber > 0 &&
-          p.windowsDisplayNumber <= displays.length
-        );
-        if (!prev || seenNums.has(prev.windowsDisplayNumber)) {
-          allMatchedCleanly = false;
-          break;
-        }
-        seenNums.add(prev.windowsDisplayNumber);
-        candidateNums.push(prev.windowsDisplayNumber);
-      }
-
-      if (allMatchedCleanly) {
-        displays.forEach((d, idx) => {
-          d.windowsDisplayNumber = candidateNums[idx];
-        });
-        return normalizeDisplayNumbers(displays);
+    if (Array.isArray(display?.modes) && display.modes.length > 0) {
+      const activeMode = display.modes.find(m => m && m.isSelected) || display.modes.find(m => m && m.isNative);
+      if (activeMode && activeMode.widthInNativePixels > 0 && activeMode.heightInNativePixels > 0) {
+        physW = Math.round(activeMode.widthInNativePixels);
+        physH = Math.round(activeMode.heightInNativePixels);
       }
     }
 
-    // Temporary fallback before native host probe responds: never promote internal ahead of primary
+    if (boundsW > 0 && boundsH > 0) {
+      scaleX = (typeof display?.dpiX === 'number' && display.dpiX > 0) ? (display.dpiX / STANDARD_DPI) : 1;
+      scaleY = (typeof display?.dpiY === 'number' && display.dpiY > 0) ? (display.dpiY / STANDARD_DPI) : 1;
+      if (!physW || !physH) {
+        physW = Math.floor(boundsW * scaleX + 1e-4);
+        physH = Math.floor(boundsH * scaleY + 1e-4);
+      }
+    }
+
+    const minPhys = (physW > 0 && physH > 0) ? Math.min(physW, physH) : 0;
+    const maxPhys = (physW > 0 && physH > 0) ? Math.max(physW, physH) : 0;
+
+    return {
+      boundsW,
+      boundsH,
+      physW,
+      physH,
+      minPhys,
+      maxPhys,
+      scaleTol: Math.ceil(Math.max(scaleX, scaleY, 1)),
+      role: display?.isInternal === true ? 'int' : 'ext',
+      normName: normalizeDisplayName(display?.name)
+    };
+  }
+
+  function assignDisplayNumbers(displays) {
+    if (!Array.isArray(displays) || displays.length === 0) return displays;
+
     const ordered = [...displays].sort((a, b) => {
       const primDiff = (a.isPrimary ? 0 : 1) - (b.isPrimary ? 0 : 1);
       if (primDiff !== 0) return primDiff;
       const leftDiff = (a.bounds?.left || 0) - (b.bounds?.left || 0);
       if (leftDiff !== 0) return leftDiff;
-      return (a.bounds?.top || 0) - (b.bounds?.top || 0);
+      const topDiff = (a.bounds?.top || 0) - (b.bounds?.top || 0);
+      if (topDiff !== 0) return topDiff;
+      const ma = getDisplayMetrics(a);
+      const mb = getDisplayMetrics(b);
+      const areaDiff = (mb.physW * mb.physH) - (ma.physW * ma.physH);
+      if (areaDiff !== 0) return areaDiff;
+      return String(a.id || '').localeCompare(String(b.id || ''));
     });
+
     ordered.forEach((d, idx) => {
       d.windowsDisplayNumber = idx + 1;
     });
     return displays;
   }
 
+  function normalizeZoomPercent(val) {
+    if (val === 'default' || val === '' || val === false || val === null || val === undefined) return null;
+    const num = Number(val);
+    if (isNaN(num)) return null;
+    if (num >= 25 && num <= 500) {
+      return num;
+    }
+    return null;
+  }
+
+  function dimsClose(w1, h1, w2, h2, tol = 1) {
+    return (
+      w1 > 0 && h1 > 0 && w2 > 0 && h2 > 0 &&
+      Math.abs(w1 - w2) <= tol &&
+      Math.abs(h1 - h2) <= tol
+    );
+  }
+
+  function parseHwKey(key) {
+    if (typeof key !== 'string' || !key.startsWith('hw:')) return null;
+    const match = /^hw:(int|ext):(n?)(\d+)x(\d+)(?::(.*))?$/.exec(key);
+    if (!match) return null;
+    return {
+      role: match[1],
+      isNorm: match[2] === 'n',
+      w: Number(match[3]),
+      h: Number(match[4]),
+      name: match[5] || ''
+    };
+  }
+
+  function getMonitorIdentityKeys(display, allDisplays) {
+    const m = getDisplayMetrics(display);
+    const list = (Array.isArray(allDisplays) && allDisplays.length > 0) ? allDisplays : [display];
+    const peersMetrics = list.map((d) => ({ display: d, metrics: getDisplayMetrics(d) }));
+
+    const hasPhys = m.physW > 0 && m.physH > 0;
+    const hasName = Boolean(m.normName);
+
+    const uniqueNameOriented = Boolean(
+      hasPhys && hasName &&
+      peersMetrics.filter(({ metrics: o }) =>
+        o.role === m.role && o.normName === m.normName && dimsClose(o.physW, o.physH, m.physW, m.physH, Math.max(m.scaleTol, o.scaleTol))
+      ).length <= 1
+    );
+
+    const uniqueNameNorm = Boolean(
+      hasPhys && hasName &&
+      peersMetrics.filter(({ metrics: o }) =>
+        o.role === m.role && o.normName === m.normName && dimsClose(o.minPhys, o.maxPhys, m.minPhys, m.maxPhys, Math.max(m.scaleTol, o.scaleTol))
+      ).length <= 1
+    );
+
+    const uniqueBaseOriented = Boolean(
+      hasPhys &&
+      peersMetrics.filter(({ metrics: o }) =>
+        o.role === m.role && dimsClose(o.physW, o.physH, m.physW, m.physH, Math.max(m.scaleTol, o.scaleTol))
+      ).length <= 1
+    );
+
+    const uniqueBaseNorm = Boolean(
+      hasPhys &&
+      peersMetrics.filter(({ metrics: o }) =>
+        o.role === m.role && dimsClose(o.minPhys, o.maxPhys, m.minPhys, m.maxPhys, Math.max(m.scaleTol, o.scaleTol))
+      ).length <= 1
+    );
+
+    const hwSpecs = [];
+    if (uniqueNameOriented) {
+      hwSpecs.push({
+        key: `hw:${m.role}:${m.physW}x${m.physH}:${m.normName}`,
+        role: m.role,
+        isNorm: false,
+        w: m.physW,
+        h: m.physH,
+        tol: m.scaleTol,
+        name: m.normName
+      });
+    }
+    if (uniqueNameNorm) {
+      hwSpecs.push({
+        key: `hw:${m.role}:n${m.minPhys}x${m.maxPhys}:${m.normName}`,
+        role: m.role,
+        isNorm: true,
+        w: m.minPhys,
+        h: m.maxPhys,
+        tol: m.scaleTol,
+        name: m.normName
+      });
+    }
+    if (uniqueBaseOriented) {
+      hwSpecs.push({
+        key: `hw:${m.role}:${m.physW}x${m.physH}`,
+        role: m.role,
+        isNorm: false,
+        w: m.physW,
+        h: m.physH,
+        tol: m.scaleTol,
+        name: ''
+      });
+    }
+    if (uniqueBaseNorm) {
+      hwSpecs.push({
+        key: `hw:${m.role}:n${m.minPhys}x${m.maxPhys}`,
+        role: m.role,
+        isNorm: true,
+        w: m.minPhys,
+        h: m.maxPhys,
+        tol: m.scaleTol,
+        name: ''
+      });
+    }
+
+    const displayId = display?.id ? String(display.id) : '';
+    const portVerifiedKey = (displayId && m.minPhys > 0)
+      ? `pid:${displayId}:${m.role}:n${m.minPhys}x${m.maxPhys}`
+      : null;
+
+    let twinKey = null;
+    if (hasPhys) {
+      const twinPeers = peersMetrics
+        .filter(({ metrics: o }) =>
+          o.role === m.role &&
+          o.normName === m.normName &&
+          dimsClose(o.physW, o.physH, m.physW, m.physH, Math.max(m.scaleTol, o.scaleTol))
+        )
+        .map(({ display: peer }) => peer)
+        .sort((a, b) => {
+          const primDiff = (a.isPrimary ? 0 : 1) - (b.isPrimary ? 0 : 1);
+          if (primDiff !== 0) return primDiff;
+          const leftDiff = (a.bounds?.left || 0) - (b.bounds?.left || 0);
+          if (leftDiff !== 0) return leftDiff;
+          const topDiff = (a.bounds?.top || 0) - (b.bounds?.top || 0);
+          if (topDiff !== 0) return topDiff;
+          return String(a.id || '').localeCompare(String(b.id || ''));
+        });
+
+      if (twinPeers.length > 1) {
+        const twinIdx = twinPeers.findIndex(p => p === display || (displayId && String(p.id || '') === displayId));
+        if (twinIdx >= 0) {
+          twinKey = `twin:${m.role}:${m.physW}x${m.physH}${m.normName ? ':' + m.normName : ''}#${twinIdx}`;
+        }
+      }
+    }
+
+    return {
+      metrics: m,
+      hwSpecs,
+      portVerifiedKey,
+      twinKey,
+      legacyIdKey: displayId || null
+    };
+  }
+
+  function parsePidKey(key) {
+    if (typeof key !== 'string' || !key.startsWith('pid:')) return null;
+    const match = /^pid:.+:(int|ext):n(\d+)x(\d+)$/.exec(key);
+    if (!match) return null;
+    return {
+      role: match[1],
+      minPhys: Number(match[2]),
+      maxPhys: Number(match[3])
+    };
+  }
+
+  function findFuzzyHwMatchKey(cfg, spec, requireExactVal = true, excludeKey = null) {
+    const keys = Object.keys(cfg);
+    for (const k of keys) {
+      if (excludeKey && k === excludeKey) continue;
+      if (requireExactVal && normalizeZoomPercent(cfg[k]) === null) continue;
+      const parsed = parseHwKey(k);
+      if (!parsed) continue;
+      if (parsed.role !== spec.role) continue;
+      if (parsed.isNorm !== spec.isNorm) continue;
+      if (parsed.name !== spec.name) continue;
+      if (dimsClose(parsed.w, parsed.h, spec.w, spec.h, spec.tol || 1)) {
+        return k;
+      }
+    }
+    return null;
+  }
+
+  function resolveDisplayZoom(cfg, display, allDisplays) {
+    if (!cfg || typeof cfg !== 'object' || !display) return null;
+    const identity = getMonitorIdentityKeys(display, allDisplays);
+
+    // 1. Hardware trait keys (only checked for non-colliding monitors among active displays)
+    for (const spec of identity.hwSpecs) {
+      const exactPct = normalizeZoomPercent(cfg[spec.key]);
+      if (exactPct !== null) {
+        return { percent: exactPct, factor: exactPct / 100, source: 'hw', matchedKey: spec.key };
+      }
+      const fuzzyKey = findFuzzyHwMatchKey(cfg, spec, true);
+      if (fuzzyKey) {
+        const fuzzyPct = normalizeZoomPercent(cfg[fuzzyKey]);
+        if (fuzzyPct !== null) {
+          return { percent: fuzzyPct, factor: fuzzyPct / 100, source: 'hw-dpi', matchedKey: fuzzyKey };
+        }
+      }
+    }
+
+    // 2. Port-verified Chromium ID (distinguishes identical twins without leaking across monitor swaps)
+    if (identity.portVerifiedKey) {
+      const pidPct = normalizeZoomPercent(cfg[identity.portVerifiedKey]);
+      if (pidPct !== null) {
+        return { percent: pidPct, factor: pidPct / 100, source: 'pid', matchedKey: identity.portVerifiedKey };
+      }
+    }
+
+    // 3. Spatial twin key (survives reboot LUID resets for identical monitors)
+    if (identity.twinKey) {
+      const twinPct = normalizeZoomPercent(cfg[identity.twinKey]);
+      if (twinPct !== null) {
+        return { percent: twinPct, factor: twinPct / 100, source: 'twin', matchedKey: identity.twinKey };
+      }
+    }
+
+    // 4. Legacy Chrome display.id fallback (never uses mutable #1/#2 slot keys)
+    if (identity.legacyIdKey && cfg[identity.legacyIdKey] !== undefined) {
+      const legacyPct = normalizeZoomPercent(cfg[identity.legacyIdKey]);
+      if (legacyPct !== null) {
+        return { percent: legacyPct, factor: legacyPct / 100, source: 'legacy-id', matchedKey: identity.legacyIdKey };
+      }
+    }
+
+    return null;
+  }
+
+  function saveDisplayZoomConfig(cfg, display, allDisplays, storedVal) {
+    const nextCfg = (cfg && typeof cfg === 'object') ? { ...cfg } : {};
+    if (!display) return nextCfg;
+
+    const identity = getMonitorIdentityKeys(display, allDisplays);
+    const pct = normalizeZoomPercent(storedVal);
+
+    if (pct === null) {
+      if (identity.portVerifiedKey) delete nextCfg[identity.portVerifiedKey];
+      if (identity.twinKey) delete nextCfg[identity.twinKey];
+      for (const spec of identity.hwSpecs) {
+        delete nextCfg[spec.key];
+        let fuzzyKey;
+        while ((fuzzyKey = findFuzzyHwMatchKey(nextCfg, spec, false)) !== null) {
+          delete nextCfg[fuzzyKey];
+        }
+      }
+      // If monitor is non-colliding among connected displays, also purge stale pid: entries from prior sessions/LUIDs
+      if (identity.hwSpecs.length > 0 && identity.metrics.minPhys > 0) {
+        for (const k of Object.keys(nextCfg)) {
+          const pidParsed = parsePidKey(k);
+          if (
+            pidParsed &&
+            pidParsed.role === identity.metrics.role &&
+            dimsClose(pidParsed.minPhys, pidParsed.maxPhys, identity.metrics.minPhys, identity.metrics.maxPhys, identity.metrics.scaleTol)
+          ) {
+            delete nextCfg[k];
+          }
+        }
+      }
+    } else {
+      for (const spec of identity.hwSpecs) {
+        let staleFuzzy;
+        while ((staleFuzzy = findFuzzyHwMatchKey(nextCfg, spec, false, spec.key)) !== null) {
+          delete nextCfg[staleFuzzy];
+        }
+        nextCfg[spec.key] = pct;
+      }
+      if (identity.portVerifiedKey) {
+        nextCfg[identity.portVerifiedKey] = pct;
+      }
+      if (identity.twinKey) {
+        nextCfg[identity.twinKey] = pct;
+      }
+    }
+
+    // Purge mutable slot keys (#1, #2, ...) and legacy raw d.id key once rewritten under hardware-aware keys
+    if (identity.legacyIdKey) {
+      delete nextCfg[identity.legacyIdKey];
+    }
+    if (typeof display.windowsDisplayNumber === 'number' && display.windowsDisplayNumber > 0) {
+      delete nextCfg[`#${display.windowsDisplayNumber}`];
+    }
+    for (const k of Object.keys(nextCfg)) {
+      if (/^#\d+$/.test(k)) {
+        delete nextCfg[k];
+      }
+    }
+
+    return nextCfg;
+  }
+
+  function migrateLegacyZoomConfig(cfg, displays) {
+    if (!cfg || typeof cfg !== 'object' || !Array.isArray(displays) || displays.length === 0) {
+      return { cfg: cfg || {}, changed: false };
+    }
+
+    let nextCfg = { ...cfg };
+    let changed = false;
+
+    for (const d of displays) {
+      const resolved = resolveDisplayZoom(nextCfg, d, displays);
+      if (resolved && resolved.source === 'legacy-id') {
+        nextCfg = saveDisplayZoomConfig(nextCfg, d, displays, resolved.percent);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      for (const k of Object.keys(nextCfg)) {
+        if (/^#\d+$/.test(k)) {
+          delete nextCfg[k];
+        }
+      }
+    }
+
+    return { cfg: nextCfg, changed };
+  }
+
   function haveDisplayAssignmentsChanged(prevDisplays, nextDisplays) {
     if (!Array.isArray(prevDisplays) || !Array.isArray(nextDisplays)) return true;
     if (prevDisplays.length !== nextDisplays.length) return true;
-    const serialize = (list) => sortDisplaysByNumber(list).map(d =>
-      `${d.id || ''}:${d.windowsDisplayNumber || 0}:${d.bounds?.left || 0},${d.bounds?.top || 0},${d.bounds?.width || 0}x${d.bounds?.height || 0}:${d.isPrimary ? 1 : 0}:${d.isInternal ? 1 : 0}`
-    ).join('|');
+    const serialize = (list) => sortDisplaysByNumber(list).map(d => {
+      const m = getDisplayMetrics(d);
+      return `${d.id || ''}:${d.windowsDisplayNumber || 0}:${d.bounds?.left || 0},${d.bounds?.top || 0},${d.bounds?.width || 0}x${d.bounds?.height || 0}:${m.physW}x${m.physH}:${d.isPrimary ? 1 : 0}:${d.isInternal ? 1 : 0}:${m.normName}`;
+    }).join('|');
     return serialize(prevDisplays) !== serialize(nextDisplays);
   }
 
   globalThis.CToolkitDisplayCorrelator = {
     sortDisplaysByNumber,
     normalizeDisplayNumbers,
-    annotateDisplaysWithTelemetry,
-    reconcileFallbackDisplayNumbers,
+    assignDisplayNumbers,
+    getDisplayMetrics,
+    getMonitorIdentityKeys,
+    resolveDisplayZoom,
+    saveDisplayZoomConfig,
+    migrateLegacyZoomConfig,
     haveDisplayAssignmentsChanged
   };
 })();

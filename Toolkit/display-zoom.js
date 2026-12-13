@@ -9,7 +9,6 @@
   let initPromise = null;
   let displayLayoutPromise = null;
   let displayChangeDebounceTimer = null;
-  let lastMonitorsSignature = '';
 
   // Window and tab tracking structures
   const windowCurrentDisplay = new Map();  // windowId -> displayId
@@ -107,19 +106,7 @@
     }
   }
 
-  // 1. Resolution-agnostic telemetry monitor correlator
-  function annotateDisplaysWithTelemetry(displays, telemetryMonitors) {
-    const annotated = globalThis.CToolkitDisplayCorrelator.annotateDisplaysWithTelemetry(displays, telemetryMonitors);
-    const foundInternal = Array.isArray(annotated) ? annotated.find(d => d.isInternal) : null;
-    if (foundInternal?.id) {
-      try {
-        chrome.storage.local.set({ lastKnownInternalDisplayId: foundInternal.id });
-      } catch {}
-    }
-    return annotated;
-  }
-
-  // 2. Ensure storage and display layout are pre-hydrated across service worker wakeups
+  // 1. Ensure storage and display layout are pre-hydrated across service worker wakeups
   async function ensureInitialized() {
     if (isInitialized) return;
     if (initPromise) return initPromise;
@@ -129,8 +116,7 @@
         const res = await chrome.storage.local.get([
           'cachedDisplays',
           'featureDefaultZoom',
-          'displaysZoomConfig',
-          'lastKnownInternalDisplayId'
+          'displaysZoomConfig'
         ]);
         if (Array.isArray(res?.cachedDisplays) && res.cachedDisplays.length > 0) {
           allDisplays = res.cachedDisplays;
@@ -140,15 +126,6 @@
         }
         if (res?.displaysZoomConfig && typeof res.displaysZoomConfig === 'object') {
           displaysZoomConfig = res.displaysZoomConfig;
-        }
-        if (res?.lastKnownInternalDisplayId && allDisplays.length > 0 && !allDisplays.some(d => d.isInternal)) {
-          const matched = allDisplays.find(d => d.id === res.lastKnownInternalDisplayId);
-          if (matched) matched.isInternal = true;
-        }
-
-        const liveMonitors = globalThis.getLiveTelemetryMonitors?.();
-        if (Array.isArray(liveMonitors) && allDisplays.length > 0) {
-          annotateDisplaysWithTelemetry(allDisplays, liveMonitors);
         }
       } catch {}
 
@@ -205,16 +182,13 @@
       }
 
       await updateDisplayLayout();
-      if (isDefaultZoomEnabled && allDisplays.length > 1 && !globalThis.getLiveTelemetryMonitors?.()) {
-        globalThis.onDisplayTopologyChanged?.();
-      }
       isInitialized = true;
     })();
 
     return initPromise;
   }
 
-  // 3. Dynamic display layout enumeration with telemetry correlation
+  // 2. Dynamic display layout enumeration using native Chrome display API
   async function updateDisplayLayout() {
     if (displayLayoutPromise) return displayLayoutPromise;
 
@@ -223,16 +197,17 @@
         const liveDisplays = await chrome.system.display.getInfo();
         if (Array.isArray(liveDisplays) && liveDisplays.length > 0) {
           const displays = liveDisplays.map(d => ({ ...d }));
-          try {
-            const liveMonitors = globalThis.getLiveTelemetryMonitors?.();
-            if (Array.isArray(liveMonitors) && liveMonitors.length > 0) {
-              annotateDisplaysWithTelemetry(displays, liveMonitors);
-            } else {
-              globalThis.CToolkitDisplayCorrelator.reconcileFallbackDisplayNumbers(displays, allDisplays);
-            }
-          } catch {}
-
+          globalThis.CToolkitDisplayCorrelator.assignDisplayNumbers(displays);
           allDisplays = displays;
+
+          const migrated = globalThis.CToolkitDisplayCorrelator.migrateLegacyZoomConfig(displaysZoomConfig, allDisplays);
+          if (migrated.changed) {
+            displaysZoomConfig = migrated.cfg;
+            try {
+              await chrome.storage.local.set({ displaysZoomConfig });
+            } catch {}
+          }
+
           try {
             await chrome.storage.local.set({ cachedDisplays: displays });
           } catch {}
@@ -350,29 +325,9 @@
     return getZoomValFromConfig(displaysZoomConfig, display);
   }
 
-  function normalizeZoomPercent(val) {
-    if (val === 'default' || val === '' || val === false || val === null || val === undefined) return null;
-    const num = Number(val);
-    if (isNaN(num)) return null;
-    if (num >= 25 && num <= 500) {
-      return num;
-    }
-    return null;
-  }
-
   function getZoomValFromConfig(cfg, display) {
-    if (!cfg || typeof cfg !== 'object' || !display) return null;
-    const keys = [
-      (typeof display.windowsDisplayNumber === 'number' && display.windowsDisplayNumber > 0) ? `#${display.windowsDisplayNumber}` : null,
-      display.id
-    ];
-    for (const key of keys) {
-      if (key !== null && key !== undefined && cfg[key] !== undefined) {
-        const pct = normalizeZoomPercent(cfg[key]);
-        if (pct !== null) return pct / 100;
-      }
-    }
-    return null;
+    const resolved = globalThis.CToolkitDisplayCorrelator.resolveDisplayZoom(cfg, display, allDisplays);
+    return resolved ? resolved.factor : null;
   }
 
   async function resetTabsOnDisplayToNative(display) {
@@ -382,7 +337,9 @@
       const matchWins = windows.filter(win => {
         if (!isManagedWindow(win)) return false;
         const d = getDisplayForWindow(win);
-        return d && (d.id === display.id || (d.windowsDisplayNumber && d.windowsDisplayNumber === display.windowsDisplayNumber));
+        if (!d) return false;
+        if (display.id && d.id) return d.id === display.id;
+        return Boolean(d.windowsDisplayNumber && d.windowsDisplayNumber === display.windowsDisplayNumber);
       });
       await Promise.all(matchWins.map(async (win) => {
         const tabs = await chrome.tabs.query({ windowId: win.id });
@@ -628,7 +585,6 @@
     if (displayChangeDebounceTimer) clearTimeout(displayChangeDebounceTimer);
     displayChangeDebounceTimer = setTimeout(async () => {
       await ensureInitialized();
-      lastMonitorsSignature = '';
       windowCurrentDisplay.clear();
       appliedTabZoomCache.clear();
       persistWindowCurrentDisplay();
@@ -903,44 +859,6 @@
     persistTabUserManualZoom();
     tabLastUrl.delete(tabId);
   });
-
-  // Live monitor topology bridge (ephemeral RAM updates from background telemetry host)
-  globalThis.onLiveTelemetryMonitors = async (monitors) => {
-    if (!Array.isArray(monitors) || monitors.length === 0) return;
-    await ensureInitialized();
-    const sig = monitors.map(m =>
-      `${m.id || ''}:${m.windowsDisplayNumber || ''}:${m.left ?? ''},${m.top ?? ''},${m.width || 0}x${m.height || 0}:${m.isPrimary ? 1 : 0}:${m.isInternal ? 1 : 0}`
-    ).join('|');
-    if (sig === lastMonitorsSignature && allDisplays.length > 0) return;
-    lastMonitorsSignature = sig;
-
-    const prevDisplays = allDisplays;
-    let baseDisplays = [];
-    try {
-      const liveDisplays = await chrome.system.display.getInfo();
-      if (Array.isArray(liveDisplays) && liveDisplays.length > 0) {
-        baseDisplays = liveDisplays.map(d => ({ ...d }));
-      }
-    } catch {}
-    if (baseDisplays.length === 0) {
-      baseDisplays = prevDisplays.map(d => ({ ...d }));
-    }
-    if (baseDisplays.length === 0) return;
-
-    annotateDisplaysWithTelemetry(baseDisplays, monitors);
-    const changed = globalThis.CToolkitDisplayCorrelator.haveDisplayAssignmentsChanged(prevDisplays, baseDisplays);
-    allDisplays = baseDisplays;
-    try {
-      await chrome.storage.local.set({ cachedDisplays: allDisplays });
-    } catch {}
-
-    if (isDefaultZoomEnabled && changed) {
-      windowCurrentDisplay.clear();
-      appliedTabZoomCache.clear();
-      persistWindowCurrentDisplay();
-      await syncAllManagedWindows();
-    }
-  };
 
   // Storage updates: react immediately to local config changes
   chrome.storage.onChanged.addListener(async (changes, area) => {

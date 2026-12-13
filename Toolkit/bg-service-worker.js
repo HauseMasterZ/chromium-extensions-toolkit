@@ -2764,9 +2764,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ success: true });
       return false;
     case 'probe_monitors':
-    case 'refresh_monitors':
       dispatchNativeHostMessage({
-        action: msg.action === 'refresh_monitors' ? 'refresh_monitors' : 'probe_monitors',
+        action: 'probe_monitors',
         probeId: msg.probeId || 0,
         contrast: internalDisplaySettings.contrast,
         gainR: internalDisplaySettings.gainR,
@@ -2774,9 +2773,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         gainB: internalDisplaySettings.gainB
       });
       sendResponse({ success: true });
-      return false;
-    case 'getLiveMonitors':
-      sendResponse({ monitors: globalThis.getLiveTelemetryMonitors ? globalThis.getLiveTelemetryMonitors() : null });
       return false;
     case 'read_clipboard_offscreen':
       readClipboardViaOffscreen().then((text) => {
@@ -3406,13 +3402,8 @@ const telemetryClients = new Set();
 let lastTelemetryData = null;
 let hostTeardownTimer = null;
 
-globalThis.getLiveTelemetryMonitors = () => (
-  lastTelemetryData?.hasProbed && !lastTelemetryData.isProbing && Array.isArray(lastTelemetryData.monitors)
-    ? lastTelemetryData.monitors
-    : null
-);
-
 globalThis.onDisplayTopologyChanged = () => {
+  if (!nativeTelemetryPort || telemetryClients.size === 0) return;
   lastTelemetryData = null;
   dispatchNativeHostMessage({
     action: 'refresh_monitors',
@@ -3700,7 +3691,6 @@ function startNativeTelemetry() {
               chrome.storage?.session?.set(sessionUpdate)?.catch?.(() => {});
             } catch {}
           }
-          globalThis.onLiveTelemetryMonitors?.(data.monitors);
         }
       }
 
