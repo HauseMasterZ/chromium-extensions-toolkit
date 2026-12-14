@@ -197,7 +197,6 @@
         const liveDisplays = await chrome.system.display.getInfo();
         if (Array.isArray(liveDisplays) && liveDisplays.length > 0) {
           const displays = liveDisplays.map(d => ({ ...d }));
-          globalThis.CToolkitDisplayCorrelator.assignDisplayNumbers(displays);
           allDisplays = displays;
 
           const migrated = globalThis.CToolkitDisplayCorrelator.migrateLegacyZoomConfig(displaysZoomConfig, allDisplays);
@@ -338,8 +337,7 @@
         if (!isManagedWindow(win)) return false;
         const d = getDisplayForWindow(win);
         if (!d) return false;
-        if (display.id && d.id) return d.id === display.id;
-        return Boolean(d.windowsDisplayNumber && d.windowsDisplayNumber === display.windowsDisplayNumber);
+        return Boolean(display.id && d.id && d.id === display.id);
       });
       await Promise.all(matchWins.map(async (win) => {
         const tabs = await chrome.tabs.query({ windowId: win.id });

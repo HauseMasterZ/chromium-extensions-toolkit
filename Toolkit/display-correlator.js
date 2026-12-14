@@ -17,33 +17,6 @@
     return String(a.id || '').localeCompare(String(b.id || ''));
   }
 
-  function sortDisplaysByNumber(displays) {
-    if (!Array.isArray(displays)) return [];
-    return [...displays].sort((a, b) => {
-      const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
-      const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
-      if (numA !== numB) return numA - numB;
-      return compareDisplaysSpatially(a, b);
-    });
-  }
-
-  function normalizeDisplayNumbers(displays) {
-    if (!Array.isArray(displays)) return displays;
-    const assignedNumbers = new Set();
-    const sorted = sortDisplaysByNumber(displays);
-    let nextFallbackNum = 1;
-    for (const d of sorted) {
-      if (typeof d.windowsDisplayNumber !== 'number' || d.windowsDisplayNumber <= 0 || assignedNumbers.has(d.windowsDisplayNumber)) {
-        while (assignedNumbers.has(nextFallbackNum)) {
-          nextFallbackNum++;
-        }
-        d.windowsDisplayNumber = nextFallbackNum;
-      }
-      assignedNumbers.add(d.windowsDisplayNumber);
-    }
-    return displays;
-  }
-
   function normalizeDisplayName(name) {
     if (!name || typeof name !== 'string') return '';
     const cleaned = name.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -52,6 +25,7 @@
       cleaned === 'generic pnp monitor' ||
       cleaned === 'generic non-pnp monitor' ||
       cleaned === 'internal display' ||
+      cleaned === 'external display' ||
       cleaned === 'built-in display' ||
       cleaned === 'default monitor' ||
       cleaned === 'pnp-monitor (standard)' ||
@@ -102,17 +76,6 @@
       role: display?.isInternal === true ? 'int' : 'ext',
       normName: normalizeDisplayName(display?.name)
     };
-  }
-
-  function assignDisplayNumbers(displays) {
-    if (!Array.isArray(displays) || displays.length === 0) return displays;
-
-    const ordered = [...displays].sort(compareDisplaysSpatially);
-
-    ordered.forEach((d, idx) => {
-      d.windowsDisplayNumber = idx + 1;
-    });
-    return displays;
   }
 
   function normalizeZoomPercent(val) {
@@ -381,12 +344,9 @@
       }
     }
 
-    // Purge mutable slot keys (#1, #2, ...) and legacy raw d.id key once rewritten under hardware-aware keys
+    // Purge legacy raw d.id key and any legacy #N slot keys once rewritten under hardware-aware keys
     if (identity.legacyIdKey) {
       delete nextCfg[identity.legacyIdKey];
-    }
-    if (typeof display.windowsDisplayNumber === 'number' && display.windowsDisplayNumber > 0) {
-      delete nextCfg[`#${display.windowsDisplayNumber}`];
     }
     for (const k of Object.keys(nextCfg)) {
       if (/^#\d+$/.test(k)) {
@@ -427,9 +387,9 @@
   function haveDisplayAssignmentsChanged(prevDisplays, nextDisplays) {
     if (!Array.isArray(prevDisplays) || !Array.isArray(nextDisplays)) return true;
     if (prevDisplays.length !== nextDisplays.length) return true;
-    const serialize = (list) => sortDisplaysByNumber(list).map(d => {
+    const serialize = (list) => [...list].sort(compareDisplaysSpatially).map(d => {
       const m = getDisplayMetrics(d);
-      return `${d.id || ''}:${d.windowsDisplayNumber || 0}:${d.bounds?.left || 0},${d.bounds?.top || 0},${d.bounds?.width || 0}x${d.bounds?.height || 0}:${m.physW}x${m.physH}:${d.isPrimary ? 1 : 0}:${d.isInternal ? 1 : 0}:${m.normName}`;
+      return `${d.id || ''}:${d.bounds?.left || 0},${d.bounds?.top || 0},${d.bounds?.width || 0}x${d.bounds?.height || 0}:${m.physW}x${m.physH}:${d.isPrimary ? 1 : 0}:${d.isInternal ? 1 : 0}:${m.normName}`;
     }).join('|');
     return serialize(prevDisplays) !== serialize(nextDisplays);
   }
@@ -723,26 +683,20 @@
             width: Math.round(Number(d.bounds.width)),
             height: Math.round(Number(d.bounds.height))
           }
-        : {
-            left: Number(m.left) || 0,
-            top: Number(m.top) || 0,
-            width: Number(m.width) || 0,
-            height: Number(m.height) || 0
-          };
-
-      let resolutionLabel = '';
-      if (bounds.width > 0 && bounds.height > 0) {
-        resolutionLabel = `${bounds.width}\u00D7${bounds.height}`;
-      } else if (m.isInternal) {
-        resolutionLabel = 'Internal Display';
-      } else {
-        resolutionLabel = `#${m.windowsDisplayNumber || (idx + 1)}`;
-      }
+        : null;
 
       const dName = normalizeDisplayName(d?.name) ? d.name.trim() : '';
       const mNameClean = normalizeDisplayName(m.name) ? m.name.trim() : '';
       const nativePri = ('_nativeIsPrimary' in m) ? Boolean(m._nativeIsPrimary) : Boolean(m.isPrimary);
       const nativeInt = ('_nativeIsInternal' in m) ? Boolean(m._nativeIsInternal) : Boolean(m.isInternal);
+      const resolvedInt = Boolean(nativeInt || d?.isInternal);
+
+      let resolutionLabel = '';
+      if (bounds) {
+        resolutionLabel = `${bounds.width}\u00D7${bounds.height}`;
+      } else {
+        resolutionLabel = mNameClean || (resolvedInt ? 'Internal Display' : 'Display');
+      }
 
       return {
         ...m,
@@ -750,7 +704,7 @@
         _nativeIsInternal: nativeInt,
         bounds,
         isPrimary: d ? Boolean(d.isPrimary) : nativePri,
-        isInternal: Boolean(nativeInt || d?.isInternal),
+        isInternal: resolvedInt,
         _displayResolution: resolutionLabel,
         _displayTitleName: mNameClean || dName || ''
       };
@@ -758,9 +712,6 @@
   }
 
   globalThis.CToolkitDisplayCorrelator = {
-    sortDisplaysByNumber,
-    normalizeDisplayNumbers,
-    assignDisplayNumbers,
     getDisplayMetrics,
     getMonitorIdentityKeys,
     resolveDisplayZoom,

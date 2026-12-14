@@ -245,11 +245,9 @@
         }
 
         const displayId = input.getAttribute('data-id');
-        const displayNum = Number(input.getAttribute('data-display-num')) || 0;
         const targetDisplay =
           currentDisplays.find(d => d && displayId && String(d.id || '') === String(displayId)) ||
-          currentDisplays.find(d => d && displayNum > 0 && d.windowsDisplayNumber === displayNum) ||
-          { id: displayId, windowsDisplayNumber: displayNum };
+          { id: displayId };
 
         chrome.storage.local.get({ displaysZoomConfig: {} }, (res) => {
           const nextCfg = correlator.saveDisplayZoomConfig(res.displaysZoomConfig || {}, targetDisplay, currentDisplays, storedVal);
@@ -320,8 +318,8 @@
       }
 
       displaysContainer.innerHTML = '';
-      const sortedDisplays = correlator.sortDisplaysByNumber(correlator.assignDisplayNumbers(displays.map(d => ({ ...d }))));
-      const gridItems = correlator.assignDisplayGridPositions(sortedDisplays);
+      const gridItems = correlator.assignDisplayGridPositions(displays);
+      const sortedDisplays = gridItems.map(item => item.display);
       const currentDisplay = correlator.findDisplayForWindow(activeWindow, sortedDisplays);
 
       const stageWrap = document.createElement('div');
@@ -329,9 +327,8 @@
       const stage = document.createElement('div');
       stage.className = 'display-stage';
 
-      gridItems.forEach((cell, idx) => {
+      gridItems.forEach((cell) => {
         const d = cell.display;
-        const displayNum = (typeof d.windowsDisplayNumber === 'number' && d.windowsDisplayNumber > 0) ? d.windowsDisplayNumber : (idx + 1);
         const resolution = `${d.bounds.width}\u00D7${d.bounds.height}`;
         const resolvedZoom = correlator.resolveDisplayZoom(displaysZoomConfig, d, sortedDisplays);
         const zoomVal = resolvedZoom ? String(resolvedZoom.percent) : 'default';
@@ -363,7 +360,6 @@
         input.type = 'number';
         input.className = 'display-tile-input';
         input.setAttribute('data-id', d.id || '');
-        input.setAttribute('data-display-num', displayNum ? String(displayNum) : '');
         input.placeholder = '100';
         input.value = isDefault ? '' : zoomVal;
         input.min = '-75';
@@ -393,7 +389,7 @@
 
     // Instant initial render from cached storage
     let currentDisplays = Array.isArray(storageRes.cachedDisplays) && storageRes.cachedDisplays.length > 0
-      ? correlator.assignDisplayNumbers(storageRes.cachedDisplays.map(d => ({ ...d })))
+      ? storageRes.cachedDisplays.map(d => ({ ...d }))
       : [];
     let currentZoomConfig = storageRes.displaysZoomConfig || {};
     const isZoomEnabled = Boolean(storageRes.featureDefaultZoom);
@@ -405,7 +401,7 @@
       try {
         const liveDisplays = await chrome.system.display.getInfo();
         if (Array.isArray(liveDisplays) && liveDisplays.length > 0) {
-          const annotated = correlator.assignDisplayNumbers(liveDisplays.map(d => ({ ...d })));
+          const annotated = liveDisplays.map(d => ({ ...d }));
           const migrated = correlator.migrateLegacyZoomConfig(currentZoomConfig, annotated);
           if (migrated.changed) {
             currentZoomConfig = migrated.cfg;

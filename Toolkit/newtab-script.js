@@ -637,24 +637,19 @@ function renderPanelControls(monitors) {
 
     panelControlsEl.style.marginTop = '6px';
 
-    const activeRaw = monitors.filter(m => {
-        if (!m) return false;
-        if (m.isInternal) return true;
-        return (m.width > 0 && m.height > 0) || m.brightness >= 0 || m.contrast >= 0;
-    });
-
     const correlator = globalThis.CToolkitDisplayCorrelator;
+    const rawList = monitors.filter(Boolean);
     let activeMonitors;
     if (correlator && typeof correlator.correlateMonitorsWithDisplays === 'function' && typeof correlator.orderDisplaysForTelemetry === 'function') {
-        const correlated = correlator.correlateMonitorsWithDisplays(activeRaw, telemetrySystemDisplays);
-        activeMonitors = correlator.orderDisplaysForTelemetry(correlated);
+        const correlated = correlator.correlateMonitorsWithDisplays(rawList, telemetrySystemDisplays);
+        const activeCorrelated = correlated.filter(m =>
+            Boolean(m.isInternal || (m.bounds && m.bounds.width > 0 && m.bounds.height > 0) || m.brightness >= 0 || m.contrast >= 0)
+        );
+        activeMonitors = correlator.orderDisplaysForTelemetry(activeCorrelated);
     } else {
-        activeMonitors = [...activeRaw].sort((a, b) => {
-            const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
-            const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
-            if (numA !== numB) return numA - numB;
-            return (a.id || '').localeCompare(b.id || '');
-        });
+        activeMonitors = rawList.filter(m =>
+            Boolean(m.isInternal || m.brightness >= 0 || m.contrast >= 0)
+        );
     }
 
     latestMonitors = activeMonitors;
@@ -752,7 +747,7 @@ function renderPanelControls(monitors) {
 
     for (let mIdx = 0; mIdx < numMonitors; mIdx++) {
         const m = activeMonitors[mIdx];
-        const headerRes = m._displayResolution || ((m.width > 0 && m.height > 0) ? `${m.width}\u00D7${m.height}` : `#${m.windowsDisplayNumber || (mIdx + 1)}`);
+        const headerRes = m._displayResolution || m._displayTitleName || m.name || (m.isInternal ? 'Internal Display' : 'Display');
         const headerTitle = [
             m._displayTitleName || m.name || null,
             headerRes,

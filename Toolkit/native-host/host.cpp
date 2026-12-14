@@ -1779,7 +1779,6 @@ struct DisplayDeviceItem {
     std::string pnpId;
     std::string gdiDevice;
     std::string name;
-    int windowsDisplayNumber = 1;
     int left = 0;
     int top = 0;
     int width = 0;
@@ -1808,7 +1807,6 @@ struct BoundPhysicalMonitor {
     std::string gdiDevice;
     std::string pnpId;
     std::string name;
-    int windowsDisplayNumber = 1;
     int left = 0;
     int top = 0;
     int width = 0;
@@ -1876,17 +1874,6 @@ int internalContrast = 50;
 int internalGainR = 50;
 int internalGainG = 50;
 int internalGainB = 50;
-
-int ExtractGdiNumber(const std::string& dev) {
-    if (dev.empty()) return 999;
-    std::string lower = ToLowerAscii(dev);
-    size_t idx = lower.find("display");
-    if (idx != std::string::npos) {
-        int val = std::atoi(dev.c_str() + idx + 7);
-        if (val > 0) return val;
-    }
-    return 999;
-}
 
 void DestroyMonitorSets(const std::vector<std::shared_ptr<std::vector<PHYSICAL_MONITOR>>>& sets) {
     std::vector<std::vector<PHYSICAL_MONITOR>*> destroyed;
@@ -2111,7 +2098,8 @@ DWORD QueryLcdBrightness(uint8_t& level) {
 }
 
 bool ApplyInternalCalibrationRamp(const std::string& gdiDeviceName, int contrastVal, int rGain, int gGain, int bGain, int softwareBrightVal = 100) {
-    std::wstring devW = gdiDeviceName.empty() ? L"\\\\.\\DISPLAY1" : Utf8ToWide(gdiDeviceName);
+    if (gdiDeviceName.empty()) return false;
+    std::wstring devW = Utf8ToWide(gdiDeviceName);
     HDC hdc = CreateDCW(L"DISPLAY", devW.c_str(), nullptr, nullptr);
     if (!hdc) hdc = CreateDCW(devW.c_str(), nullptr, nullptr, nullptr);
     if (!hdc) return false;
@@ -2174,7 +2162,7 @@ void SetInternalDisplayCalibration(int contrast, int r, int g, int b) {
             targetGdi = firstInternalGdi;
         }
     }
-    if (targetGdi.empty()) targetGdi = "\\\\.\\DISPLAY1";
+    if (targetGdi.empty()) return;
     ApplyInternalCalibrationRamp(targetGdi, cVal, rVal, gVal, bVal, 100);
 }
 
@@ -2329,29 +2317,19 @@ void BindPhysicalMonitors(bool signalWake = false) {
         int height;
         bool isPrimary;
     };
-    struct EnumState {
-        std::vector<RawEnumEntry> items;
-        std::vector<std::string> activeGdiDevices;
-    } enumState;
+    std::vector<RawEnumEntry> enumItems;
 
     auto enumProc = [](HMONITOR hMonitor, HDC, LPRECT, LPARAM data) -> BOOL {
-        auto* st = reinterpret_cast<EnumState*>(data);
+        auto* items = reinterpret_cast<std::vector<RawEnumEntry>*>(data);
         std::string gdiDev;
         int left = 0, top = 0, w = 0, h = 0;
         bool isPrimary = false;
         std::string pnpId = GetMonitorGeometryAndPnpId(hMonitor, gdiDev, left, top, w, h, isPrimary);
-        st->items.push_back({ hMonitor, gdiDev, pnpId, left, top, w, h, isPrimary });
-        if (!gdiDev.empty() && std::find(st->activeGdiDevices.begin(), st->activeGdiDevices.end(), gdiDev) == st->activeGdiDevices.end()) {
-            st->activeGdiDevices.push_back(gdiDev);
-        }
+        items->push_back({ hMonitor, gdiDev, pnpId, left, top, w, h, isPrimary });
         return TRUE;
     };
 
-    EnumDisplayMonitors(nullptr, nullptr, enumProc, reinterpret_cast<LPARAM>(&enumState));
-    std::sort(enumState.activeGdiDevices.begin(), enumState.activeGdiDevices.end(),
-        [](const std::string& a, const std::string& b) {
-            return ExtractGdiNumber(a) < ExtractGdiNumber(b);
-        });
+    EnumDisplayMonitors(nullptr, nullptr, enumProc, reinterpret_cast<LPARAM>(&enumItems));
 
     std::unordered_set<std::string> ccdInternalGdi;
     std::unordered_set<std::string> ccdInternalPnp;
@@ -2389,7 +2367,7 @@ void BindPhysicalMonitors(bool signalWake = false) {
     };
 
     auto makeBound = [&](std::string id, HANDLE hPhys, std::shared_ptr<std::vector<PHYSICAL_MONITOR>> monSet,
-                         std::string gdiDev, std::string pnp, std::string name, int winNum,
+                         std::string gdiDev, std::string pnp, std::string name,
                          int left, int top, int width, int height, bool isPrimary, bool isInternal, int initBright) {
         BoundPhysicalMonitor b;
         b.id = std::move(id);
@@ -2398,7 +2376,6 @@ void BindPhysicalMonitors(bool signalWake = false) {
         b.gdiDevice = std::move(gdiDev);
         b.pnpId = std::move(pnp);
         b.name = std::move(name);
-        b.windowsDisplayNumber = winNum;
         b.left = left;
         b.top = top;
         b.width = width;
@@ -2410,12 +2387,8 @@ void BindPhysicalMonitors(bool signalWake = false) {
     };
 
     try {
-        for (size_t mIdx = 0; mIdx < enumState.items.size(); mIdx++) {
-            const auto& raw = enumState.items[mIdx];
-            auto itGdi = std::find(enumState.activeGdiDevices.begin(), enumState.activeGdiDevices.end(), raw.gdiDev);
-            int winNum = (!raw.gdiDev.empty() && itGdi != enumState.activeGdiDevices.end())
-                ? (int)(itGdi - enumState.activeGdiDevices.begin()) + 1
-                : (ddcIndex + 1);
+        for (size_t mIdx = 0; mIdx < enumItems.size(); mIdx++) {
+            const auto& raw = enumItems[mIdx];
 
             bool isInternalMatch = false;
             if (hasCcd) {
@@ -2425,9 +2398,7 @@ void BindPhysicalMonitors(bool signalWake = false) {
                     (!lowerGdi.empty() && ccdInternalGdi.count(lowerGdi) > 0) ||
                     (!lowerPnp.empty() && ccdInternalPnp.count(lowerPnp) > 0);
             } else {
-                isInternalMatch =
-                    (!savedInternalPnpSnap.empty() && EqualsCaseInsensitive(savedInternalPnpSnap, raw.pnpId)) ||
-                    (!raw.gdiDev.empty() && ContainsCaseInsensitive(raw.gdiDev, "DISPLAY1"));
+                isInternalMatch = (!savedInternalPnpSnap.empty() && EqualsCaseInsensitive(savedInternalPnpSnap, raw.pnpId));
             }
 
             uint8_t curLcd = 50;
@@ -2440,7 +2411,7 @@ void BindPhysicalMonitors(bool signalWake = false) {
                 std::string canonicalId = !raw.pnpId.empty() ? raw.pnpId : (!raw.gdiDev.empty() ? raw.gdiDev : "internal");
                 boundList.push_back(makeBound(
                     std::move(canonicalId), nullptr, nullptr, raw.gdiDev, raw.pnpId,
-                    resolveFriendlyName(raw.pnpId, "Internal Display"), winNum,
+                    resolveFriendlyName(raw.pnpId, "Internal Display"),
                     raw.left, raw.top, raw.width, raw.height, raw.isPrimary, true, (int)curLcd));
                 ddcIndex++;
                 continue;
@@ -2455,7 +2426,7 @@ void BindPhysicalMonitors(bool signalWake = false) {
                         std::string canonicalId = !raw.pnpId.empty() ? raw.pnpId : (!raw.gdiDev.empty() ? raw.gdiDev : ("mon_" + std::to_string(ddcIndex)));
                         BoundPhysicalMonitor b = makeBound(
                             canonicalId, (*physSet)[i].hPhysicalMonitor, physSet, raw.gdiDev, raw.pnpId,
-                            resolveFriendlyName(raw.pnpId, "Monitor " + std::to_string(winNum)), winNum,
+                            resolveFriendlyName(raw.pnpId, "External Display"),
                             raw.left, raw.top, raw.width, raw.height, raw.isPrimary, false, -1);
                         std::string presetCacheKey = ToLowerAscii(!b.pnpId.empty() ? b.pnpId : b.id);
                         if (!presetCacheKey.empty()) {
@@ -2475,23 +2446,25 @@ void BindPhysicalMonitors(bool signalWake = false) {
         for (const auto& b : boundList) {
             if (b.isInternal) { hasInternalBound = true; break; }
         }
-        const bool shouldSynthesizeInternal = !hasInternalBound && (!hasCcd || !ccdInternalGdi.empty() || !ccdInternalPnp.empty());
+        const bool shouldSynthesizeInternal = !hasInternalBound && (!ccdInternalGdi.empty() || !ccdInternalPnp.empty() || (!hasCcd && !savedInternalPnpSnap.empty()));
         if (shouldSynthesizeInternal) {
             uint8_t curLcd = 50;
             if (QueryLcdBrightness(curLcd) == 0) {
                 std::string intPnp = !savedInternalPnpSnap.empty() ? savedInternalPnpSnap : "Internal_Panel";
-                std::string intGdi = !ccdFirstInternalGdi.empty()
-                    ? ccdFirstInternalGdi
-                    : ((!enumState.activeGdiDevices.empty() && ContainsCaseInsensitive(enumState.activeGdiDevices[0], "DISPLAY1"))
-                        ? enumState.activeGdiDevices[0] : "\\\\.\\DISPLAY1");
-                auto itInt = std::find(enumState.activeGdiDevices.begin(), enumState.activeGdiDevices.end(), intGdi);
-                int winNum = (itInt != enumState.activeGdiDevices.end()) ? (int)(itInt - enumState.activeGdiDevices.begin()) + 1 : 1;
+                std::string intGdi = ccdFirstInternalGdi;
+                if (intGdi.empty()) {
+                    for (const auto& raw : enumItems) {
+                        if (raw.isPrimary && !raw.gdiDev.empty()) {
+                            intGdi = raw.gdiDev;
+                            break;
+                        }
+                    }
+                }
                 int intLeft = 0, intTop = 0;
-                int intWidth = GetSystemMetrics(0);
-                int intHeight = GetSystemMetrics(1);
+                int intWidth = 0, intHeight = 0;
                 bool intPrimary = false;
-                for (const auto& raw : enumState.items) {
-                    if (raw.gdiDev == intGdi) {
+                for (const auto& raw : enumItems) {
+                    if (!intGdi.empty() && raw.gdiDev == intGdi) {
                         intLeft = raw.left;
                         intTop = raw.top;
                         intWidth = raw.width;
@@ -2502,15 +2475,10 @@ void BindPhysicalMonitors(bool signalWake = false) {
                 }
                 boundList.push_back(makeBound(
                     intPnp, nullptr, nullptr, std::move(intGdi), intPnp,
-                    resolveFriendlyName(savedInternalPnpSnap, "Internal Display"), winNum,
+                    resolveFriendlyName(savedInternalPnpSnap, "Internal Display"),
                     intLeft, intTop, intWidth, intHeight, intPrimary, true, (int)curLcd));
             }
         }
-
-        std::sort(boundList.begin(), boundList.end(),
-            [](const BoundPhysicalMonitor& a, const BoundPhysicalMonitor& b) {
-                return a.windowsDisplayNumber < b.windowsDisplayNumber;
-            });
 
         std::vector<DisplayDeviceItem> initialDevList;
         initialDevList.reserve(boundList.size());
@@ -2521,7 +2489,6 @@ void BindPhysicalMonitors(bool signalWake = false) {
             item.pnpId = b.pnpId;
             item.gdiDevice = b.gdiDevice;
             item.name = b.name;
-            item.windowsDisplayNumber = b.windowsDisplayNumber;
             item.left = b.left;
             item.top = b.top;
             item.width = b.width;
@@ -2563,7 +2530,7 @@ void BindPhysicalMonitors(bool signalWake = false) {
                     item.dcr = prev.dcr;
                     item.vcpMask = prev.vcpMask;
                     item.colorPresets = prev.colorPresets;
-                    if (item.name.rfind("Monitor ", 0) == 0 && !prev.name.empty()) {
+                    if (item.name == "External Display" && !prev.name.empty()) {
                         item.name = prev.name;
                     }
                 }
@@ -3619,7 +3586,6 @@ std::string BuildTelemetryJson(
             sb += "\"pnpId\":"; AppendEscapedJson(sb, m.pnpId); sb.push_back(',');
             sb += "\"gdiDevice\":"; AppendEscapedJson(sb, m.gdiDevice); sb.push_back(',');
             sb += "\"name\":"; AppendEscapedJson(sb, m.name); sb.push_back(',');
-            sb += "\"windowsDisplayNumber\":"; AppendInt(sb, m.windowsDisplayNumber); sb.push_back(',');
             sb += "\"left\":"; AppendInt(sb, m.left); sb.push_back(',');
             sb += "\"top\":"; AppendInt(sb, m.top); sb.push_back(',');
             sb += "\"width\":"; AppendInt(sb, m.width); sb.push_back(',');
