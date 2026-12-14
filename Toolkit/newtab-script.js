@@ -635,7 +635,7 @@ function renderPanelControls(monitors) {
         return;
     }
 
-    panelControlsEl.style.marginTop = '0';
+    panelControlsEl.style.marginTop = '6px';
 
     const activeRaw = monitors.filter(m => {
         if (!m) return false;
@@ -748,7 +748,7 @@ function renderPanelControls(monitors) {
     const monitorColWidth = 250;
     const tableWidth = numMonitors * monitorColWidth;
 
-    let html = `<div class="panel-controls-grid" style="display: flex; justify-content: center; align-items: flex-start; width: ${tableWidth}px; margin: 0 auto; border-top: 1px solid rgba(255, 255, 255, 0.12); font-size: 13px; line-height: 1.35; color: #ccc; text-align: left; font-variant-numeric: tabular-nums; white-space: nowrap;">`;
+    let html = `<div class="panel-controls-grid" style="display: flex; justify-content: center; align-items: flex-start; width: ${tableWidth}px; margin: 0 auto; padding-top: 6px; border-top: 1px solid rgba(255, 255, 255, 0.12); font-size: 13px; line-height: 1.35; color: #ccc; text-align: left; font-variant-numeric: tabular-nums; white-space: nowrap;">`;
 
     for (let mIdx = 0; mIdx < numMonitors; mIdx++) {
         const m = activeMonitors[mIdx];
