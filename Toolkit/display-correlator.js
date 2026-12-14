@@ -54,7 +54,8 @@
       cleaned === 'internal display' ||
       cleaned === 'built-in display' ||
       cleaned === 'default monitor' ||
-      cleaned === 'pnp-monitor (standard)'
+      cleaned === 'pnp-monitor (standard)' ||
+      /^monitor\s+\d+$/.test(cleaned)
     ) {
       return '';
     }
@@ -499,10 +500,27 @@
       };
     });
 
-    // 1. Group into rows (top-to-bottom); stacked monitors separate into distinct rows
-    const byTop = [...items].sort((a, b) => (a.top - b.top) || (a.midY - b.midY) || (a.left - b.left));
+    // 1. Group into horizontal rows seeded by strongest horizontal-peer affinity; stacked monitors separate into distinct rows
+    for (const it of items) {
+      let peerOverlap = 0;
+      for (const o of items) {
+        if (o === it) continue;
+        const oy = intervalOverlap(it.top, it.bottom, o.top, o.bottom);
+        if (oy <= 0) continue;
+        const ox = intervalOverlap(it.left, it.right, o.left, o.right);
+        if (ox < oy) peerOverlap += oy;
+      }
+      it.peerOverlap = peerOverlap;
+    }
+
+    const byAffinity = [...items].sort((a, b) =>
+      (b.peerOverlap - a.peerOverlap) ||
+      ((b.bottom - b.top) - (a.bottom - a.top)) ||
+      (a.top - b.top) ||
+      (a.left - b.left)
+    );
     const rowBands = [];
-    for (const it of byTop) {
+    for (const it of byAffinity) {
       let bestBand = null;
       let bestOverlapY = 0;
       for (const band of rowBands) {
@@ -532,15 +550,26 @@
       for (const m of band.members) m.row = rIdx;
     });
 
-    // 2. Assign discrete columns anchored by the widest row so vertical companions align beneath/above their mate
-    const anchorBand = rowBands.reduce((best, b) => (b.members.length > best.members.length ? b : best), rowBands[0]);
+    // 2. Assign discrete columns anchored by the widest row (tie-break: primary, then closest to y=0)
+    const selectAnchorBand = (bands) => bands.reduce((best, b) => {
+      if (b.members.length !== best.members.length) {
+        return b.members.length > best.members.length ? b : best;
+      }
+      const bPri = b.members.some(m => m.display?.isPrimary === true);
+      const bestPri = best.members.some(m => m.display?.isPrimary === true);
+      if (bPri !== bestPri) return bPri ? b : best;
+      return Math.abs(b.minTop) < Math.abs(best.minTop) ? b : best;
+    }, bands[0]);
+
+    const anchorBand = selectAnchorBand(rowBands);
     const colBands = anchorBand.members.map(m => ({
       minLeft: m.left,
       maxRight: m.right,
       members: [m]
     }));
 
-    const remaining = items.filter(it => it.row !== anchorBand.members[0].row)
+    const anchorRowIdx = anchorBand.members[0].row;
+    const remaining = items.filter(it => it.row !== anchorRowIdx)
       .sort((a, b) => (a.left - b.left) || (a.top - b.top));
 
     for (const it of remaining) {
@@ -573,7 +602,159 @@
       for (const m of band.members) m.col = cIdx;
     });
 
+    for (const it of items) {
+      it.isAnchorRow = (it.row === anchorRowIdx);
+    }
+
     return items.sort((a, b) => (a.row - b.row) || (a.col - b.col));
+  }
+
+  /** Order displays physically left-to-right across the horizontal row, queuing vertically arranged displays at the end. */
+  function orderDisplaysForTelemetry(displays) {
+    if (!Array.isArray(displays) || displays.length === 0) return [];
+    const gridItems = assignDisplayGridPositions(displays);
+    if (gridItems.length === 0) return [...displays];
+
+    const horizontal = gridItems
+      .filter(it => it.isAnchorRow)
+      .sort((a, b) => (a.col - b.col) || (a.left - b.left) || (a.top - b.top));
+    const vertical = gridItems
+      .filter(it => !it.isAnchorRow)
+      .sort((a, b) => (a.row - b.row) || (a.col - b.col) || (a.left - b.left) || (a.top - b.top));
+
+    const seen = new Set(gridItems.map(it => it.display));
+    const tail = displays.filter(d => !seen.has(d));
+    return [...horizontal.map(it => it.display), ...vertical.map(it => it.display), ...tail];
+  }
+
+  /** Correlate native telemetry monitors with chrome.system.display entries for shared placement and resolution. */
+  function correlateMonitorsWithDisplays(nativeMonitors, systemDisplays) {
+    if (!Array.isArray(nativeMonitors) || nativeMonitors.length === 0) return [];
+    const sysList = Array.isArray(systemDisplays) ? systemDisplays.filter(Boolean) : [];
+    const sysMetrics = sysList.map(d => getDisplayMetrics(d));
+
+    const validNative = nativeMonitors.filter(m => m && Number(m.width) > 0 && Number(m.height) > 0);
+    const validSys = sysList.filter(d => d?.bounds && Number(d.bounds.width) > 0 && Number(d.bounds.height) > 0);
+
+    let natMinX = 0, natMinY = 0, natSpanX = 1, natSpanY = 1;
+    if (validNative.length > 0) {
+      natMinX = Math.min(...validNative.map(m => Number(m.left) || 0));
+      natMinY = Math.min(...validNative.map(m => Number(m.top) || 0));
+      const natMaxX = Math.max(...validNative.map(m => (Number(m.left) || 0) + Number(m.width)));
+      const natMaxY = Math.max(...validNative.map(m => (Number(m.top) || 0) + Number(m.height)));
+      natSpanX = Math.max(1, natMaxX - natMinX);
+      natSpanY = Math.max(1, natMaxY - natMinY);
+    }
+
+    let sysMinX = 0, sysMinY = 0, sysSpanX = 1, sysSpanY = 1;
+    if (validSys.length > 0) {
+      sysMinX = Math.min(...validSys.map(d => Number(d.bounds.left) || 0));
+      sysMinY = Math.min(...validSys.map(d => Number(d.bounds.top) || 0));
+      const sysMaxX = Math.max(...validSys.map(d => (Number(d.bounds.left) || 0) + Number(d.bounds.width)));
+      const sysMaxY = Math.max(...validSys.map(d => (Number(d.bounds.top) || 0) + Number(d.bounds.height)));
+      sysSpanX = Math.max(1, sysMaxX - sysMinX);
+      sysSpanY = Math.max(1, sysMaxY - sysMinY);
+    }
+
+    const candidates = [];
+    for (let nIdx = 0; nIdx < nativeMonitors.length; nIdx++) {
+      const m = nativeMonitors[nIdx];
+      if (!m) continue;
+      const mInt = ('_nativeIsInternal' in m) ? (m._nativeIsInternal === true) : (m.isInternal === true);
+      const mPri = ('_nativeIsPrimary' in m) ? (m._nativeIsPrimary === true) : (m.isPrimary === true);
+      const mW = Number(m.width) || 0;
+      const mH = Number(m.height) || 0;
+      const mL = Number(m.left) || 0;
+      const mT = Number(m.top) || 0;
+      const mName = normalizeDisplayName(m.name);
+
+      for (let sIdx = 0; sIdx < sysList.length; sIdx++) {
+        const d = sysList[sIdx];
+        const dm = sysMetrics[sIdx];
+        let score = (mInt === (d.isInternal === true)) ? 1000 : -1000;
+        score += (mPri === (d.isPrimary === true)) ? 400 : -400;
+
+        if (mW > 0 && mH > 0 && dm.boundsW > 0 && dm.boundsH > 0) {
+          const bL = Number(d.bounds.left) || 0;
+          const bT = Number(d.bounds.top) || 0;
+          if (mL === bL && mT === bT && mW === dm.boundsW && mH === dm.boundsH) {
+            score += 800;
+          } else {
+            if (dimsClose(mW, mH, dm.boundsW, dm.boundsH, dm.scaleTol)) score += 350;
+            if (dimsClose(mW, mH, dm.physW, dm.physH, dm.scaleTol)) score += 300;
+          }
+          const mCx = (mL + mW / 2 - natMinX) / natSpanX;
+          const mCy = (mT + mH / 2 - natMinY) / natSpanY;
+          const dCx = (bL + dm.boundsW / 2 - sysMinX) / sysSpanX;
+          const dCy = (bT + dm.boundsH / 2 - sysMinY) / sysSpanY;
+          score -= Math.hypot(mCx - dCx, mCy - dCy) * 200;
+        }
+
+        if (mName && dm.normName) {
+          if (mName === dm.normName) score += 350;
+          else if (dm.normName.includes(mName) || mName.includes(dm.normName)) score += 250;
+        }
+
+        candidates.push({ nIdx, sIdx, score });
+      }
+    }
+
+    candidates.sort((a, b) => (b.score - a.score) || (a.nIdx - b.nIdx) || (a.sIdx - b.sIdx));
+    const matchedSysByNative = new Array(nativeMonitors.length).fill(null);
+    const usedNative = new Set();
+    const usedSys = new Set();
+
+    for (const c of candidates) {
+      if (c.score < 0) continue;
+      if (usedNative.has(c.nIdx) || usedSys.has(c.sIdx)) continue;
+      usedNative.add(c.nIdx);
+      usedSys.add(c.sIdx);
+      matchedSysByNative[c.nIdx] = sysList[c.sIdx];
+    }
+
+    return nativeMonitors.map((m, idx) => {
+      if (!m) return m;
+      const d = matchedSysByNative[idx];
+      const hasSysBounds = Boolean(d?.bounds && Number(d.bounds.width) > 0 && Number(d.bounds.height) > 0);
+      const bounds = hasSysBounds
+        ? {
+            left: Number(d.bounds.left) || 0,
+            top: Number(d.bounds.top) || 0,
+            width: Math.round(Number(d.bounds.width)),
+            height: Math.round(Number(d.bounds.height))
+          }
+        : {
+            left: Number(m.left) || 0,
+            top: Number(m.top) || 0,
+            width: Number(m.width) || 0,
+            height: Number(m.height) || 0
+          };
+
+      let resolutionLabel = '';
+      if (bounds.width > 0 && bounds.height > 0) {
+        resolutionLabel = `${bounds.width}\u00D7${bounds.height}`;
+      } else if (m.isInternal) {
+        resolutionLabel = 'Internal Display';
+      } else {
+        resolutionLabel = `#${m.windowsDisplayNumber || (idx + 1)}`;
+      }
+
+      const dName = normalizeDisplayName(d?.name) ? d.name.trim() : '';
+      const mNameClean = normalizeDisplayName(m.name) ? m.name.trim() : '';
+      const nativePri = ('_nativeIsPrimary' in m) ? Boolean(m._nativeIsPrimary) : Boolean(m.isPrimary);
+      const nativeInt = ('_nativeIsInternal' in m) ? Boolean(m._nativeIsInternal) : Boolean(m.isInternal);
+
+      return {
+        ...m,
+        _nativeIsPrimary: nativePri,
+        _nativeIsInternal: nativeInt,
+        bounds,
+        isPrimary: d ? Boolean(d.isPrimary) : nativePri,
+        isInternal: Boolean(nativeInt || d?.isInternal),
+        _displayResolution: resolutionLabel,
+        _displayTitleName: mNameClean || dName || ''
+      };
+    });
   }
 
   globalThis.CToolkitDisplayCorrelator = {
@@ -587,6 +768,8 @@
     migrateLegacyZoomConfig,
     haveDisplayAssignmentsChanged,
     findDisplayForWindow,
-    assignDisplayGridPositions
+    assignDisplayGridPositions,
+    orderDisplaysForTelemetry,
+    correlateMonitorsWithDisplays
   };
 })();

@@ -613,6 +613,14 @@ function syncRgbGainVisibility(container) {
     }
 }
 
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
 function renderPanelControls(monitors) {
     if (!panelControlsEl || !Array.isArray(monitors) || monitors.length === 0) {
         if (panelControlsEl && Array.isArray(monitors) && monitors.length === 0) {
@@ -629,24 +637,30 @@ function renderPanelControls(monitors) {
 
     panelControlsEl.style.marginTop = '0';
 
-    // Sort monitors strictly by authoritative windowsDisplayNumber ascending (1, 2, 3...)
-    const sortedMonitors = [...monitors].sort((a, b) => {
-        const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
-        const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
-        if (numA !== numB) return numA - numB;
-        return (a.id || '').localeCompare(b.id || '');
-    });
-
-    latestMonitors = sortedMonitors;
-
-    const activeMonitors = sortedMonitors.filter(m => {
+    const activeRaw = monitors.filter(m => {
         if (!m) return false;
         if (m.isInternal) return true;
         return (m.width > 0 && m.height > 0) || m.brightness >= 0 || m.contrast >= 0;
     });
 
-    // Topology signature includes monitor IDs and support state of displayed controls so hardware changes re-mount cleanly
-    const topologySignature = activeMonitors.map(m => {
+    const correlator = globalThis.CToolkitDisplayCorrelator;
+    let activeMonitors;
+    if (correlator && typeof correlator.correlateMonitorsWithDisplays === 'function' && typeof correlator.orderDisplaysForTelemetry === 'function') {
+        const correlated = correlator.correlateMonitorsWithDisplays(activeRaw, telemetrySystemDisplays);
+        activeMonitors = correlator.orderDisplaysForTelemetry(correlated);
+    } else {
+        activeMonitors = [...activeRaw].sort((a, b) => {
+            const numA = (typeof a.windowsDisplayNumber === 'number' && a.windowsDisplayNumber > 0) ? a.windowsDisplayNumber : 999;
+            const numB = (typeof b.windowsDisplayNumber === 'number' && b.windowsDisplayNumber > 0) ? b.windowsDisplayNumber : 999;
+            if (numA !== numB) return numA - numB;
+            return (a.id || '').localeCompare(b.id || '');
+        });
+    }
+
+    latestMonitors = activeMonitors;
+
+    // Topology signature includes monitor IDs, physical order, resolution, and feature support so rearrangements re-mount cleanly
+    const topologySignature = activeMonitors.map((m, idx) => {
         const br = (typeof m.brightness === 'number' && m.brightness >= 0);
         const ct = (typeof m.contrast === 'number' && m.contrast >= 0);
         const od = (typeof m.overdrive === 'number' && m.overdrive >= 0);
@@ -657,7 +671,7 @@ function renderPanelControls(monitors) {
         const inp = (typeof m.inputSource === 'number' && m.inputSource >= 0);
         const cp = (typeof m.colorPreset === 'number' && m.colorPreset >= 0);
         const cpOpts = (getSupportedColorPresetsForMonitor(m) || []).join(',');
-        return `${m.id}#${m.windowsDisplayNumber || 0}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:fsRo=${fsRo}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
+        return `${m.id}@${idx}:${m._displayResolution || ''}:br=${br}:ct=${ct}:od=${od}:str=${str}:fs=${fs}:fsRo=${fsRo}:dcr=${dcr}:inp=${inp}:cp=${cp}:cpOpts=${cpOpts}`;
     }).join('|');
     const existingGrid = panelControlsEl.querySelector('.panel-controls-grid');
 
@@ -736,15 +750,15 @@ function renderPanelControls(monitors) {
 
     let html = `<div class="panel-controls-grid" style="display: flex; justify-content: center; align-items: flex-start; width: ${tableWidth}px; margin: 0 auto; border-top: 1px solid rgba(255, 255, 255, 0.12); font-size: 13px; line-height: 1.35; color: #ccc; text-align: left; font-variant-numeric: tabular-nums; white-space: nowrap;">`;
 
-    const seenNewtabNums = new Set();
     for (let mIdx = 0; mIdx < numMonitors; mIdx++) {
         const m = activeMonitors[mIdx];
-        let displayNum = m.windowsDisplayNumber || (mIdx + 1);
-        if (seenNewtabNums.has(displayNum)) {
-            displayNum = mIdx + 1;
-            while (seenNewtabNums.has(displayNum)) displayNum++;
-        }
-        seenNewtabNums.add(displayNum);
+        const headerRes = m._displayResolution || ((m.width > 0 && m.height > 0) ? `${m.width}\u00D7${m.height}` : `#${m.windowsDisplayNumber || (mIdx + 1)}`);
+        const headerTitle = [
+            m._displayTitleName || m.name || null,
+            headerRes,
+            m.isInternal ? 'Internal panel' : null,
+            m.isPrimary ? 'Main display' : null
+        ].filter(Boolean).join(' - ');
 
         const rawFeats = getFeaturesForMonitor(m);
         const feats = rawFeats.filter(f => {
@@ -765,7 +779,7 @@ function renderPanelControls(monitors) {
         });
 
         html += `<div class="panel-column" style="width: ${monitorColWidth}px; flex: 0 0 ${monitorColWidth}px; align-self: flex-start; height: fit-content; box-sizing: border-box;">`;
-        html += `<div title="${m.name || ''}" style="padding: 2px 14px 3px 14px; font-weight: normal; color: #fff; overflow: hidden; text-overflow: ellipsis;">#${displayNum}</div>`;
+        html += `<div title="${escapeHtml(headerTitle)}" style="padding: 2px 14px 3px 14px; font-weight: normal; color: #fff; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(headerRes)}</div>`;
 
         for (const f of feats) {
             let val = m[f.key];
@@ -1007,9 +1021,66 @@ let telemetryCells = null;
 let isStatsSynchronized = false;
 let hasMonitorProbeCompleted = false;
 let isPeripheralInitialSynced = false;
+let isSystemDisplaySynced = false;
+let telemetrySystemDisplays = [];
+let systemDisplaySyncGeneration = 0;
+let isDisplayChangeListenerBound = false;
 let showTelemetryLoadingState = false;
 let peripheralSyncGeneration = 0;
 let activeMouseQueryPromise = null;
+
+function ensureTelemetryDisplayChangeListener() {
+    if (isDisplayChangeListenerBound || !chrome?.system?.display?.onDisplayChanged) return;
+    isDisplayChangeListenerBound = true;
+    chrome.system.display.onDisplayChanged.addListener(() => {
+        if (infoState === 3 && !document.hidden) {
+            refreshTelemetrySystemDisplays();
+        }
+    });
+}
+
+function refreshTelemetrySystemDisplays() {
+    ensureTelemetryDisplayChangeListener();
+    const syncGen = ++systemDisplaySyncGeneration;
+    const finalizeDisplays = (displays) => {
+        if (infoState !== 3 || systemDisplaySyncGeneration !== syncGen) return;
+        telemetrySystemDisplays = Array.isArray(displays) ? displays : [];
+        isSystemDisplaySynced = true;
+        if (!isStatsSynchronized) {
+            checkAndSynchronizeStatsDisplay();
+        } else if (Array.isArray(latestMonitors) && latestMonitors.length > 0) {
+            renderPanelControls(latestMonitors);
+        }
+    };
+
+    const cachedFallback = () => {
+        try {
+            chrome.storage?.local?.get({ cachedDisplays: [] }, (res) => {
+                if (!chrome.runtime.lastError && Array.isArray(res?.cachedDisplays) && res.cachedDisplays.length > 0) {
+                    finalizeDisplays(res.cachedDisplays);
+                } else {
+                    finalizeDisplays([]);
+                }
+            });
+        } catch {
+            finalizeDisplays([]);
+        }
+    };
+
+    if (chrome?.system?.display?.getInfo) {
+        try {
+            chrome.system.display.getInfo((displays) => {
+                if (chrome.runtime.lastError || !Array.isArray(displays) || displays.length === 0) {
+                    cachedFallback();
+                    return;
+                }
+                finalizeDisplays(displays);
+            });
+            return;
+        } catch {}
+    }
+    cachedFallback();
+}
 
 function startPeripheralsInitialSync() {
     isPeripheralInitialSynced = false;
@@ -1126,8 +1197,9 @@ function checkAndSynchronizeStatsDisplay() {
     const isHwReady = Boolean(latestTelemetry && latestTelemetry.cpuLoad !== undefined && latestTelemetry.cpuClock !== undefined);
     const isPanelReady = Boolean(hasMonitorProbeCompleted && !latestTelemetry?.isProbing && waitingForProbeId === 0);
     const isPeripheralReady = isPeripheralInitialSynced;
+    const isDisplayReady = isSystemDisplaySynced;
 
-    if (!isHwReady || !isPanelReady || !isPeripheralReady) {
+    if (!isHwReady || !isPanelReady || !isPeripheralReady || !isDisplayReady) {
         if (showTelemetryLoadingState && hardwareEl && !hardwareEl.querySelector('table')) {
             hardwareEl.textContent = 'Loading data...';
             hardwareEl.style.display = 'block';
@@ -1347,6 +1419,9 @@ function startTelemetryStream() {
             isStatsSynchronized = false;
             hasMonitorProbeCompleted = false;
             isPeripheralInitialSynced = false;
+            isSystemDisplaySynced = false;
+            telemetrySystemDisplays = [];
+            systemDisplaySyncGeneration++;
             showTelemetryLoadingState = false;
             peripheralSyncGeneration++;
             latestTelemetry = null;
@@ -1381,6 +1456,9 @@ function startTelemetryStream() {
     if (shouldInitialSyncPeripherals) {
         startPeripheralsInitialSync();
     }
+    if (shouldInitialSyncPeripherals || !isSystemDisplaySynced) {
+        refreshTelemetrySystemDisplays();
+    }
 }
 
 function stopTelemetryStream() {
@@ -1403,6 +1481,9 @@ function stopTelemetryStream() {
     isStatsSynchronized = false;
     hasMonitorProbeCompleted = false;
     isPeripheralInitialSynced = false;
+    isSystemDisplaySynced = false;
+    telemetrySystemDisplays = [];
+    systemDisplaySyncGeneration++;
     showTelemetryLoadingState = false;
     peripheralSyncGeneration++;
     waitingForProbeId = 0;
@@ -1464,6 +1545,9 @@ function setInfoState(state) {
         isStatsSynchronized = false;
         hasMonitorProbeCompleted = false;
         isPeripheralInitialSynced = false;
+        isSystemDisplaySynced = false;
+        telemetrySystemDisplays = [];
+        systemDisplaySyncGeneration++;
         showTelemetryLoadingState = false;
         latestTelemetry = null;
         latestMonitors = [];
@@ -1483,6 +1567,7 @@ function setInfoState(state) {
             startTelemetryStream();
         } else {
             startPeripheralsInitialSync();
+            refreshTelemetrySystemDisplays();
             try {
                 telemetryPort.postMessage({ action: 'wake' });
             } catch (e) {
@@ -1617,6 +1702,7 @@ document.addEventListener('visibilitychange', () => {
             if (!telemetryPort) {
                 startTelemetryStream();
             } else {
+                refreshTelemetrySystemDisplays();
                 try {
                     telemetryPort.postMessage({ action: 'wake' });
                 } catch (e) {
