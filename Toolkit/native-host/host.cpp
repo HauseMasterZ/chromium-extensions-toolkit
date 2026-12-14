@@ -35,10 +35,8 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -78,41 +76,137 @@ std::wstring Utf8ToWide(const std::string& s) {
     return out;
 }
 
+struct ScopedWinHandle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~ScopedWinHandle() { reset(); }
+    void reset(HANDLE next = INVALID_HANDLE_VALUE) {
+        if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+            CloseHandle(h);
+        }
+        h = next;
+    }
+    HANDLE release() {
+        HANDLE tmp = h;
+        h = INVALID_HANDLE_VALUE;
+        return tmp;
+    }
+};
+
+struct ScopedDevInfoSet {
+    HDEVINFO h = INVALID_HANDLE_VALUE;
+    ~ScopedDevInfoSet() {
+        if (h != INVALID_HANDLE_VALUE) {
+            SetupDiDestroyDeviceInfoList(h);
+        }
+    }
+};
+
+struct ScopedRegKey {
+    HKEY h = nullptr;
+    ~ScopedRegKey() {
+        if (h) RegCloseKey(h);
+    }
+};
+
+inline char AsciiLower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
 std::string ToLowerAscii(const std::string& s) {
     std::string out = s;
-    for (size_t i = 0; i < out.size(); i++) {
-        if (out[i] >= 'A' && out[i] <= 'Z') out[i] = (char)(out[i] + ('a' - 'A'));
-    }
+    for (char& c : out) c = AsciiLower(c);
     return out;
+}
+
+void TrimAscii(std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\0')) start++;
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\0')) end--;
+    if (start > 0 || end < s.size()) {
+        s = s.substr(start, end - start);
+    }
 }
 
 bool ContainsCaseInsensitive(const std::string& hay, const std::string& needle) {
     if (needle.empty()) return true;
-    std::string h = ToLowerAscii(hay);
-    std::string n = ToLowerAscii(needle);
-    return h.find(n) != std::string::npos;
+    if (hay.size() < needle.size()) return false;
+    size_t limit = hay.size() - needle.size();
+    for (size_t i = 0; i <= limit; i++) {
+        size_t j = 0;
+        while (j < needle.size() && AsciiLower(hay[i + j]) == AsciiLower(needle[j])) j++;
+        if (j == needle.size()) return true;
+    }
+    return false;
 }
 
 bool EqualsCaseInsensitive(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
-    return ToLowerAscii(a) == ToLowerAscii(b);
+    for (size_t i = 0; i < a.size(); i++) {
+        if (AsciiLower(a[i]) != AsciiLower(b[i])) return false;
+    }
+    return true;
 }
 
 bool StartsWithCaseInsensitive(const std::string& s, const std::string& prefix) {
     if (s.size() < prefix.size()) return false;
-    return ToLowerAscii(s.substr(0, prefix.size())) == ToLowerAscii(prefix);
+    for (size_t i = 0; i < prefix.size(); i++) {
+        if (AsciiLower(s[i]) != AsciiLower(prefix[i])) return false;
+    }
+    return true;
+}
+
+void AppendInt(std::string& sb, int val) {
+    char buf[16];
+    int n = std::snprintf(buf, sizeof(buf), "%d", val);
+    if (n > 0) sb.append(buf, (size_t)n);
+}
+
+void AppendFixed1(std::string& sb, double val) {
+    char buf[32];
+    int n = std::snprintf(buf, sizeof(buf), "%.1f", val);
+    if (n > 0) sb.append(buf, (size_t)n);
+}
+
+void AppendFixed0(std::string& sb, double val) {
+    char buf[32];
+    int n = std::snprintf(buf, sizeof(buf), "%.0f", val);
+    if (n > 0) sb.append(buf, (size_t)n);
 }
 
 std::string FormatFixed1(double val) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.1f", val);
-    return std::string(buf);
+    std::string out;
+    AppendFixed1(out, val);
+    return out;
 }
 
-std::string FormatFixed0(double val) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.0f", val);
-    return std::string(buf);
+inline int ClampPercent(int val) {
+    return std::max(0, std::min(100, val));
+}
+
+inline double BytesToRoundedGB(uint64_t bytes) {
+    return std::round(((double)bytes / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
+}
+
+size_t FindJsonValueStart(const std::string& json, const char* key) {
+    if (json.empty() || !key || !key[0]) return std::string::npos;
+    size_t keyLen = std::strlen(key);
+    size_t pos = 0;
+    while (pos < json.size()) {
+        size_t q = json.find('"', pos);
+        if (q == std::string::npos || q + 1 + keyLen >= json.size()) return std::string::npos;
+        if (json.compare(q + 1, keyLen, key) == 0 && json[q + 1 + keyLen] == '"') {
+            size_t colon = q + 2 + keyLen;
+            while (colon < json.size() && (json[colon] == ' ' || json[colon] == '\t' || json[colon] == '\r' || json[colon] == '\n')) colon++;
+            if (colon < json.size() && json[colon] == ':') {
+                size_t start = colon + 1;
+                while (start < json.size() && (json[start] == ' ' || json[start] == '\t' || json[start] == '\r' || json[start] == '\n')) start++;
+                return start < json.size() ? start : std::string::npos;
+            }
+        }
+        pos = q + 1;
+    }
+    return std::string::npos;
 }
 
 void AppendEscapedJson(std::string& sb, const std::string& s, bool isNull = false) {
@@ -145,16 +239,9 @@ void AppendEscapedJson(std::string& sb, const std::string& s, bool isNull = fals
     sb.push_back('"');
 }
 
-std::string ExtractJsonString(const std::string& json, const std::string& key) {
-    if (json.empty()) return std::string();
-    std::string search = "\"" + key + "\"";
-    size_t idx = json.find(search);
-    if (idx == std::string::npos) return std::string();
-    size_t colon = json.find(':', idx + search.size());
-    if (colon == std::string::npos) return std::string();
-    size_t start = colon + 1;
-    while (start < json.size() && (json[start] == ' ' || json[start] == '\t' || json[start] == '\r' || json[start] == '\n')) start++;
-    if (start >= json.size() || json[start] != '"') return std::string();
+std::string ExtractJsonString(const std::string& json, const char* key) {
+    size_t start = FindJsonValueStart(json, key);
+    if (start == std::string::npos || json[start] != '"') return std::string();
     size_t quoteEnd = start + 1;
     while (quoteEnd < json.size()) {
         if (json[quoteEnd] == '"') {
@@ -209,15 +296,9 @@ std::string ExtractJsonString(const std::string& json, const std::string& key) {
     return out;
 }
 
-int ExtractJsonInt(const std::string& json, const std::string& key, int defaultVal) {
-    if (json.empty()) return defaultVal;
-    std::string search = "\"" + key + "\"";
-    size_t idx = json.find(search);
-    if (idx == std::string::npos) return defaultVal;
-    size_t colon = json.find(':', idx + search.size());
-    if (colon == std::string::npos) return defaultVal;
-    size_t start = colon + 1;
-    while (start < json.size() && (json[start] == ' ' || json[start] == '\t' || json[start] == '\r' || json[start] == '\n')) start++;
+int ExtractJsonInt(const std::string& json, const char* key, int defaultVal) {
+    size_t start = FindJsonValueStart(json, key);
+    if (start == std::string::npos) return defaultVal;
     size_t end = start;
     while (end < json.size() && ((json[end] >= '0' && json[end] <= '9') || json[end] == '-')) end++;
     if (end > start) {
@@ -226,15 +307,9 @@ int ExtractJsonInt(const std::string& json, const std::string& key, int defaultV
     return defaultVal;
 }
 
-bool ExtractJsonBool(const std::string& json, const std::string& key, bool defaultVal) {
-    if (json.empty()) return defaultVal;
-    std::string search = "\"" + key + "\"";
-    size_t idx = json.find(search);
-    if (idx == std::string::npos) return defaultVal;
-    size_t colon = json.find(':', idx + search.size());
-    if (colon == std::string::npos) return defaultVal;
-    size_t start = colon + 1;
-    while (start < json.size() && (json[start] == ' ' || json[start] == '\t' || json[start] == '\r' || json[start] == '\n')) start++;
+bool ExtractJsonBool(const std::string& json, const char* key, bool defaultVal) {
+    size_t start = FindJsonValueStart(json, key);
+    if (start == std::string::npos) return defaultVal;
     if (start + 4 <= json.size() && EqualsCaseInsensitive(json.substr(start, 4), "true")) return true;
     if (start + 5 <= json.size() && EqualsCaseInsensitive(json.substr(start, 5), "false")) return false;
     return defaultVal;
@@ -242,23 +317,26 @@ bool ExtractJsonBool(const std::string& json, const std::string& key, bool defau
 
 std::mutex StdoutWriteMutex;
 
-bool SendNativeStdoutJson(const std::string& json) {
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (!hOut || hOut == INVALID_HANDLE_VALUE) return false;
-    uint32_t len = (uint32_t)json.size();
-    std::vector<uint8_t> frame(4 + len);
-    std::memcpy(frame.data(), &len, 4);
-    if (len > 0) std::memcpy(frame.data() + 4, json.data(), len);
-    std::lock_guard<std::mutex> lock(StdoutWriteMutex);
+bool WriteExactStdout(HANDLE hOut, const void* data, DWORD totalBytes) {
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data);
     DWORD writtenTotal = 0;
-    while (writtenTotal < (DWORD)frame.size()) {
+    while (writtenTotal < totalBytes) {
         DWORD w = 0;
-        if (!WriteFile(hOut, frame.data() + writtenTotal, (DWORD)frame.size() - writtenTotal, &w, nullptr) || w == 0) {
+        if (!WriteFile(hOut, ptr + writtenTotal, totalBytes - writtenTotal, &w, nullptr) || w == 0) {
             return false;
         }
         writtenTotal += w;
     }
     return true;
+}
+
+bool SendNativeStdoutJson(const std::string& json) {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!hOut || hOut == INVALID_HANDLE_VALUE) return false;
+    uint32_t len = (uint32_t)json.size();
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex);
+    if (!WriteExactStdout(hOut, &len, 4)) return false;
+    return len == 0 || WriteExactStdout(hOut, json.data(), len);
 }
 
 } // namespace
@@ -302,33 +380,6 @@ constexpr uint16_t MCHOSE_KEYBOARD_VID = 0x41E4;
 constexpr uint16_t MCHOSE_KEYBOARD_USAGE_PAGE = 0x0001;
 constexpr uint16_t MCHOSE_KEYBOARD_USAGE = 0x0000;
 
-struct ScopedWinHandle {
-    HANDLE h = INVALID_HANDLE_VALUE;
-    ~ScopedWinHandle() {
-        reset();
-    }
-    void reset(HANDLE next = INVALID_HANDLE_VALUE) {
-        if (h != INVALID_HANDLE_VALUE && h != nullptr) {
-            CloseHandle(h);
-        }
-        h = next;
-    }
-    HANDLE release() {
-        HANDLE tmp = h;
-        h = INVALID_HANDLE_VALUE;
-        return tmp;
-    }
-};
-
-struct ScopedDevInfoSet {
-    HDEVINFO h = INVALID_HANDLE_VALUE;
-    ~ScopedDevInfoSet() {
-        if (h != INVALID_HANDLE_VALUE) {
-            SetupDiDestroyDeviceInfoList(h);
-        }
-    }
-};
-
 struct ScopedPreparsed {
     PHIDP_PREPARSED_DATA p = nullptr;
     ~ScopedPreparsed() {
@@ -351,6 +402,10 @@ std::deque<HidTask> TaskQueue;
 std::thread WorkerThread;
 std::atomic<bool> StopFlag{false};
 HANDLE StopEvent = nullptr;
+HANDLE WriteEvent = nullptr;
+HANDLE ReadEvent = nullptr;
+std::vector<uint8_t> ScratchOutBuf;
+std::vector<uint8_t> ScratchInBuf;
 
 std::wstring CachedAtkPath;
 std::string CachedAtkName;
@@ -423,10 +478,43 @@ std::string ReadHidProductName(HANDLE hDev) {
         return std::string();
     }
     std::string utf8 = WideToUtf8(std::wstring(buf));
-    while (!utf8.empty() && (utf8.back() == ' ' || utf8.back() == '\t' || utf8.back() == '\0')) {
-        utf8.pop_back();
-    }
+    TrimAscii(utf8);
     return utf8;
+}
+
+template <typename Fn>
+bool ForEachHidInterface(uint16_t vendorId, Fn&& fn) {
+    GUID hidGuid{};
+    HidD_GetHidGuid(&hidGuid);
+    ScopedDevInfoSet devInfo{ SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
+    if (devInfo.h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    std::vector<uint8_t> detailBuf;
+    SP_DEVICE_INTERFACE_DATA did{};
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo.h, nullptr, &hidGuid, idx, &did); idx++) {
+        DWORD reqSize = 0;
+        SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, nullptr, 0, &reqSize, nullptr);
+        if (reqSize == 0) continue;
+
+        if (detailBuf.size() < reqSize) detailBuf.resize(reqSize);
+        std::memset(detailBuf.data(), 0, reqSize);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, detail, reqSize, nullptr, nullptr)) continue;
+
+        ScopedWinHandle hMeta{ CreateFileW(detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr) };
+        if (hMeta.h == INVALID_HANDLE_VALUE) continue;
+
+        HIDD_ATTRIBUTES attr{};
+        attr.Size = sizeof(attr);
+        if (!HidD_GetAttributes(hMeta.h, &attr) || attr.VendorID != vendorId) continue;
+
+        if (!fn(detail->DevicePath, hMeta.h)) break;
+    }
+    return true;
 }
 
 void ClearCachedAtkInterface() {
@@ -459,55 +547,23 @@ bool OpenAtkDevice(HANDLE& outHandle, uint16_t& outInLen, uint16_t& outOutLen, s
         ClearCachedAtkInterface();
     }
 
-    GUID hidGuid{};
-    HidD_GetHidGuid(&hidGuid);
-    ScopedDevInfoSet devInfo{ SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
-    if (devInfo.h == INVALID_HANDLE_VALUE) {
-        outOpenFailed = true;
-        return false;
-    }
-
-    SP_DEVICE_INTERFACE_DATA did{};
-    did.cbSize = sizeof(did);
-    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo.h, nullptr, &hidGuid, idx, &did); idx++) {
-        DWORD reqSize = 0;
-        SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, nullptr, 0, &reqSize, nullptr);
-        if (reqSize == 0) continue;
-
-        std::vector<uint8_t> detailBuf(reqSize, 0);
-        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
-        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-        if (!SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, detail, reqSize, nullptr, nullptr)) continue;
-
-        ScopedWinHandle hMeta{ CreateFileW(
-            detail->DevicePath,
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_EXISTING,
-            0,
-            nullptr) };
-        if (hMeta.h == INVALID_HANDLE_VALUE) continue;
-
-        HIDD_ATTRIBUTES attr{};
-        attr.Size = sizeof(attr);
-        if (!HidD_GetAttributes(hMeta.h, &attr) || attr.VendorID != ATK_VENDOR_ID) continue;
-
+    bool found = false;
+    bool enumOk = ForEachHidInterface(ATK_VENDOR_ID, [&](const wchar_t* devicePath, HANDLE hMeta) {
         PHIDP_PREPARSED_DATA ppdRaw = nullptr;
-        if (!HidD_GetPreparsedData(hMeta.h, &ppdRaw)) continue;
+        if (!HidD_GetPreparsedData(hMeta, &ppdRaw)) return true;
         ScopedPreparsed ppd{ ppdRaw };
 
         HIDP_CAPS caps{};
-        if (HidP_GetCaps(ppd.p, &caps) != HIDP_STATUS_SUCCESS) continue;
-        if (!CollectionMatchesUsage(caps, ppd.p, ATK_USAGE_PAGE, ATK_USAGE)) continue;
+        if (HidP_GetCaps(ppd.p, &caps) != HIDP_STATUS_SUCCESS) return true;
+        if (!CollectionMatchesUsage(caps, ppd.p, ATK_USAGE_PAGE, ATK_USAGE)) return true;
         if (caps.InputReportByteLength < (USHORT)(1 + ATK_PACKET_SIZE) ||
             caps.OutputReportByteLength < (USHORT)(1 + ATK_PACKET_SIZE)) {
-            continue;
+            return true;
         }
 
-        std::string prodName = ReadHidProductName(hMeta.h);
+        std::string prodName = ReadHidProductName(hMeta);
         ScopedWinHandle hRw{ CreateFileW(
-            detail->DevicePath,
+            devicePath,
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr,
@@ -519,7 +575,7 @@ bool OpenAtkDevice(HANDLE& outHandle, uint16_t& outInLen, uint16_t& outOutLen, s
             return false;
         }
 
-        CachedAtkPath = detail->DevicePath;
+        CachedAtkPath = devicePath;
         CachedAtkName = prodName;
         CachedAtkInLen = caps.InputReportByteLength;
         CachedAtkOutLen = caps.OutputReportByteLength;
@@ -528,10 +584,24 @@ bool OpenAtkDevice(HANDLE& outHandle, uint16_t& outInLen, uint16_t& outOutLen, s
         outInLen = CachedAtkInLen;
         outOutLen = CachedAtkOutLen;
         outName = CachedAtkName;
-        return true;
+        found = true;
+        return false;
+    });
+    if (!enumOk) {
+        outOpenFailed = true;
+        return false;
     }
+    return found;
+}
 
-    return false;
+DWORD WaitForIoOrStop(HANDLE ioEvent, DWORD timeoutMs) {
+    HANDLE waits[2] = { ioEvent, StopEvent };
+    return WaitForMultipleObjects(StopEvent ? 2 : 1, waits, FALSE, timeoutMs);
+}
+
+BOOL CancelAndDrainIo(HANDLE hDev, OVERLAPPED* ov, DWORD& bytes) {
+    CancelIoEx(hDev, ov);
+    return GetOverlappedResult(hDev, ov, &bytes, TRUE);
 }
 
 bool SendAtkCommand(
@@ -571,27 +641,29 @@ bool SendAtkCommand(
     }
     pkt[15] = (uint8_t)((ATK_CHECKSUM_BASE - (sum & 0xFFu)) & 0xFFu);
 
-    std::vector<uint8_t> outBuf(outLen, 0);
-    outBuf[0] = ATK_REPORT_ID;
-    std::memcpy(&outBuf[1], pkt, ATK_PACKET_SIZE);
+    ScratchOutBuf.assign(outLen, 0);
+    ScratchOutBuf[0] = ATK_REPORT_ID;
+    std::memcpy(&ScratchOutBuf[1], pkt, ATK_PACKET_SIZE);
 
-    ScopedWinHandle hWriteEv{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
-    ScopedWinHandle hReadEv{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
-    if (!hWriteEv.h || !hReadEv.h) {
+    if (!WriteEvent) WriteEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ReadEvent) ReadEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!WriteEvent || !ReadEvent) {
         outIoFailed = true;
         return false;
     }
+    ResetEvent(WriteEvent);
+    ResetEvent(ReadEvent);
 
     HidD_FlushQueue(hDev);
     const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeoutMs;
 
-    std::vector<uint8_t> inBuf(inLen, 0);
+    ScratchInBuf.assign(inLen, 0);
     OVERLAPPED ovRead{};
-    ovRead.hEvent = hReadEv.h;
+    ovRead.hEvent = ReadEvent;
     DWORD readBytes = 0;
     bool readPending = false;
     bool readComplete = false;
-    if (ReadFile(hDev, inBuf.data(), (DWORD)inBuf.size(), &readBytes, &ovRead)) {
+    if (ReadFile(hDev, ScratchInBuf.data(), (DWORD)ScratchInBuf.size(), &readBytes, &ovRead)) {
         readComplete = true;
     } else if (GetLastError() == ERROR_IO_PENDING) {
         readPending = true;
@@ -601,32 +673,21 @@ bool SendAtkCommand(
     }
 
     OVERLAPPED ovWrite{};
-    ovWrite.hEvent = hWriteEv.h;
+    ovWrite.hEvent = WriteEvent;
     DWORD written = 0;
-    BOOL writeOk = WriteFile(hDev, outBuf.data(), (DWORD)outBuf.size(), &written, &ovWrite);
-    if (!writeOk) {
-        DWORD wErr = GetLastError();
-        if (wErr == ERROR_IO_PENDING) {
+    if (!WriteFile(hDev, ScratchOutBuf.data(), (DWORD)ScratchOutBuf.size(), &written, &ovWrite)) {
+        if (GetLastError() == ERROR_IO_PENDING) {
             ULONGLONG now = GetTickCount64();
             DWORD rem = (now < deadline) ? (DWORD)(deadline - now) : 1;
-            HANDLE waits[2] = { ovWrite.hEvent, StopEvent };
-            DWORD waitCount = StopEvent ? 2 : 1;
-            DWORD wWait = WaitForMultipleObjects(waitCount, waits, FALSE, rem);
+            DWORD wWait = WaitForIoOrStop(ovWrite.hEvent, rem);
             if (wWait != WAIT_OBJECT_0 || !GetOverlappedResult(hDev, &ovWrite, &written, FALSE)) {
-                CancelIoEx(hDev, &ovWrite);
-                GetOverlappedResult(hDev, &ovWrite, &written, TRUE);
-                if (readPending) {
-                    CancelIoEx(hDev, &ovRead);
-                    GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
-                }
+                CancelAndDrainIo(hDev, &ovWrite, written);
+                if (readPending) CancelAndDrainIo(hDev, &ovRead, readBytes);
                 if (wWait == WAIT_FAILED || wWait == WAIT_OBJECT_0) outIoFailed = true;
                 return false;
             }
         } else {
-            if (readPending) {
-                CancelIoEx(hDev, &ovRead);
-                GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
-            }
+            if (readPending) CancelAndDrainIo(hDev, &ovRead, readBytes);
             outIoFailed = true;
             return false;
         }
@@ -634,19 +695,19 @@ bool SendAtkCommand(
 
     while (!StopFlag.load()) {
         if (readComplete) {
-            if (readBytes >= 7 && inBuf[0] == ATK_REPORT_ID && inBuf[1] == commandId) {
-                outPayload.assign(inBuf.begin() + 1, inBuf.begin() + readBytes);
+            if (readBytes >= 7 && ScratchInBuf[0] == ATK_REPORT_ID && ScratchInBuf[1] == commandId) {
+                outPayload.assign(ScratchInBuf.begin() + 1, ScratchInBuf.begin() + readBytes);
                 return true;
             }
             readComplete = false;
             readPending = false;
             if (GetTickCount64() >= deadline) return false;
-            ResetEvent(hReadEv.h);
+            ResetEvent(ReadEvent);
             std::memset(&ovRead, 0, sizeof(ovRead));
-            ovRead.hEvent = hReadEv.h;
-            std::fill(inBuf.begin(), inBuf.end(), 0);
+            ovRead.hEvent = ReadEvent;
+            std::memset(ScratchInBuf.data(), 0, ScratchInBuf.size());
             readBytes = 0;
-            if (ReadFile(hDev, inBuf.data(), (DWORD)inBuf.size(), &readBytes, &ovRead)) {
+            if (ReadFile(hDev, ScratchInBuf.data(), (DWORD)ScratchInBuf.size(), &readBytes, &ovRead)) {
                 readComplete = true;
                 continue;
             } else if (GetLastError() == ERROR_IO_PENDING) {
@@ -660,14 +721,10 @@ bool SendAtkCommand(
         if (!readPending) break;
         ULONGLONG now = GetTickCount64();
         if (now >= deadline) {
-            CancelIoEx(hDev, &ovRead);
-            GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+            CancelAndDrainIo(hDev, &ovRead, readBytes);
             return false;
         }
-        DWORD rem = (DWORD)(deadline - now);
-        HANDLE waits[2] = { ovRead.hEvent, StopEvent };
-        DWORD waitCount = StopEvent ? 2 : 1;
-        DWORD rWait = WaitForMultipleObjects(waitCount, waits, FALSE, rem);
+        DWORD rWait = WaitForIoOrStop(ovRead.hEvent, (DWORD)(deadline - now));
         if (rWait == WAIT_OBJECT_0) {
             if (GetOverlappedResult(hDev, &ovRead, &readBytes, FALSE)) {
                 readPending = false;
@@ -677,12 +734,11 @@ bool SendAtkCommand(
                 return false;
             }
         } else {
-            CancelIoEx(hDev, &ovRead);
-            BOOL gotLate = GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
+            BOOL gotLate = CancelAndDrainIo(hDev, &ovRead, readBytes);
             readPending = false;
             if (rWait == WAIT_OBJECT_0 + 1) return false;
-            if (rWait == WAIT_TIMEOUT && gotLate && readBytes >= 7 && inBuf[0] == ATK_REPORT_ID && inBuf[1] == commandId) {
-                outPayload.assign(inBuf.begin() + 1, inBuf.begin() + readBytes);
+            if (rWait == WAIT_TIMEOUT && gotLate && readBytes >= 7 && ScratchInBuf[0] == ATK_REPORT_ID && ScratchInBuf[1] == commandId) {
+                outPayload.assign(ScratchInBuf.begin() + 1, ScratchInBuf.begin() + readBytes);
                 return true;
             }
             if (rWait == WAIT_FAILED) outIoFailed = true;
@@ -690,10 +746,7 @@ bool SendAtkCommand(
         }
     }
 
-    if (readPending) {
-        CancelIoEx(hDev, &ovRead);
-        GetOverlappedResult(hDev, &ovRead, &readBytes, TRUE);
-    }
+    if (readPending) CancelAndDrainIo(hDev, &ovRead, readBytes);
     return false;
 }
 
@@ -713,14 +766,9 @@ std::string DecodeAtkDpi(uint8_t xDpi, uint8_t yDpi, uint8_t dpiEx, const std::s
     int o = (int)xDpi | (a << 8);
     int g = (int)yDpi | (s << 8);
 
-    std::string sensorUpper = sensor;
-    for (char& ch : sensorUpper) {
-        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - ('a' - 'A'));
-    }
-
     int xVal = 0;
     int yVal = 0;
-    if (sensorUpper.find("ULTRA") != std::string::npos) {
+    if (ContainsCaseInsensitive(sensor, "ULTRA")) {
         const int ze = 10050;
         int l = dpiEx & 2;
         int h = dpiEx & 32;
@@ -728,7 +776,7 @@ std::string DecodeAtkDpi(uint8_t xDpi, uint8_t yDpi, uint8_t dpiEx, const std::s
         yVal = h ? (g * 50 + ze) : ((g + 1) * 10);
         if (dpiEx & 1) xVal *= 2;
         if (dpiEx & 16) yVal *= 2;
-    } else if (sensorUpper.find("CORE26K") != std::string::npos) {
+    } else if (ContainsCaseInsensitive(sensor, "CORE26K")) {
         int multX = (dpiEx & 2) ? 100 : 50;
         int multY = (dpiEx & 32) ? 100 : 50;
         xVal = (o + 1) * multX * ((dpiEx & 1) ? 2 : 1);
@@ -879,10 +927,28 @@ void AppendMouseSnapshotFields(std::string& sb, const AtkMouseSnapshot& snap) {
     }
 }
 
+void BeginHidOkResponse(std::string& sb, int requestId, const char* kind) {
+    sb += "{\"hidResponse\":true,\"requestId\":";
+    AppendInt(sb, requestId);
+    sb += ",\"kind\":"; AppendEscapedJson(sb, kind);
+    sb += ",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+}
+
+std::string ReadAtkSensor(HANDLE hDev, uint16_t inLen, uint16_t outLen, const char* fallback) {
+    std::vector<uint8_t> resp;
+    bool ioFailed = false;
+    if (SendAtkCommand(hDev, inLen, outLen, ATK_CMD_CID_MID, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
+        resp.size() >= 7) {
+        return LookupAtkSensor(resp[5], resp[6]);
+    }
+    return fallback ? std::string(fallback) : std::string();
+}
+
 void SendSimpleHidError(int requestId, const char* kind, bool openFailed, bool interfacePresent) {
     std::string sb;
     sb.reserve(160);
-    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
+    sb += "{\"hidResponse\":true,\"requestId\":";
+    AppendInt(sb, requestId);
     sb += ",\"kind\":"; AppendEscapedJson(sb, kind);
     sb += ",\"nativeOk\":"; sb += (openFailed ? "false" : "true");
     sb += ",\"openFailed\":"; sb += (openFailed ? "true" : "false");
@@ -892,52 +958,31 @@ void SendSimpleHidError(int requestId, const char* kind, bool openFailed, bool i
 }
 
 void HandleQueryKeyboard(int requestId) {
-    GUID hidGuid{};
-    HidD_GetHidGuid(&hidGuid);
-    ScopedDevInfoSet devInfo{ SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
-    if (devInfo.h == INVALID_HANDLE_VALUE) {
-        SendSimpleHidError(requestId, "keyboard", true, false);
-        return;
-    }
-
     bool matched = false;
     std::string matchedName;
     std::string anyVendorName;
 
-    SP_DEVICE_INTERFACE_DATA did{};
-    did.cbSize = sizeof(did);
-    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo.h, nullptr, &hidGuid, idx, &did); idx++) {
-        DWORD reqSize = 0;
-        SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, nullptr, 0, &reqSize, nullptr);
-        if (reqSize == 0) continue;
-
-        std::vector<uint8_t> detailBuf(reqSize, 0);
-        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
-        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-        if (!SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, detail, reqSize, nullptr, nullptr)) continue;
-
-        ScopedWinHandle hDev{ CreateFileW(detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr) };
-        if (hDev.h == INVALID_HANDLE_VALUE) continue;
-
-        HIDD_ATTRIBUTES attr{};
-        attr.Size = sizeof(attr);
-        if (!HidD_GetAttributes(hDev.h, &attr) || attr.VendorID != MCHOSE_KEYBOARD_VID) continue;
-
-        std::string prod = ReadHidProductName(hDev.h);
+    bool enumOk = ForEachHidInterface(MCHOSE_KEYBOARD_VID, [&](const wchar_t*, HANDLE hDev) {
+        std::string prod = ReadHidProductName(hDev);
         if (anyVendorName.empty() && !prod.empty()) {
             anyVendorName = prod;
         }
 
         PHIDP_PREPARSED_DATA ppdRaw = nullptr;
-        if (!HidD_GetPreparsedData(hDev.h, &ppdRaw)) continue;
+        if (!HidD_GetPreparsedData(hDev, &ppdRaw)) return true;
         ScopedPreparsed ppd{ ppdRaw };
 
         HIDP_CAPS caps{};
-        if (HidP_GetCaps(ppd.p, &caps) != HIDP_STATUS_SUCCESS) continue;
+        if (HidP_GetCaps(ppd.p, &caps) != HIDP_STATUS_SUCCESS) return true;
         if (CollectionMatchesUsage(caps, ppd.p, MCHOSE_KEYBOARD_USAGE_PAGE, MCHOSE_KEYBOARD_USAGE)) {
             matched = true;
             if (!prod.empty()) matchedName = prod;
         }
+        return true;
+    });
+    if (!enumOk) {
+        SendSimpleHidError(requestId, "keyboard", true, false);
+        return;
     }
 
     if (!matched) {
@@ -948,8 +993,7 @@ void HandleQueryKeyboard(int requestId) {
     std::string finalName = !matchedName.empty() ? matchedName : (!anyVendorName.empty() ? anyVendorName : "USB Keyboard");
     std::string sb;
     sb.reserve(256);
-    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
-    sb += ",\"kind\":\"keyboard\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    BeginHidOkResponse(sb, requestId, "keyboard");
     sb += ",\"name\":"; AppendEscapedJson(sb, finalName);
     sb += ",\"layout\":\"60% ANSI (61 Keys)\",\"connection\":\"USB Wired\",\"battery\":\"Wired\"}";
     SendNativeStdoutJson(sb);
@@ -1036,12 +1080,7 @@ void HandleQueryMouse(int requestId) {
     snap.farDistance = ReadAtkFarDistance(devGuard.h, inLen, outLen);
 
     // 3. Model & Sensor via CID/MID (cmd: 16)
-    if (SendAtkCommand(devGuard.h, inLen, outLen, ATK_CMD_CID_MID, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
-        resp.size() >= 7) {
-        snap.sensor = LookupAtkSensor(resp[5], resp[6]);
-    } else {
-        snap.sensor = "Optical Sensor";
-    }
+    snap.sensor = ReadAtkSensor(devGuard.h, inLen, outLen, "Optical Sensor");
     snap.name = !prodName.empty() ? prodName : "Wireless Mouse";
 
     // 4. Firmware Version (cmd: 18)
@@ -1058,8 +1097,7 @@ void HandleQueryMouse(int requestId) {
 
     std::string sb;
     sb.reserve(512);
-    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
-    sb += ",\"kind\":\"mouse\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    BeginHidOkResponse(sb, requestId, "mouse");
     AppendMouseSnapshotFields(sb, snap);
     sb.push_back('}');
     SendNativeStdoutJson(sb);
@@ -1099,18 +1137,15 @@ void HandleSwitchConfig(int requestId, int targetConfig) {
     WriteAtkFarDistanceOnce(devGuard.h, inLen, outLen, expectedFar, farOk, farActual);
     snap.farDistance = (farActual >= 0) ? farActual : expectedFar;
 
-    if (SendAtkCommand(devGuard.h, inLen, outLen, ATK_CMD_CID_MID, 0, 0, nullptr, 0, ATK_QUERY_TIMEOUT_MS, resp, ioFailed) &&
-        resp.size() >= 7) {
-        snap.sensor = LookupAtkSensor(resp[5], resp[6]);
-    }
+    snap.sensor = ReadAtkSensor(devGuard.h, inLen, outLen, nullptr);
     ReadAtkProfileTelemetry(devGuard.h, inLen, outLen, ATK_SWITCH_RATE_READBACK_TIMEOUT_MS, snap);
 
     std::string sb;
     sb.reserve(512);
-    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
-    sb += ",\"kind\":\"mouse_switch\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    BeginHidOkResponse(sb, requestId, "mouse_switch");
     sb += std::string(",\"farOk\":") + (farOk ? "true" : "false");
-    sb += ",\"farActual\":" + std::to_string(farActual);
+    sb += ",\"farActual\":";
+    AppendInt(sb, farActual);
     AppendMouseSnapshotFields(sb, snap);
     sb.push_back('}');
     SendNativeStdoutJson(sb);
@@ -1131,10 +1166,11 @@ void HandleSetFarDistance(int requestId, int farValue) {
 
     std::string sb;
     sb.reserve(256);
-    sb += "{\"hidResponse\":true,\"requestId\":" + std::to_string(requestId);
-    sb += ",\"kind\":\"mouse_far\",\"nativeOk\":true,\"openFailed\":false,\"interfacePresent\":true,\"paired\":true";
+    BeginHidOkResponse(sb, requestId, "mouse_far");
     sb += std::string(",\"ok\":") + (ok ? "true" : "false");
-    sb += ",\"actual\":" + std::to_string(actual) + "}";
+    sb += ",\"actual\":";
+    AppendInt(sb, actual);
+    sb.push_back('}');
     SendNativeStdoutJson(sb);
 }
 
@@ -1181,10 +1217,14 @@ void EnqueueCommand(const std::string& action, const std::string& json) {
     QueueCv.notify_one();
 }
 
-void Shutdown() {
+void SignalStop() {
     StopFlag.store(true);
     if (StopEvent) SetEvent(StopEvent);
     QueueCv.notify_all();
+}
+
+void Shutdown() {
+    SignalStop();
     if (WorkerThread.joinable()) {
         WorkerThread.join();
     }
@@ -1192,6 +1232,16 @@ void Shutdown() {
         CloseHandle(StopEvent);
         StopEvent = nullptr;
     }
+    if (WriteEvent) {
+        CloseHandle(WriteEvent);
+        WriteEvent = nullptr;
+    }
+    if (ReadEvent) {
+        CloseHandle(ReadEvent);
+        ReadEvent = nullptr;
+    }
+    ScratchOutBuf.clear();
+    ScratchInBuf.clear();
     ClearCachedAtkInterface();
 }
 
@@ -1237,15 +1287,17 @@ NvmlGetPStateFn GetPerformanceState = nullptr;
 NvmlGetThrottleFn GetClocksThrottleReasons = nullptr;
 
 std::atomic<bool> IsReady{false};
+HMODULE ModuleHandle = nullptr;
 void* DeviceHandle = nullptr;
 HANDLE ReadyEvent = nullptr;
 std::thread InitThread;
 
-void StartInitAsync() {
+void StartInitAsync(std::wstring dllPath) {
     if (!ReadyEvent) ReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    InitThread = std::thread([]() {
-        HMODULE hMod = LoadLibraryW(L"nvml.dll");
+    InitThread = std::thread([path = std::move(dllPath)]() {
+        HMODULE hMod = LoadLibraryW(path.c_str());
         if (hMod) {
+            ModuleHandle = hMod;
             auto pInit = (NvmlInitFn)GetProcAddress(hMod, "nvmlInit_v2");
             if (!pInit) pInit = (NvmlInitFn)GetProcAddress(hMod, "nvmlInit");
             if (pInit) {
@@ -1261,7 +1313,7 @@ void StartInitAsync() {
                 GetClockInfo = (NvmlGetClockFn)GetProcAddress(hMod, "nvmlDeviceGetClockInfo");
                 GetPerformanceState = (NvmlGetPStateFn)GetProcAddress(hMod, "nvmlDeviceGetPerformanceState");
                 GetClocksThrottleReasons = (NvmlGetThrottleFn)GetProcAddress(hMod, "nvmlDeviceGetCurrentClocksThrottleReasons");
-                if (Init && Init() == 0 && GetHandleByIndex && GetHandleByIndex(0, &DeviceHandle) == 0) {
+                if (Init() == 0 && GetHandleByIndex && GetHandleByIndex(0, &DeviceHandle) == 0) {
                     IsReady.store(true);
                 }
             }
@@ -1272,6 +1324,14 @@ void StartInitAsync() {
 
 void WaitShutdown() {
     if (InitThread.joinable()) InitThread.join();
+    if (IsReady.load() && Shutdown) {
+        Shutdown();
+        IsReady.store(false);
+    }
+    if (ModuleHandle) {
+        FreeLibrary(ModuleHandle);
+        ModuleHandle = nullptr;
+    }
 }
 
 } // namespace NvmlHost
@@ -1292,7 +1352,6 @@ HANDLE ReadyEvent = nullptr;
 std::mutex EmiMutex;
 HANDLE DeviceHandle = INVALID_HANDLE_VALUE;
 std::vector<uint8_t> MeasBuffer;
-int ChannelCount = 0;
 int PkgChannel = -1;
 int Pp1Channel = -1;
 uint64_t PrevPkgEnergy = 0;
@@ -1305,86 +1364,97 @@ void StartInitAsync() {
     if (!ReadyEvent) ReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     InitThread = std::thread([]() {
         GUID emiGuid = { 0x45BD8344, 0x7ED6, 0x49CF, { 0xA4, 0x40, 0xC2, 0x76, 0xC9, 0x33, 0xB0, 0x53 } };
-        HDEVINFO devInfo = SetupDiGetClassDevsW(&emiGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-        if (devInfo != INVALID_HANDLE_VALUE) {
+        ScopedDevInfoSet devInfo{ SetupDiGetClassDevsW(&emiGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
+        if (devInfo.h != INVALID_HANDLE_VALUE) {
+            std::vector<uint8_t> detBuf;
             SP_DEVICE_INTERFACE_DATA did{};
             did.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
-            for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo, nullptr, &emiGuid, idx, &did); idx++) {
+            for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo.h, nullptr, &emiGuid, idx, &did); idx++) {
                 DWORD req = 0;
-                SetupDiGetDeviceInterfaceDetailW(devInfo, &did, nullptr, 0, &req, nullptr);
+                SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, nullptr, 0, &req, nullptr);
                 if (req == 0) continue;
-                std::vector<uint8_t> detBuf(req, 0);
+                if (detBuf.size() < req) detBuf.resize(req);
+                std::memset(detBuf.data(), 0, req);
                 auto det = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detBuf.data());
                 det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-                if (!SetupDiGetDeviceInterfaceDetailW(devInfo, &did, det, req, &req, nullptr)) continue;
+                if (!SetupDiGetDeviceInterfaceDetailW(devInfo.h, &did, det, req, &req, nullptr)) continue;
 
-                HANDLE hEmi = CreateFileW(det->DevicePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-                if (hEmi == INVALID_HANDLE_VALUE) continue;
+                ScopedWinHandle hEmi{ CreateFileW(det->DevicePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr) };
+                if (hEmi.h == INVALID_HANDLE_VALUE) continue;
 
-                bool accepted = false;
                 uint8_t vBuf[64]{};
                 DWORD bRet = 0;
-                if (DeviceIoControl(hEmi, IOCTL_EMI_GET_VERSION, nullptr, 0, vBuf, sizeof(vBuf), &bRet, nullptr) && bRet >= 2) {
-                    int16_t ver = 0;
-                    std::memcpy(&ver, vBuf, 2);
-                    if (ver == 2 && DeviceIoControl(hEmi, IOCTL_EMI_GET_METADATA_SIZE, nullptr, 0, vBuf, sizeof(vBuf), &bRet, nullptr) && bRet >= 4) {
-                        int32_t mSize = 0;
-                        std::memcpy(&mSize, vBuf, 4);
-                        if (mSize >= 68) {
-                            std::vector<uint8_t> mBuf((size_t)mSize, 0);
-                            if (DeviceIoControl(hEmi, IOCTL_EMI_GET_METADATA, nullptr, 0, mBuf.data(), (DWORD)mSize, &bRet, nullptr) && bRet >= 68) {
-                                uint16_t chCount = 0;
-                                std::memcpy(&chCount, mBuf.data() + 66, 2);
-                                int pkgIdx = -1, pp1Idx = -1;
-                                size_t off = 68;
-                                for (int i = 0; i < (int)chCount && off + 6 <= (size_t)bRet; i++) {
-                                    int32_t unit = 0;
-                                    uint16_t nSize = 0;
-                                    std::memcpy(&unit, mBuf.data() + off, 4);
-                                    std::memcpy(&nSize, mBuf.data() + off + 4, 2);
-                                    if (off + 6 + nSize <= (size_t)bRet && nSize >= 2 && unit == 0) {
-                                        size_t wcharLen = nSize / 2;
-                                        std::wstring chName(wcharLen, L'\0');
-                                        std::memcpy(&chName[0], mBuf.data() + off + 6, wcharLen * 2);
-                                        while (!chName.empty() && chName.back() == L'\0') chName.pop_back();
-                                        if (chName == L"RAPL_Package0_PKG") pkgIdx = i;
-                                        else if (chName == L"RAPL_Package0_PP1") pp1Idx = i;
-                                    }
-                                    off += 6 + nSize;
-                                }
-                                if (pkgIdx >= 0 || pp1Idx >= 0) {
-                                    std::vector<uint8_t> mData((size_t)chCount * 16, 0);
-                                    DWORD measBytes = 0;
-                                    if (DeviceIoControl(hEmi, IOCTL_EMI_GET_MEASUREMENT, nullptr, 0, mData.data(), (DWORD)mData.size(), &measBytes, nullptr) && measBytes >= (DWORD)mData.size()) {
-                                        std::lock_guard<std::mutex> lock(EmiMutex);
-                                        DeviceHandle = hEmi;
-                                        ChannelCount = (int)chCount;
-                                        PkgChannel = pkgIdx;
-                                        Pp1Channel = pp1Idx;
-                                        MeasBuffer = std::move(mData);
-                                        if (pkgIdx >= 0) {
-                                            std::memcpy(&PrevPkgEnergy, MeasBuffer.data() + pkgIdx * 16, 8);
-                                            std::memcpy(&PrevPkgTime, MeasBuffer.data() + pkgIdx * 16 + 8, 8);
-                                        }
-                                        if (pp1Idx >= 0) {
-                                            std::memcpy(&PrevPp1Energy, MeasBuffer.data() + pp1Idx * 16, 8);
-                                            std::memcpy(&PrevPp1Time, MeasBuffer.data() + pp1Idx * 16 + 8, 8);
-                                        }
-                                        IsReady.store(true);
-                                        accepted = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                if (!DeviceIoControl(hEmi.h, IOCTL_EMI_GET_VERSION, nullptr, 0, vBuf, sizeof(vBuf), &bRet, nullptr) || bRet < 2) continue;
+                int16_t ver = 0;
+                std::memcpy(&ver, vBuf, 2);
+                if (ver != 2 || !DeviceIoControl(hEmi.h, IOCTL_EMI_GET_METADATA_SIZE, nullptr, 0, vBuf, sizeof(vBuf), &bRet, nullptr) || bRet < 4) continue;
+                int32_t mSize = 0;
+                std::memcpy(&mSize, vBuf, 4);
+                if (mSize < 68) continue;
+
+                std::vector<uint8_t> mBuf((size_t)mSize, 0);
+                if (!DeviceIoControl(hEmi.h, IOCTL_EMI_GET_METADATA, nullptr, 0, mBuf.data(), (DWORD)mSize, &bRet, nullptr) || bRet < 68) continue;
+
+                uint16_t chCount = 0;
+                std::memcpy(&chCount, mBuf.data() + 66, 2);
+                int pkgIdx = -1, pp1Idx = -1;
+                size_t off = 68;
+                for (int i = 0; i < (int)chCount && off + 6 <= (size_t)bRet; i++) {
+                    int32_t unit = 0;
+                    uint16_t nSize = 0;
+                    std::memcpy(&unit, mBuf.data() + off, 4);
+                    std::memcpy(&nSize, mBuf.data() + off + 4, 2);
+                    if (off + 6 + nSize <= (size_t)bRet && nSize >= 2 && unit == 0) {
+                        size_t wcharLen = nSize / 2;
+                        std::wstring chName(wcharLen, L'\0');
+                        std::memcpy(&chName[0], mBuf.data() + off + 6, wcharLen * 2);
+                        while (!chName.empty() && chName.back() == L'\0') chName.pop_back();
+                        if (chName == L"RAPL_Package0_PKG") pkgIdx = i;
+                        else if (chName == L"RAPL_Package0_PP1") pp1Idx = i;
                     }
+                    off += 6 + nSize;
                 }
-                if (!accepted) CloseHandle(hEmi);
+                if (pkgIdx < 0 && pp1Idx < 0) continue;
+
+                std::vector<uint8_t> mData((size_t)chCount * 16, 0);
+                DWORD measBytes = 0;
+                if (!DeviceIoControl(hEmi.h, IOCTL_EMI_GET_MEASUREMENT, nullptr, 0, mData.data(), (DWORD)mData.size(), &measBytes, nullptr) || measBytes < (DWORD)mData.size()) {
+                    continue;
+                }
+
+                std::lock_guard<std::mutex> lock(EmiMutex);
+                DeviceHandle = hEmi.release();
+                PkgChannel = pkgIdx;
+                Pp1Channel = pp1Idx;
+                MeasBuffer = std::move(mData);
+                if (pkgIdx >= 0) {
+                    std::memcpy(&PrevPkgEnergy, MeasBuffer.data() + pkgIdx * 16, 8);
+                    std::memcpy(&PrevPkgTime, MeasBuffer.data() + pkgIdx * 16 + 8, 8);
+                }
+                if (pp1Idx >= 0) {
+                    std::memcpy(&PrevPp1Energy, MeasBuffer.data() + pp1Idx * 16, 8);
+                    std::memcpy(&PrevPp1Time, MeasBuffer.data() + pp1Idx * 16 + 8, 8);
+                }
+                IsReady.store(true);
+                break;
             }
-            SetupDiDestroyDeviceInfoList(devInfo);
         }
         SetEvent(ReadyEvent);
     });
+}
+
+double ComputeChannelWatts(int ch, uint64_t& prevE, uint64_t& prevT) {
+    if (ch < 0) return 0.0;
+    uint64_t e = 0, t = 0;
+    std::memcpy(&e, MeasBuffer.data() + ch * 16, 8);
+    std::memcpy(&t, MeasBuffer.data() + ch * 16 + 8, 8);
+    double watts = 0.0;
+    if (t > prevT && e >= prevE) {
+        watts = std::round((((double)(e - prevE) * PICOWATT_HOURS_PER_100NS_TO_WATTS) / (double)(t - prevT)) * 10.0) / 10.0;
+    }
+    prevE = e;
+    prevT = t;
+    return watts;
 }
 
 bool Sample(double& pkgWatts, double& igpuWatts) {
@@ -1397,26 +1467,8 @@ bool Sample(double& pkgWatts, double& igpuWatts) {
     if (!DeviceIoControl(DeviceHandle, IOCTL_EMI_GET_MEASUREMENT, nullptr, 0, MeasBuffer.data(), bufSz, &bytesRet, nullptr) || bytesRet < bufSz) {
         return false;
     }
-    if (PkgChannel >= 0) {
-        uint64_t e = 0, t = 0;
-        std::memcpy(&e, MeasBuffer.data() + PkgChannel * 16, 8);
-        std::memcpy(&t, MeasBuffer.data() + PkgChannel * 16 + 8, 8);
-        if (t > PrevPkgTime && e >= PrevPkgEnergy) {
-            pkgWatts = std::round((((double)(e - PrevPkgEnergy) * PICOWATT_HOURS_PER_100NS_TO_WATTS) / (double)(t - PrevPkgTime)) * 10.0) / 10.0;
-        }
-        PrevPkgEnergy = e;
-        PrevPkgTime = t;
-    }
-    if (Pp1Channel >= 0) {
-        uint64_t e = 0, t = 0;
-        std::memcpy(&e, MeasBuffer.data() + Pp1Channel * 16, 8);
-        std::memcpy(&t, MeasBuffer.data() + Pp1Channel * 16 + 8, 8);
-        if (t > PrevPp1Time && e >= PrevPp1Energy) {
-            igpuWatts = std::round((((double)(e - PrevPp1Energy) * PICOWATT_HOURS_PER_100NS_TO_WATTS) / (double)(t - PrevPp1Time)) * 10.0) / 10.0;
-        }
-        PrevPp1Energy = e;
-        PrevPp1Time = t;
-    }
+    pkgWatts = ComputeChannelWatts(PkgChannel, PrevPkgEnergy, PrevPkgTime);
+    igpuWatts = ComputeChannelWatts(Pp1Channel, PrevPp1Energy, PrevPp1Time);
     return true;
 }
 
@@ -1533,6 +1585,19 @@ int HdrSize = 0;
 int ResultSize = 0;
 double PageSizeBytes = 4096.0;
 
+bool QuerySegmentInfo(const CT_LUID& luid, uint32_t segId, CT_QS_SEG_INFO& outSeg) {
+    std::memset(QueryBuf.data(), 0, QueryBuf.size());
+    int32_t qSeg = 3;
+    int32_t sId = (int32_t)segId;
+    std::memcpy(QueryBuf.data() + 0, &qSeg, 4);
+    std::memcpy(QueryBuf.data() + 4, &luid.LowPart, 4);
+    std::memcpy(QueryBuf.data() + 8, &luid.HighPart, 4);
+    std::memcpy(QueryBuf.data() + HdrSize + ResultSize, &sId, 4);
+    if (pQueryStatistics(QueryBuf.data()) != 0) return false;
+    std::memcpy(&outSeg, QueryBuf.data() + HdrSize, sizeof(CT_QS_SEG_INFO));
+    return true;
+}
+
 void Init() {
     std::lock_guard<std::mutex> lock(D3dMutex);
     PERFORMANCE_INFORMATION pi{};
@@ -1544,7 +1609,6 @@ void Init() {
     HasCachedAdapters = true;
 
     HMODULE hGdi = GetModuleHandleW(L"gdi32.dll");
-    if (!hGdi) hGdi = LoadLibraryW(L"gdi32.dll");
     if (!hGdi) return;
     pEnumAdapters2 = (EnumAdapters2Fn)GetProcAddress(hGdi, "D3DKMTEnumAdapters2");
     pCloseAdapter = (CloseAdapterFn)GetProcAddress(hGdi, "D3DKMTCloseAdapter");
@@ -1568,7 +1632,7 @@ void Init() {
                 const auto& info = ads[i];
                 int64_t lk = ((int64_t)info.AdapterLuid.HighPart << 32) | info.AdapterLuid.LowPart;
                 if (seen.insert(lk).second) {
-                    std::fill(QueryBuf.begin(), QueryBuf.end(), 0);
+                    std::memset(QueryBuf.data(), 0, QueryBuf.size());
                     int32_t qType = 0;
                     std::memcpy(QueryBuf.data() + 0, &qType, 4);
                     std::memcpy(QueryBuf.data() + 4, &info.AdapterLuid.LowPart, 4);
@@ -1579,19 +1643,9 @@ void Init() {
                         AdapterEntry entry;
                         entry.Luid = info.AdapterLuid;
                         for (uint32_t s = 0; s < nbSegs; s++) {
-                            std::fill(QueryBuf.begin(), QueryBuf.end(), 0);
-                            int32_t qSeg = 3;
-                            int32_t segId = (int32_t)s;
-                            std::memcpy(QueryBuf.data() + 0, &qSeg, 4);
-                            std::memcpy(QueryBuf.data() + 4, &info.AdapterLuid.LowPart, 4);
-                            std::memcpy(QueryBuf.data() + 8, &info.AdapterLuid.HighPart, 4);
-                            std::memcpy(QueryBuf.data() + HdrSize + ResultSize, &segId, 4);
-                            if (pQueryStatistics(QueryBuf.data()) == 0) {
-                                CT_QS_SEG_INFO segInfo{};
-                                std::memcpy(&segInfo, QueryBuf.data() + HdrSize, sizeof(CT_QS_SEG_INFO));
-                                if (segInfo.Aperture == 1) {
-                                    entry.ApertureSegments.push_back(s);
-                                }
+                            CT_QS_SEG_INFO segInfo{};
+                            if (QuerySegmentInfo(info.AdapterLuid, s, segInfo) && segInfo.Aperture == 1) {
+                                entry.ApertureSegments.push_back(s);
                             }
                         }
                         if (!entry.ApertureSegments.empty()) {
@@ -1610,20 +1664,11 @@ double SampleMaxSharedMB() {
     std::lock_guard<std::mutex> lock(D3dMutex);
     if (!HasCachedAdapters || !pQueryStatistics || QueryBuf.empty()) return 0.0;
     double maxMb = 0.0;
-    for (size_t i = 0; i < CachedAdapters.size(); i++) {
-        const auto& ad = CachedAdapters[i];
+    for (const auto& ad : CachedAdapters) {
         uint64_t sharedBytes = 0;
-        for (size_t j = 0; j < ad.ApertureSegments.size(); j++) {
-            std::fill(QueryBuf.begin(), QueryBuf.end(), 0);
-            int32_t qSeg = 3;
-            int32_t segId = (int32_t)ad.ApertureSegments[j];
-            std::memcpy(QueryBuf.data() + 0, &qSeg, 4);
-            std::memcpy(QueryBuf.data() + 4, &ad.Luid.LowPart, 4);
-            std::memcpy(QueryBuf.data() + 8, &ad.Luid.HighPart, 4);
-            std::memcpy(QueryBuf.data() + HdrSize + ResultSize, &segId, 4);
-            if (pQueryStatistics(QueryBuf.data()) == 0) {
-                CT_QS_SEG_INFO segInfo{};
-                std::memcpy(&segInfo, QueryBuf.data() + HdrSize, sizeof(CT_QS_SEG_INFO));
+        for (uint32_t segId : ad.ApertureSegments) {
+            CT_QS_SEG_INFO segInfo{};
+            if (QuerySegmentInfo(ad.Luid, segId, segInfo)) {
                 sharedBytes += segInfo.BytesResident;
             }
         }
@@ -1813,7 +1858,7 @@ HANDLE ProbeReadyEvent = nullptr;
 
 std::vector<DisplayDeviceItem> CurrentMonitors;
 std::vector<BoundPhysicalMonitor> BoundMonitors;
-std::map<std::string, std::string> SavedFriendlyNames;
+std::unordered_map<std::string, std::string> SavedFriendlyNames;
 std::unordered_map<std::string, int> SavedVcpMasks;
 std::unordered_map<std::string, std::vector<int>> SavedColorPresets;
 std::vector<std::string> PendingCapKeys;
@@ -1843,16 +1888,27 @@ int ExtractGdiNumber(const std::string& dev) {
     return 999;
 }
 
-void ReleaseBoundMonitorsLocked() {
-    std::set<std::vector<PHYSICAL_MONITOR>*> destroyed;
-    for (auto& b : BoundMonitors) {
-        if (b.monitorSet && !b.monitorSet->empty() && destroyed.find(b.monitorSet.get()) == destroyed.end()) {
-            destroyed.insert(b.monitorSet.get());
-            DestroyPhysicalMonitors((DWORD)b.monitorSet->size(), b.monitorSet->data());
+void DestroyMonitorSets(const std::vector<std::shared_ptr<std::vector<PHYSICAL_MONITOR>>>& sets) {
+    std::vector<std::vector<PHYSICAL_MONITOR>*> destroyed;
+    destroyed.reserve(sets.size());
+    for (const auto& arr : sets) {
+        if (arr && !arr->empty() && std::find(destroyed.begin(), destroyed.end(), arr.get()) == destroyed.end()) {
+            destroyed.push_back(arr.get());
+            DestroyPhysicalMonitors((DWORD)arr->size(), arr->data());
         }
-        b.monitorSet.reset();
+    }
+}
+
+void ReleaseBoundMonitorsLocked() {
+    std::vector<std::shared_ptr<std::vector<PHYSICAL_MONITOR>>> sets;
+    sets.reserve(BoundMonitors.size());
+    for (auto& b : BoundMonitors) {
+        if (b.monitorSet) {
+            sets.push_back(std::move(b.monitorSet));
+        }
     }
     BoundMonitors.clear();
+    DestroyMonitorSets(sets);
 }
 
 std::string ExtractPnpIdFromDeviceString(const std::string& devId) {
@@ -1880,8 +1936,8 @@ bool IsInternalOutputTechnology(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech) {
 }
 
 bool QueryActiveInternalDisplays(
-    std::set<std::string>& outInternalGdiLower,
-    std::set<std::string>& outInternalPnpLower,
+    std::unordered_set<std::string>& outInternalGdiLower,
+    std::unordered_set<std::string>& outInternalPnpLower,
     std::string& outFirstInternalGdi)
 {
     outInternalGdiLower.clear();
@@ -1968,12 +2024,6 @@ std::string GetMonitorGeometryAndPnpId(
     return std::string();
 }
 
-std::string GetMonitorPnpId(HMONITOR hMonitor, std::string& gdiDevName, int& width, int& height) {
-    int left = 0, top = 0;
-    bool isPrimary = false;
-    return GetMonitorGeometryAndPnpId(hMonitor, gdiDevName, left, top, width, height, isPrimary);
-}
-
 std::string GetMonitorFriendlyNameFromEdid(const std::string& pnpId) {
     if (pnpId.empty()) return std::string();
     std::string lowerKey = ToLowerAscii(pnpId);
@@ -1984,19 +2034,19 @@ std::string GetMonitorFriendlyNameFromEdid(const std::string& pnpId) {
     }
 
     std::wstring subKey = L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\" + Utf8ToWide(pnpId);
-    HKEY hDisplay = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_READ, &hDisplay) == ERROR_SUCCESS) {
+    ScopedRegKey hDisplay;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_READ, &hDisplay.h) == ERROR_SUCCESS) {
         WCHAR subName[256];
         for (DWORD idx = 0;; idx++) {
             DWORD len = 256;
-            if (RegEnumKeyExW(hDisplay, idx, subName, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            if (RegEnumKeyExW(hDisplay.h, idx, subName, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
             std::wstring devParamPath = std::wstring(subName) + L"\\Device Parameters";
-            HKEY hParam = nullptr;
-            if (RegOpenKeyExW(hDisplay, devParamPath.c_str(), 0, KEY_READ, &hParam) == ERROR_SUCCESS) {
+            ScopedRegKey hParam;
+            if (RegOpenKeyExW(hDisplay.h, devParamPath.c_str(), 0, KEY_READ, &hParam.h) == ERROR_SUCCESS) {
                 BYTE edid[512]{};
                 DWORD edidLen = sizeof(edid);
                 DWORD type = 0;
-                if (RegQueryValueExW(hParam, L"EDID", nullptr, &type, edid, &edidLen) == ERROR_SUCCESS && edidLen >= 128) {
+                if (RegQueryValueExW(hParam.h, L"EDID", nullptr, &type, edid, &edidLen) == ERROR_SUCCESS && edidLen >= 128) {
                     for (DWORD off = 54; off <= 108; off += 18) {
                         if (off + 18 <= edidLen && edid[off] == 0 && edid[off + 1] == 0 && edid[off + 2] == 0 && edid[off + 3] == 0xFC) {
                             std::string name;
@@ -2005,11 +2055,8 @@ std::string GetMonitorFriendlyNameFromEdid(const std::string& pnpId) {
                                 if (c == '\n' || c == '\r' || c == '\0') break;
                                 name.push_back(c);
                             }
-                            while (!name.empty() && name.back() == ' ') name.pop_back();
-                            while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+                            TrimAscii(name);
                             if (!name.empty()) {
-                                RegCloseKey(hParam);
-                                RegCloseKey(hDisplay);
                                 std::lock_guard<std::mutex> lock(SyncMutex);
                                 EdidNameCache[lowerKey] = name;
                                 return name;
@@ -2017,10 +2064,8 @@ std::string GetMonitorFriendlyNameFromEdid(const std::string& pnpId) {
                         }
                     }
                 }
-                RegCloseKey(hParam);
             }
         }
-        RegCloseKey(hDisplay);
     }
     return std::string();
 }
@@ -2034,40 +2079,35 @@ struct DISPLAY_BRIGHTNESS {
 #pragma pack(pop)
 
 DWORD SetLcdBrightnessKernel(uint8_t level) {
-    HANDLE hLcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hLcd == INVALID_HANDLE_VALUE) {
-        hLcd = CreateFileW(L"\\\\.\\LCD", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hLcd == INVALID_HANDLE_VALUE) return GetLastError();
+    ScopedWinHandle hLcd{ CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr) };
+    if (hLcd.h == INVALID_HANDLE_VALUE) {
+        hLcd.reset(CreateFileW(L"\\\\.\\LCD", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+        if (hLcd.h == INVALID_HANDLE_VALUE) return GetLastError();
     }
     DISPLAY_BRIGHTNESS db{ 3, level, level };
     DWORD retBytes = 0;
-    BOOL ok = DeviceIoControl(hLcd, 0x23049Cu, &db, sizeof(db), nullptr, 0, &retBytes, nullptr);
-    DWORD err = ok ? 0 : GetLastError();
+    BOOL ok = DeviceIoControl(hLcd.h, 0x23049Cu, &db, sizeof(db), nullptr, 0, &retBytes, nullptr);
     if (!ok) {
         db.ucDisplayPolicy = 1;
-        ok = DeviceIoControl(hLcd, 0x23049Cu, &db, sizeof(db), nullptr, 0, &retBytes, nullptr);
-        err = ok ? 0 : GetLastError();
+        ok = DeviceIoControl(hLcd.h, 0x23049Cu, &db, sizeof(db), nullptr, 0, &retBytes, nullptr);
     }
-    CloseHandle(hLcd);
-    return err;
+    return ok ? 0 : GetLastError();
 }
 
 DWORD QueryLcdBrightness(uint8_t& level) {
     level = 50;
-    HANDLE hLcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hLcd == INVALID_HANDLE_VALUE) {
-        hLcd = CreateFileW(L"\\\\.\\LCD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hLcd == INVALID_HANDLE_VALUE) return GetLastError();
+    ScopedWinHandle hLcd{ CreateFileW(L"\\\\.\\LCD", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr) };
+    if (hLcd.h == INVALID_HANDLE_VALUE) {
+        hLcd.reset(CreateFileW(L"\\\\.\\LCD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+        if (hLcd.h == INVALID_HANDLE_VALUE) return GetLastError();
     }
     DISPLAY_BRIGHTNESS db{};
     DWORD retBytes = 0;
-    BOOL ok = DeviceIoControl(hLcd, 0x230498u, nullptr, 0, &db, sizeof(db), &retBytes, nullptr);
-    DWORD err = ok ? 0 : GetLastError();
+    BOOL ok = DeviceIoControl(hLcd.h, 0x230498u, nullptr, 0, &db, sizeof(db), &retBytes, nullptr);
     if (ok) {
         level = (db.ucDisplayPolicy == 2) ? db.ucDCBrightness : db.ucACBrightness;
     }
-    CloseHandle(hLcd);
-    return err;
+    return ok ? 0 : GetLastError();
 }
 
 bool ApplyInternalCalibrationRamp(const std::string& gdiDeviceName, int contrastVal, int rGain, int gGain, int bGain, int softwareBrightVal = 100) {
@@ -2098,34 +2138,34 @@ bool ApplyInternalCalibrationRamp(const std::string& gdiDeviceName, int contrast
     return ok != FALSE;
 }
 
-bool ApplyGammaBrightness(const std::string& gdiDeviceName, int val, int contrastVal = 50, int rGain = 50, int gGain = 50, int bGain = 50) {
-    if (gdiDeviceName.empty()) return false;
-    return ApplyInternalCalibrationRamp(gdiDeviceName, contrastVal, rGain, gGain, bGain, val);
-}
-
 void SetInternalDisplayCalibration(int contrast, int r, int g, int b) {
     std::string targetGdi;
     bool hasBoundInternal = false;
+    int cVal = 50, rVal = 50, gVal = 50, bVal = 50;
     {
         std::lock_guard<std::mutex> lock(SyncMutex);
-        if (contrast >= 0) internalContrast = std::max(0, std::min(100, contrast));
-        if (r >= 0) internalGainR = std::max(0, std::min(100, r));
-        if (g >= 0) internalGainG = std::max(0, std::min(100, g));
-        if (b >= 0) internalGainB = std::max(0, std::min(100, b));
+        if (contrast >= 0) internalContrast = ClampPercent(contrast);
+        if (r >= 0) internalGainR = ClampPercent(r);
+        if (g >= 0) internalGainG = ClampPercent(g);
+        if (b >= 0) internalGainB = ClampPercent(b);
+        cVal = internalContrast;
+        rVal = internalGainR;
+        gVal = internalGainG;
+        bVal = internalGainB;
         for (auto& m : CurrentMonitors) {
             if (m.isInternal) {
-                m.contrast = internalContrast;
-                m.gainR = internalGainR;
-                m.gainG = internalGainG;
-                m.gainB = internalGainB;
+                m.contrast = cVal;
+                m.gainR = rVal;
+                m.gainG = gVal;
+                m.gainB = bVal;
                 targetGdi = m.gdiDevice;
                 hasBoundInternal = true;
             }
         }
     }
     if (!hasBoundInternal) {
-        std::set<std::string> internalGdiSet;
-        std::set<std::string> internalPnpSet;
+        std::unordered_set<std::string> internalGdiSet;
+        std::unordered_set<std::string> internalPnpSet;
         std::string firstInternalGdi;
         if (QueryActiveInternalDisplays(internalGdiSet, internalPnpSet, firstInternalGdi)) {
             if (firstInternalGdi.empty()) {
@@ -2135,7 +2175,7 @@ void SetInternalDisplayCalibration(int contrast, int r, int g, int b) {
         }
     }
     if (targetGdi.empty()) targetGdi = "\\\\.\\DISPLAY1";
-    ApplyInternalCalibrationRamp(targetGdi, internalContrast, internalGainR, internalGainG, internalGainB, 100);
+    ApplyInternalCalibrationRamp(targetGdi, cVal, rVal, gVal, bVal, 100);
 }
 
 bool InvokeWmiSetBrightness(uint8_t val) {
@@ -2278,13 +2318,7 @@ std::vector<int> ReadMonitorSupportedColorPresets(HANDLE hPhys) {
 void RequestEmpiricalProbe(int probeId = 0, bool forceRebind = false);
 void RequestAsyncColorPresetDiscovery(const std::vector<std::string>& cacheKeys);
 
-void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyNames, bool signalWake = false) {
-    if (friendlyNames && friendlyNames != &SavedFriendlyNames) {
-        for (const auto& kvp : *friendlyNames) {
-            SavedFriendlyNames[kvp.first] = kvp.second;
-        }
-    }
-
+void BindPhysicalMonitors(bool signalWake = false) {
     struct RawEnumEntry {
         HMONITOR hMonitor;
         std::string gdiDev;
@@ -2319,8 +2353,8 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
             return ExtractGdiNumber(a) < ExtractGdiNumber(b);
         });
 
-    std::set<std::string> ccdInternalGdi;
-    std::set<std::string> ccdInternalPnp;
+    std::unordered_set<std::string> ccdInternalGdi;
+    std::unordered_set<std::string> ccdInternalPnp;
     std::string ccdFirstInternalGdi;
     const bool hasCcd = QueryActiveInternalDisplays(ccdInternalGdi, ccdInternalPnp, ccdFirstInternalGdi);
 
@@ -2329,11 +2363,51 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
     int ddcIndex = 0;
 
     std::vector<DisplayDeviceItem> prevMonitors;
+    std::unordered_map<std::string, std::string> friendlyNamesSnap;
+    std::unordered_map<std::string, std::vector<int>> colorPresetsSnap;
+    std::string savedInternalPnpSnap;
+    int intC = 50, intR = 50, intG = 50, intB = 50;
     {
         std::lock_guard<std::mutex> lock(SyncMutex);
         prevMonitors = CurrentMonitors;
+        friendlyNamesSnap = SavedFriendlyNames;
+        colorPresetsSnap = SavedColorPresets;
+        savedInternalPnpSnap = SavedInternalPnpId;
+        intC = internalContrast;
+        intR = internalGainR;
+        intG = internalGainG;
+        intB = internalGainB;
         ReleaseBoundMonitorsLocked();
     }
+
+    auto resolveFriendlyName = [&](const std::string& pnp, const std::string& fallback) -> std::string {
+        if (!pnp.empty()) {
+            auto itFn = friendlyNamesSnap.find(pnp);
+            if (itFn != friendlyNamesSnap.end() && !itFn->second.empty()) return itFn->second;
+        }
+        return fallback;
+    };
+
+    auto makeBound = [&](std::string id, HANDLE hPhys, std::shared_ptr<std::vector<PHYSICAL_MONITOR>> monSet,
+                         std::string gdiDev, std::string pnp, std::string name, int winNum,
+                         int left, int top, int width, int height, bool isPrimary, bool isInternal, int initBright) {
+        BoundPhysicalMonitor b;
+        b.id = std::move(id);
+        b.hPhys = hPhys;
+        b.monitorSet = std::move(monSet);
+        b.gdiDevice = std::move(gdiDev);
+        b.pnpId = std::move(pnp);
+        b.name = std::move(name);
+        b.windowsDisplayNumber = winNum;
+        b.left = left;
+        b.top = top;
+        b.width = width;
+        b.height = height;
+        b.isPrimary = isPrimary;
+        b.isInternal = isInternal;
+        b.initialBrightness = initBright;
+        return b;
+    };
 
     try {
         for (size_t mIdx = 0; mIdx < enumState.items.size(); mIdx++) {
@@ -2352,37 +2426,22 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
                     (!lowerPnp.empty() && ccdInternalPnp.count(lowerPnp) > 0);
             } else {
                 isInternalMatch =
-                    (!SavedInternalPnpId.empty() && EqualsCaseInsensitive(SavedInternalPnpId, raw.pnpId)) ||
+                    (!savedInternalPnpSnap.empty() && EqualsCaseInsensitive(savedInternalPnpSnap, raw.pnpId)) ||
                     (!raw.gdiDev.empty() && ContainsCaseInsensitive(raw.gdiDev, "DISPLAY1"));
             }
 
             uint8_t curLcd = 50;
             if (isInternalMatch && QueryLcdBrightness(curLcd) == 0) {
                 if (!raw.pnpId.empty()) {
+                    savedInternalPnpSnap = raw.pnpId;
+                    std::lock_guard<std::mutex> lock(SyncMutex);
                     SavedInternalPnpId = raw.pnpId;
                 }
-                std::string modelName = "Internal Display";
-                if (!raw.pnpId.empty()) {
-                    auto itFn = SavedFriendlyNames.find(raw.pnpId);
-                    if (itFn != SavedFriendlyNames.end() && !itFn->second.empty()) modelName = itFn->second;
-                }
                 std::string canonicalId = !raw.pnpId.empty() ? raw.pnpId : (!raw.gdiDev.empty() ? raw.gdiDev : "internal");
-
-                BoundPhysicalMonitor b;
-                b.id = canonicalId;
-                b.hPhys = nullptr;
-                b.gdiDevice = raw.gdiDev;
-                b.pnpId = raw.pnpId;
-                b.name = modelName;
-                b.windowsDisplayNumber = winNum;
-                b.left = raw.left;
-                b.top = raw.top;
-                b.width = raw.width;
-                b.height = raw.height;
-                b.isPrimary = raw.isPrimary;
-                b.isInternal = true;
-                b.initialBrightness = (int)curLcd;
-                boundList.push_back(std::move(b));
+                boundList.push_back(makeBound(
+                    std::move(canonicalId), nullptr, nullptr, raw.gdiDev, raw.pnpId,
+                    resolveFriendlyName(raw.pnpId, "Internal Display"), winNum,
+                    raw.left, raw.top, raw.width, raw.height, raw.isPrimary, true, (int)curLcd));
                 ddcIndex++;
                 continue;
             }
@@ -2393,34 +2452,15 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
                 if (GetPhysicalMonitorsFromHMONITOR(raw.hMonitor, count, physSet->data())) {
                     allocatedSets.push_back(physSet);
                     for (DWORD i = 0; i < count; i++) {
-                        HANDLE hPhys = (*physSet)[i].hPhysicalMonitor;
-                        std::string modelName = "Monitor " + std::to_string(winNum);
-                        if (!raw.pnpId.empty()) {
-                            auto itFn = SavedFriendlyNames.find(raw.pnpId);
-                            if (itFn != SavedFriendlyNames.end() && !itFn->second.empty()) modelName = itFn->second;
-                        }
                         std::string canonicalId = !raw.pnpId.empty() ? raw.pnpId : (!raw.gdiDev.empty() ? raw.gdiDev : ("mon_" + std::to_string(ddcIndex)));
-
-                        BoundPhysicalMonitor b;
-                        b.id = canonicalId;
-                        b.hPhys = hPhys;
-                        b.monitorSet = physSet;
-                        b.gdiDevice = raw.gdiDev;
-                        b.pnpId = raw.pnpId;
-                        b.name = modelName;
-                        b.windowsDisplayNumber = winNum;
-                        b.left = raw.left;
-                        b.top = raw.top;
-                        b.width = raw.width;
-                        b.height = raw.height;
-                        b.isPrimary = raw.isPrimary;
-                        b.isInternal = false;
-                        b.initialBrightness = -1;
+                        BoundPhysicalMonitor b = makeBound(
+                            canonicalId, (*physSet)[i].hPhysicalMonitor, physSet, raw.gdiDev, raw.pnpId,
+                            resolveFriendlyName(raw.pnpId, "Monitor " + std::to_string(winNum)), winNum,
+                            raw.left, raw.top, raw.width, raw.height, raw.isPrimary, false, -1);
                         std::string presetCacheKey = ToLowerAscii(!b.pnpId.empty() ? b.pnpId : b.id);
                         if (!presetCacheKey.empty()) {
-                            std::lock_guard<std::mutex> lock(SyncMutex);
-                            auto itCap = SavedColorPresets.find(presetCacheKey);
-                            if (itCap != SavedColorPresets.end()) {
+                            auto itCap = colorPresetsSnap.find(presetCacheKey);
+                            if (itCap != colorPresetsSnap.end()) {
                                 b.supportedColorPresets = itCap->second;
                             }
                         }
@@ -2439,12 +2479,7 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
         if (shouldSynthesizeInternal) {
             uint8_t curLcd = 50;
             if (QueryLcdBrightness(curLcd) == 0) {
-                std::string intPnp = !SavedInternalPnpId.empty() ? SavedInternalPnpId : "Internal_Panel";
-                std::string intModel = "Internal Display";
-                if (!SavedInternalPnpId.empty()) {
-                    auto itFn = SavedFriendlyNames.find(SavedInternalPnpId);
-                    if (itFn != SavedFriendlyNames.end() && !itFn->second.empty()) intModel = itFn->second;
-                }
+                std::string intPnp = !savedInternalPnpSnap.empty() ? savedInternalPnpSnap : "Internal_Panel";
                 std::string intGdi = !ccdFirstInternalGdi.empty()
                     ? ccdFirstInternalGdi
                     : ((!enumState.activeGdiDevices.empty() && ContainsCaseInsensitive(enumState.activeGdiDevices[0], "DISPLAY1"))
@@ -2465,22 +2500,10 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
                         break;
                     }
                 }
-
-                BoundPhysicalMonitor b;
-                b.id = intPnp;
-                b.hPhys = nullptr;
-                b.gdiDevice = intGdi;
-                b.pnpId = intPnp;
-                b.name = intModel;
-                b.windowsDisplayNumber = winNum;
-                b.left = intLeft;
-                b.top = intTop;
-                b.width = intWidth;
-                b.height = intHeight;
-                b.isPrimary = intPrimary;
-                b.isInternal = true;
-                b.initialBrightness = (int)curLcd;
-                boundList.push_back(std::move(b));
+                boundList.push_back(makeBound(
+                    intPnp, nullptr, nullptr, std::move(intGdi), intPnp,
+                    resolveFriendlyName(savedInternalPnpSnap, "Internal Display"), winNum,
+                    intLeft, intTop, intWidth, intHeight, intPrimary, true, (int)curLcd));
             }
         }
 
@@ -2507,10 +2530,10 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
             item.isInternal = b.isInternal;
             if (b.isInternal) {
                 item.brightness = b.initialBrightness;
-                item.contrast = internalContrast;
-                item.gainR = internalGainR;
-                item.gainG = internalGainG;
-                item.gainB = internalGainB;
+                item.contrast = intC;
+                item.gainR = intR;
+                item.gainG = intG;
+                item.gainB = intB;
             } else {
                 int bestPrevIdx = -1;
                 for (size_t pIdx = 0; pIdx < prevMonitors.size(); pIdx++) {
@@ -2559,13 +2582,7 @@ void BindPhysicalMonitors(const std::map<std::string, std::string>* friendlyName
         allocatedSets.clear();
         if (signalWake && WakeSignal) SetEvent(WakeSignal);
     } catch (...) {
-        std::set<std::vector<PHYSICAL_MONITOR>*> destroyed;
-        for (auto& arr : allocatedSets) {
-            if (arr && !arr->empty() && destroyed.find(arr.get()) == destroyed.end()) {
-                destroyed.insert(arr.get());
-                DestroyPhysicalMonitors((DWORD)arr->size(), arr->data());
-            }
-        }
+        DestroyMonitorSets(allocatedSets);
     }
 }
 
@@ -2596,7 +2613,7 @@ bool ExecuteWithReprobe(BoundPhysicalMonitor& target, bool& hasTarget, Fn&& acti
 
     {
         std::lock_guard<std::mutex> pLock(ProbeMutex);
-        BindPhysicalMonitors(&SavedFriendlyNames, false);
+        BindPhysicalMonitors(false);
     }
     {
         std::lock_guard<std::mutex> sLock(SyncMutex);
@@ -2615,24 +2632,35 @@ bool WriteVcpWithRetry(BoundPhysicalMonitor& target, bool& hasTarget, uint8_t co
 }
 
 bool SetBrightnessTiered(BoundPhysicalMonitor& target, bool& hasTarget, int val) {
-    DWORD v = (DWORD)std::max(0, std::min(100, val));
+    DWORD v = (DWORD)ClampPercent(val);
     return ExecuteWithReprobe(target, hasTarget, [&](HANDLE hPhys) {
         return (SetMonitorBrightness(hPhys, v) != FALSE) || (SetVCPFeature(hPhys, 0x10, v) != FALSE);
     });
 }
 
 bool SetContrastTiered(BoundPhysicalMonitor& target, bool& hasTarget, int val) {
-    DWORD v = (DWORD)std::max(0, std::min(100, val));
+    DWORD v = (DWORD)ClampPercent(val);
     return ExecuteWithReprobe(target, hasTarget, [&](HANDLE hPhys) {
         return (SetMonitorContrast(hPhys, v) != FALSE) || (SetVCPFeature(hPhys, 0x12, v) != FALSE);
     });
 }
 
 bool SetGainTiered(BoundPhysicalMonitor& target, bool& hasTarget, MC_GAIN_TYPE gainType, uint8_t vcpCode, int val) {
-    DWORD v = (DWORD)std::max(0, std::min(100, val));
+    DWORD v = (DWORD)ClampPercent(val);
     return ExecuteWithReprobe(target, hasTarget, [&](HANDLE hPhys) {
         return (SetMonitorRedGreenOrBlueGain(hPhys, gainType, v) != FALSE) || (SetVCPFeature(hPhys, vcpCode, v) != FALSE);
     });
+}
+
+template <typename Fn>
+void UpdateMonitorLocked(const std::string& targetId, Fn&& fn) {
+    std::lock_guard<std::mutex> lock(SyncMutex);
+    for (auto& m : CurrentMonitors) {
+        if (m.id == targetId) {
+            fn(m);
+            break;
+        }
+    }
 }
 
 bool ApplyControl(const std::string& monitorId, const std::string& control, int val,
@@ -2647,7 +2675,7 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
     if (!hasTarget) {
         {
             std::lock_guard<std::mutex> pLock(ProbeMutex);
-            BindPhysicalMonitors(&SavedFriendlyNames, false);
+            BindPhysicalMonitors(false);
         }
         std::lock_guard<std::mutex> sLock(SyncMutex);
         hasTarget = FindBoundTargetLocked(monitorId, pnpId, gdiDev, isInt, target);
@@ -2656,15 +2684,22 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
 
     std::string ctrl;
     for (char c : control) {
-        if (c != '_') ctrl.push_back((c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c);
+        if (c != '_') ctrl.push_back(AsciiLower(c));
     }
 
     if (hasTarget && target.isInternal) {
         if (ctrl == "brightness") {
-            uint8_t bVal = (uint8_t)std::max(0, std::min(100, val));
+            uint8_t bVal = (uint8_t)ClampPercent(val);
             bool ok = (SetLcdBrightnessKernel(bVal) == 0);
             if (!ok) ok = InvokeWmiSetBrightness(bVal);
-            if (!ok) ok = ApplyGammaBrightness(target.gdiDevice, (int)bVal, internalContrast, internalGainR, internalGainG, internalGainB);
+            if (!ok && !target.gdiDevice.empty()) {
+                int intC, intR, intG, intB;
+                {
+                    std::lock_guard<std::mutex> lock(SyncMutex);
+                    intC = internalContrast; intR = internalGainR; intG = internalGainG; intB = internalGainB;
+                }
+                ok = ApplyInternalCalibrationRamp(target.gdiDevice, intC, intR, intG, intB, (int)bVal);
+            }
             if (ok) {
                 std::lock_guard<std::mutex> lock(SyncMutex);
                 for (auto& m : CurrentMonitors) {
@@ -2676,11 +2711,11 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             }
             return ok;
         } else if (ctrl == "contrast" || ctrl == "gainr" || ctrl == "gaing" || ctrl == "gainb") {
-            int c = (ctrl == "contrast") ? val : -1;
-            int r = (ctrl == "gainr") ? val : -1;
-            int g = (ctrl == "gaing") ? val : -1;
-            int b = (ctrl == "gainb") ? val : -1;
-            SetInternalDisplayCalibration(c, r, g, b);
+            SetInternalDisplayCalibration(
+                ctrl == "contrast" ? val : -1,
+                ctrl == "gainr" ? val : -1,
+                ctrl == "gaing" ? val : -1,
+                ctrl == "gainb" ? val : -1);
             return true;
         }
         return false;
@@ -2691,35 +2726,22 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
     bool ddcOk = false;
     if (ctrl == "brightness") {
         ddcOk = SetBrightnessTiered(target, hasTarget, val);
-        if (!ddcOk && hasTarget) ddcOk = ApplyGammaBrightness(target.gdiDevice, val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.brightness = val; break; }
+        if (!ddcOk && hasTarget && !target.gdiDevice.empty()) {
+            ddcOk = ApplyInternalCalibrationRamp(target.gdiDevice, 50, 50, 50, 50, val);
         }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.brightness = val; });
     } else if (ctrl == "contrast") {
         ddcOk = SetContrastTiered(target, hasTarget, val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.contrast = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.contrast = val; });
     } else if (ctrl == "gainr") {
         ddcOk = SetGainTiered(target, hasTarget, MC_RED_GAIN, 0x16, val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.gainR = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.gainR = val; });
     } else if (ctrl == "gaing") {
         ddcOk = SetGainTiered(target, hasTarget, MC_GREEN_GAIN, 0x18, val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.gainG = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.gainG = val; });
     } else if (ctrl == "gainb") {
         ddcOk = SetGainTiered(target, hasTarget, MC_BLUE_GAIN, 0x1A, val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.gainB = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.gainB = val; });
     } else if (ctrl == "colorpreset") {
         int targetVal = val;
         if (!target.supportedColorPresets.empty()) {
@@ -2727,13 +2749,9 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
                 return std::find(target.supportedColorPresets.begin(), target.supportedColorPresets.end(), code) != target.supportedColorPresets.end();
             };
             if (!hasCode(targetVal)) {
-                if (targetVal == 11 && hasCode(12)) {
-                    targetVal = 12;
-                } else if (targetVal == 12 && hasCode(11)) {
-                    targetVal = 11;
-                } else {
-                    return false;
-                }
+                if (targetVal == 11 && hasCode(12)) targetVal = 12;
+                else if (targetVal == 12 && hasCode(11)) targetVal = 11;
+                else return false;
             }
         }
         ddcOk = WriteVcpWithRetry(target, hasTarget, 0x14, (uint32_t)targetVal);
@@ -2747,29 +2765,19 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
                 if (GetVCPFeatureAndVCPFeatureReply(hp, 0x18, &pv, &cur, &mx)) gG = (int)cur;
                 if (GetVCPFeatureAndVCPFeatureReply(hp, 0x1A, &pv, &cur, &mx)) bG = (int)cur;
             }
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) {
-                if (m.id == target.id) {
-                    m.colorPreset = targetVal;
-                    if (rG >= 0) m.gainR = rG;
-                    if (gG >= 0) m.gainG = gG;
-                    if (bG >= 0) m.gainB = bG;
-                    break;
-                }
-            }
+            UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) {
+                m.colorPreset = targetVal;
+                if (rG >= 0) m.gainR = rG;
+                if (gG >= 0) m.gainG = gG;
+                if (bG >= 0) m.gainB = bG;
+            });
         }
     } else if (ctrl == "inputsource") {
         ddcOk = WriteVcpWithRetry(target, hasTarget, 0x60, (uint32_t)val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.inputSource = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.inputSource = val; });
     } else if (ctrl == "overdrive") {
         ddcOk = WriteVcpWithRetry(target, hasTarget, 0xE8, (uint32_t)val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.overdrive = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.overdrive = val; });
     } else if (ctrl == "strobing") {
         uint8_t mprtCode = (hasTarget && StartsWithCaseInsensitive(target.pnpId, "ACR")) ? 0xE5 : 0xEF;
         ddcOk = WriteVcpWithRetry(target, hasTarget, mprtCode, (uint32_t)val);
@@ -2777,30 +2785,15 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
             uint8_t altCode = (mprtCode == 0xE5) ? 0xEF : 0xE5;
             ddcOk = WriteVcpWithRetry(target, hasTarget, altCode, (uint32_t)val);
         }
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) {
-                if (m.id == target.id) { m.strobing = val; break; }
-            }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.strobing = val; });
     } else if (ctrl == "freesync") {
-        if (hasTarget && StartsWithCaseInsensitive(target.pnpId, "LEN")) {
-            return false;
-        }
+        if (hasTarget && StartsWithCaseInsensitive(target.pnpId, "LEN")) return false;
         ddcOk = WriteVcpWithRetry(target, hasTarget, 0xEA, (uint32_t)val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.freeSync = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.freeSync = val; });
     } else if (ctrl == "dcr") {
-        if (!hasTarget || !StartsWithCaseInsensitive(target.pnpId, "LEN")) {
-            return false;
-        }
+        if (!hasTarget || !StartsWithCaseInsensitive(target.pnpId, "LEN")) return false;
         ddcOk = WriteVcpWithRetry(target, hasTarget, 0xEA, (uint32_t)val);
-        if (ddcOk && hasTarget) {
-            std::lock_guard<std::mutex> lock(SyncMutex);
-            for (auto& m : CurrentMonitors) if (m.id == target.id) { m.dcr = val; break; }
-        }
+        if (ddcOk && hasTarget) UpdateMonitorLocked(target.id, [&](DisplayDeviceItem& m) { m.dcr = val; });
     }
     if (reboundMissing) {
         RequestEmpiricalProbe(CompletedProbeId.load(), false);
@@ -2818,240 +2811,252 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
     std::vector<TelemetryUpdateItem> updates(snapshot.size());
     std::vector<std::thread> threads;
 
-    for (size_t i = 0; i < snapshot.size(); i++) {
-        size_t idx = i;
-        const auto bound = snapshot[idx];
-        updates[idx].id = bound.id;
-        updates[idx].isInternal = bound.isInternal;
-        if (bound.isInternal && bound.initialBrightness >= 0) {
-            updates[idx].curLcd = (uint8_t)bound.initialBrightness;
+    auto probeInternal = [&](size_t idx) {
+        const auto& bound = snapshot[idx];
+        auto& u = updates[idx];
+        if (!bound.pnpId.empty()) {
+            u.friendlyName = GetMonitorFriendlyNameFromEdid(bound.pnpId);
+        }
+        uint8_t curLcd = u.curLcd > 0 ? u.curLcd : 50;
+        if (QueryLcdBrightness(curLcd) == 0) {
+            u.curLcd = curLcd;
+        }
+        u.vcpMask = 0;
+    };
+
+    auto probeExternal = [&](size_t idx) {
+        const auto& bound = snapshot[idx];
+        auto& u = updates[idx];
+        HANDLE hPhys = bound.hPhys;
+        MC_VCP_CODE_TYPE pvct;
+        DWORD vCur = 0, vMax = 0, hlMin = 0, hlCur = 0, hlMax = 0;
+        bool hasBright = false; DWORD brightCur = 0, brightMax = 0;
+        bool hasContrast = false; DWORD contrastCur = 0, contrastMax = 0;
+        bool hasPreset = false; DWORD presetCur = 0, presetMax = 0;
+        bool hasPrev = false; DWORD prevCur = 0, prevMax = 0;
+        int discoveredMask = 0;
+
+        // 1. Empirical Brightness (always probed; allows initial stdin config time to populate VCP mask cache)
+        if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x10, &pvct, &vCur, &vMax)) {
+            u.brightVal = (int)vCur;
+            hasBright = true; brightCur = vCur; brightMax = vMax;
+            hasPrev = true; prevCur = vCur; prevMax = vMax;
+        } else if (GetMonitorBrightness(hPhys, &hlMin, &hlCur, &hlMax)) {
+            u.brightVal = (int)hlCur;
+            hasBright = true; brightCur = hlCur; brightMax = hlMax;
+            hasPrev = true; prevCur = hlCur; prevMax = hlMax;
         }
 
-        if (bound.isInternal) {
-            threads.emplace_back([&, idx, bound]() {
-                auto& u = updates[idx];
-                if (!bound.pnpId.empty()) {
-                    u.friendlyName = GetMonitorFriendlyNameFromEdid(bound.pnpId);
+        int cachedMask = -1;
+        bool needCapPresets = forceFullDiscovery;
+        std::string capCacheKey = ToLowerAscii(!bound.pnpId.empty() ? bound.pnpId : bound.id);
+        u.capCacheKey = capCacheKey;
+        {
+            std::lock_guard<std::mutex> lock(SyncMutex);
+            if (!forceFullDiscovery && !capCacheKey.empty()) {
+                auto itMask = SavedVcpMasks.find(capCacheKey);
+                if (itMask != SavedVcpMasks.end() && itMask->second >= 0) {
+                    cachedMask = itMask->second;
                 }
-                uint8_t curLcd = u.curLcd > 0 ? u.curLcd : 50;
-                if (QueryLcdBrightness(curLcd) == 0) {
-                    u.curLcd = curLcd;
-                }
-                u.vcpMask = 0;
-            });
-            continue;
-        }
-
-        threads.emplace_back([&, idx, bound, forceFullDiscovery]() {
-            auto& u = updates[idx];
-            HANDLE hPhys = bound.hPhys;
-            MC_VCP_CODE_TYPE pvct;
-            DWORD vCur = 0, vMax = 0, hlMin = 0, hlCur = 0, hlMax = 0;
-            bool hasBright = false; DWORD brightCur = 0, brightMax = 0;
-            bool hasContrast = false; DWORD contrastCur = 0, contrastMax = 0;
-            bool hasPreset = false; DWORD presetCur = 0, presetMax = 0;
-            bool hasPrev = false; DWORD prevCur = 0, prevMax = 0;
-            int discoveredMask = 0;
-
-            // 1. Empirical Brightness (always probed; allows initial stdin config time to populate VCP mask cache)
-            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x10, &pvct, &vCur, &vMax)) {
-                u.brightVal = (int)vCur;
-                hasBright = true; brightCur = vCur; brightMax = vMax;
-                hasPrev = true; prevCur = vCur; prevMax = vMax;
-            } else if (GetMonitorBrightness(hPhys, &hlMin, &hlCur, &hlMax)) {
-                u.brightVal = (int)hlCur;
-                hasBright = true; brightCur = hlCur; brightMax = hlMax;
-                hasPrev = true; prevCur = hlCur; prevMax = hlMax;
-            }
-
-            int cachedMask = -1;
-            bool needCapPresets = forceFullDiscovery;
-            std::string capCacheKey = ToLowerAscii(!bound.pnpId.empty() ? bound.pnpId : bound.id);
-            u.capCacheKey = capCacheKey;
-            {
-                std::lock_guard<std::mutex> lock(SyncMutex);
-                if (!forceFullDiscovery && !capCacheKey.empty()) {
-                    auto itMask = SavedVcpMasks.find(capCacheKey);
-                    if (itMask != SavedVcpMasks.end() && itMask->second >= 0) {
-                        cachedMask = itMask->second;
-                    }
-                    auto itCap = SavedColorPresets.find(capCacheKey);
-                    if (itCap != SavedColorPresets.end()) {
-                        u.colorPresets = itCap->second;
-                        u.hasColorPresets = true;
-                    } else {
-                        needCapPresets = true;
-                    }
+                auto itCap = SavedColorPresets.find(capCacheKey);
+                if (itCap != SavedColorPresets.end()) {
+                    u.colorPresets = itCap->second;
+                    u.hasColorPresets = true;
                 } else {
                     needCapPresets = true;
                 }
+            } else {
+                needCapPresets = true;
             }
-            bool hasMask = (cachedMask >= 0);
+        }
+        bool hasMask = (cachedMask >= 0);
 
-            // 2. Empirical Color Preset (slow MCCS 14(...) capabilities run async post-probe if uncached)
-            if (!hasMask || (cachedMask & VCP_MASK_COLOR_PRESET) != 0) {
-                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x14, &pvct, &vCur, &vMax)) {
-                    u.preset = (int)vCur;
-                    discoveredMask |= VCP_MASK_COLOR_PRESET;
-                    hasPreset = true; presetCur = vCur; presetMax = vMax;
-                    hasPrev = true; prevCur = vCur; prevMax = vMax;
-                    if (needCapPresets && !capCacheKey.empty()) {
-                        u.needCapDiscovery = true;
-                    }
-                }
-            }
-
-            // 3. Empirical RGB Gains when User/Custom mode active (or preset unavailable)
-            if ((!hasMask || (cachedMask & VCP_MASK_COLOR_PRESET) != 0) && (u.preset == 11 || u.preset == 12 || u.preset < 0)) {
-                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x16, &pvct, &vCur, &vMax)) {
-                    u.rGain = (int)vCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = vCur; prevMax = vMax;
-                } else if (GetMonitorRedGreenOrBlueGain(hPhys, MC_RED_GAIN, &hlMin, &hlCur, &hlMax)) {
-                    u.rGain = (int)hlCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = hlCur; prevMax = hlMax;
-                }
-
-                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x18, &pvct, &vCur, &vMax)) {
-                    u.gGain = (int)vCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = vCur; prevMax = vMax;
-                } else if (GetMonitorRedGreenOrBlueGain(hPhys, MC_GREEN_GAIN, &hlMin, &hlCur, &hlMax)) {
-                    u.gGain = (int)hlCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = hlCur; prevMax = hlMax;
-                }
-
-                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x1A, &pvct, &vCur, &vMax)) {
-                    u.bGain = (int)vCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = vCur; prevMax = vMax;
-                } else if (GetMonitorRedGreenOrBlueGain(hPhys, MC_BLUE_GAIN, &hlMin, &hlCur, &hlMax)) {
-                    u.bGain = (int)hlCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = hlCur; prevMax = hlMax;
-                }
-            }
-
-            if (!bound.pnpId.empty()) {
-                u.friendlyName = GetMonitorFriendlyNameFromEdid(bound.pnpId);
-            }
-
-            // 4. Input Source (0x60) & Vendor 0xEA (DCR on LEN monitors; FreeSync/VRR elsewhere)
-            const bool isLenovo = StartsWithCaseInsensitive(bound.pnpId, "LEN");
-            bool suspectInput = false;
-            if (!hasMask || (cachedMask & VCP_MASK_INPUT_SOURCE) != 0) {
-                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x60, &pvct, &vCur, &vMax)) {
-                    if (hasPrev && vCur == prevCur && vMax == prevMax) {
-                        suspectInput = true;
-                    } else {
-                        u.input = (int)vCur;
-                        discoveredMask |= VCP_MASK_INPUT_SOURCE;
-                        hasPrev = true; prevCur = vCur; prevMax = vMax;
-                    }
-                }
-            }
-
-            bool suspectEa = false;
-            auto recordEaValue = [&](DWORD eaVal) {
-                if (isLenovo) {
-                    u.dcr = (int)eaVal;
-                    discoveredMask |= VCP_MASK_DCR;
-                } else {
-                    u.fs = (int)eaVal;
-                    discoveredMask |= VCP_MASK_FREESYNC;
-                }
-            };
-            const int eaMaskBits = isLenovo ? VCP_MASK_DCR : VCP_MASK_FREESYNC;
-            if (!hasMask || (cachedMask & eaMaskBits) != 0) {
-                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0xEA, &pvct, &vCur, &vMax)) {
-                    if (hasPrev && vCur == prevCur && vMax == prevMax) {
-                        suspectEa = true;
-                    } else {
-                        recordEaValue(vCur);
-                        hasPrev = true; prevCur = vCur; prevMax = vMax;
-                    }
-                }
-            }
-
-            // 5. Mandatory Contrast (0x12)
-            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x12, &pvct, &vCur, &vMax)) {
-                u.contrastVal = (int)vCur;
-                hasContrast = true; contrastCur = vCur; contrastMax = vMax;
+        // 2. Empirical Color Preset (slow MCCS 14(...) capabilities run async post-probe if uncached)
+        if (!hasMask || (cachedMask & VCP_MASK_COLOR_PRESET) != 0) {
+            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x14, &pvct, &vCur, &vMax)) {
+                u.preset = (int)vCur;
+                discoveredMask |= VCP_MASK_COLOR_PRESET;
+                hasPreset = true; presetCur = vCur; presetMax = vMax;
                 hasPrev = true; prevCur = vCur; prevMax = vMax;
-            } else if (GetMonitorContrast(hPhys, &hlMin, &hlCur, &hlMax)) {
-                u.contrastVal = (int)hlCur;
-                hasContrast = true; contrastCur = hlCur; contrastMax = hlMax;
-                hasPrev = true; prevCur = hlCur; prevMax = hlMax;
+                if (needCapPresets && !capCacheKey.empty()) {
+                    u.needCapDiscovery = true;
+                }
+            }
+        }
+
+        // 3. Empirical RGB Gains when User/Custom mode active (or preset unavailable)
+        if ((!hasMask || (cachedMask & VCP_MASK_COLOR_PRESET) != 0) && (u.preset == 11 || u.preset == 12 || u.preset < 0)) {
+            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x16, &pvct, &vCur, &vMax)) {
+                u.rGain = (int)vCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = vCur; prevMax = vMax;
+            } else if (GetMonitorRedGreenOrBlueGain(hPhys, MC_RED_GAIN, &hlMin, &hlCur, &hlMax)) {
+                u.rGain = (int)hlCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = hlCur; prevMax = hlMax;
             }
 
-            if (suspectInput && hasPrev && GetVCPFeatureAndVCPFeatureReply(hPhys, 0x60, &pvct, &vCur, &vMax)) {
-                if (!(vCur == prevCur && vMax == prevMax)) {
+            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x18, &pvct, &vCur, &vMax)) {
+                u.gGain = (int)vCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = vCur; prevMax = vMax;
+            } else if (GetMonitorRedGreenOrBlueGain(hPhys, MC_GREEN_GAIN, &hlMin, &hlCur, &hlMax)) {
+                u.gGain = (int)hlCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = hlCur; prevMax = hlMax;
+            }
+
+            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x1A, &pvct, &vCur, &vMax)) {
+                u.bGain = (int)vCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = vCur; prevMax = vMax;
+            } else if (GetMonitorRedGreenOrBlueGain(hPhys, MC_BLUE_GAIN, &hlMin, &hlCur, &hlMax)) {
+                u.bGain = (int)hlCur; discoveredMask |= VCP_MASK_RGB_GAINS; hasPrev = true; prevCur = hlCur; prevMax = hlMax;
+            }
+        }
+
+        if (!bound.pnpId.empty()) {
+            u.friendlyName = GetMonitorFriendlyNameFromEdid(bound.pnpId);
+        }
+
+        // 4. Input Source (0x60) & Vendor 0xEA (DCR on LEN monitors; FreeSync/VRR elsewhere)
+        const bool isLenovo = StartsWithCaseInsensitive(bound.pnpId, "LEN");
+        bool suspectInput = false;
+        if (!hasMask || (cachedMask & VCP_MASK_INPUT_SOURCE) != 0) {
+            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x60, &pvct, &vCur, &vMax)) {
+                if (hasPrev && vCur == prevCur && vMax == prevMax) {
+                    suspectInput = true;
+                } else {
                     u.input = (int)vCur;
                     discoveredMask |= VCP_MASK_INPUT_SOURCE;
-                    prevCur = vCur; prevMax = vMax;
+                    hasPrev = true; prevCur = vCur; prevMax = vMax;
                 }
             }
+        }
 
-            if (suspectEa && hasPrev && GetVCPFeatureAndVCPFeatureReply(hPhys, 0xEA, &pvct, &vCur, &vMax)) {
-                if (!(vCur == prevCur && vMax == prevMax)) {
+        bool suspectEa = false;
+        auto recordEaValue = [&](DWORD eaVal) {
+            if (isLenovo) {
+                u.dcr = (int)eaVal;
+                discoveredMask |= VCP_MASK_DCR;
+            } else {
+                u.fs = (int)eaVal;
+                discoveredMask |= VCP_MASK_FREESYNC;
+            }
+        };
+        const int eaMaskBits = isLenovo ? VCP_MASK_DCR : VCP_MASK_FREESYNC;
+        if (!hasMask || (cachedMask & eaMaskBits) != 0) {
+            if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0xEA, &pvct, &vCur, &vMax)) {
+                if (hasPrev && vCur == prevCur && vMax == prevMax) {
+                    suspectEa = true;
+                } else {
                     recordEaValue(vCur);
-                    prevCur = vCur; prevMax = vMax;
+                    hasPrev = true; prevCur = vCur; prevMax = vMax;
                 }
             }
+        }
 
-            auto readVerifiedVcp = [&](uint8_t code) -> int {
-                MC_VCP_CODE_TYPE rPvct;
-                DWORD rCur = 0, rMax = 0;
-                if (!GetVCPFeatureAndVCPFeatureReply(hPhys, code, &rPvct, &rCur, &rMax)) {
-                    return -1;
-                }
-                if (hasPrev && rCur == prevCur && rMax == prevMax) {
-                    uint8_t probeCode = 0;
-                    if (hasContrast && !(prevCur == contrastCur && prevMax == contrastMax)) probeCode = 0x12;
-                    else if (hasBright && !(prevCur == brightCur && prevMax == brightMax)) probeCode = 0x10;
-                    else if (hasPreset && !(prevCur == presetCur && prevMax == presetMax)) probeCode = 0x14;
-                    if (probeCode != 0) {
-                        MC_VCP_CODE_TYPE pPvct, vPvct;
-                        DWORD pCur = 0, pMax = 0, v2Cur = 0, v2Max = 0;
-                        if (GetVCPFeatureAndVCPFeatureReply(hPhys, probeCode, &pPvct, &pCur, &pMax)) {
-                            if (!GetVCPFeatureAndVCPFeatureReply(hPhys, code, &vPvct, &v2Cur, &v2Max)) {
-                                prevCur = pCur; prevMax = pMax;
-                                return -1;
-                            }
-                            if (v2Cur == pCur && v2Max == pMax) {
-                                prevCur = pCur; prevMax = pMax;
-                                return -1;
-                            }
-                            rCur = v2Cur; rMax = v2Max;
+        // 5. Mandatory Contrast (0x12)
+        if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x12, &pvct, &vCur, &vMax)) {
+            u.contrastVal = (int)vCur;
+            hasContrast = true; contrastCur = vCur; contrastMax = vMax;
+            hasPrev = true; prevCur = vCur; prevMax = vMax;
+        } else if (GetMonitorContrast(hPhys, &hlMin, &hlCur, &hlMax)) {
+            u.contrastVal = (int)hlCur;
+            hasContrast = true; contrastCur = hlCur; contrastMax = hlMax;
+            hasPrev = true; prevCur = hlCur; prevMax = hlMax;
+        }
+
+        if (suspectInput && hasPrev && GetVCPFeatureAndVCPFeatureReply(hPhys, 0x60, &pvct, &vCur, &vMax)) {
+            if (!(vCur == prevCur && vMax == prevMax)) {
+                u.input = (int)vCur;
+                discoveredMask |= VCP_MASK_INPUT_SOURCE;
+                prevCur = vCur; prevMax = vMax;
+            }
+        }
+
+        if (suspectEa && hasPrev && GetVCPFeatureAndVCPFeatureReply(hPhys, 0xEA, &pvct, &vCur, &vMax)) {
+            if (!(vCur == prevCur && vMax == prevMax)) {
+                recordEaValue(vCur);
+                prevCur = vCur; prevMax = vMax;
+            }
+        }
+
+        auto readVerifiedVcp = [&](uint8_t code) -> int {
+            MC_VCP_CODE_TYPE rPvct;
+            DWORD rCur = 0, rMax = 0;
+            if (!GetVCPFeatureAndVCPFeatureReply(hPhys, code, &rPvct, &rCur, &rMax)) {
+                return -1;
+            }
+            if (hasPrev && rCur == prevCur && rMax == prevMax) {
+                uint8_t probeCode = 0;
+                if (hasContrast && !(prevCur == contrastCur && prevMax == contrastMax)) probeCode = 0x12;
+                else if (hasBright && !(prevCur == brightCur && prevMax == brightMax)) probeCode = 0x10;
+                else if (hasPreset && !(prevCur == presetCur && prevMax == presetMax)) probeCode = 0x14;
+                if (probeCode != 0) {
+                    MC_VCP_CODE_TYPE pPvct, vPvct;
+                    DWORD pCur = 0, pMax = 0, v2Cur = 0, v2Max = 0;
+                    if (GetVCPFeatureAndVCPFeatureReply(hPhys, probeCode, &pPvct, &pCur, &pMax)) {
+                        if (!GetVCPFeatureAndVCPFeatureReply(hPhys, code, &vPvct, &v2Cur, &v2Max)) {
+                            prevCur = pCur; prevMax = pMax;
+                            return -1;
                         }
+                        if (v2Cur == pCur && v2Max == pMax) {
+                            prevCur = pCur; prevMax = pMax;
+                            return -1;
+                        }
+                        rCur = v2Cur; rMax = v2Max;
                     }
                 }
-                hasPrev = true; prevCur = rCur; prevMax = rMax;
-                return (int)rCur;
-            };
+            }
+            hasPrev = true; prevCur = rCur; prevMax = rMax;
+            return (int)rCur;
+        };
 
-            // 6. Strobing/VRB (0xE5 or 0xEF) & Overdrive (0xE8)
-            int strVal = -1;
-            if (!hasMask || (cachedMask & VCP_MASK_VRB_E5) != 0) {
-                strVal = readVerifiedVcp(0xE5);
-                if (strVal >= 0) discoveredMask |= VCP_MASK_VRB_E5;
-            }
-            if (strVal < 0 && (!hasMask || (cachedMask & VCP_MASK_VRB_EF) != 0)) {
-                strVal = readVerifiedVcp(0xEF);
-                if (strVal >= 0) discoveredMask |= VCP_MASK_VRB_EF;
-            }
-            if (strVal >= 0) {
-                u.strobing = strVal;
-            }
+        // 6. Strobing/VRB (0xE5 or 0xEF) & Overdrive (0xE8)
+        int strVal = -1;
+        if (!hasMask || (cachedMask & VCP_MASK_VRB_E5) != 0) {
+            strVal = readVerifiedVcp(0xE5);
+            if (strVal >= 0) discoveredMask |= VCP_MASK_VRB_E5;
+        }
+        if (strVal < 0 && (!hasMask || (cachedMask & VCP_MASK_VRB_EF) != 0)) {
+            strVal = readVerifiedVcp(0xEF);
+            if (strVal >= 0) discoveredMask |= VCP_MASK_VRB_EF;
+        }
+        if (strVal >= 0) {
+            u.strobing = strVal;
+        }
 
-            if (!hasMask || (cachedMask & VCP_MASK_OVERDRIVE) != 0) {
-                int odVal = readVerifiedVcp(0xE8);
-                if (odVal >= 0) {
-                    u.od = odVal;
-                    discoveredMask |= VCP_MASK_OVERDRIVE;
-                }
+        if (!hasMask || (cachedMask & VCP_MASK_OVERDRIVE) != 0) {
+            int odVal = readVerifiedVcp(0xE8);
+            if (odVal >= 0) {
+                u.od = odVal;
+                discoveredMask |= VCP_MASK_OVERDRIVE;
             }
+        }
 
-            if (isLenovo && (!hasMask || (cachedMask & VCP_MASK_FREESYNC) != 0)) {
-                int fsVal = readVerifiedVcp(0xED);
-                if (fsVal >= 0) {
-                    u.fs = fsVal;
-                    discoveredMask |= VCP_MASK_FREESYNC;
-                }
+        if (isLenovo && (!hasMask || (cachedMask & VCP_MASK_FREESYNC) != 0)) {
+            int fsVal = readVerifiedVcp(0xED);
+            if (fsVal >= 0) {
+                u.fs = fsVal;
+                discoveredMask |= VCP_MASK_FREESYNC;
             }
+        }
 
-            u.vcpMask = discoveredMask;
-        });
+        u.vcpMask = discoveredMask;
+    };
+
+    std::vector<size_t> externalIndices;
+    for (size_t i = 0; i < snapshot.size(); i++) {
+        const auto& bound = snapshot[i];
+        updates[i].id = bound.id;
+        updates[i].isInternal = bound.isInternal;
+        if (bound.isInternal && bound.initialBrightness >= 0) {
+            updates[i].curLcd = (uint8_t)bound.initialBrightness;
+        }
+        if (bound.isInternal) {
+            probeInternal(i);
+        } else {
+            externalIndices.push_back(i);
+        }
+    }
+
+    if (!externalIndices.empty()) {
+        for (size_t k = 0; k + 1 < externalIndices.size(); k++) {
+            size_t idx = externalIndices[k];
+            threads.emplace_back([&, idx]() { probeExternal(idx); });
+        }
+        probeExternal(externalIndices.back());
     }
 
     for (auto& t : threads) {
@@ -3071,16 +3076,14 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
                         m.name = u.friendlyName;
                         if (!m.pnpId.empty()) SavedFriendlyNames[m.pnpId] = u.friendlyName;
                     }
+                    std::string cacheKey = (!u.isInternal && (u.vcpMask >= 0 || u.hasColorPresets))
+                        ? ToLowerAscii(!m.pnpId.empty() ? m.pnpId : m.id) : std::string();
                     if (u.vcpMask >= 0) {
                         m.vcpMask = u.vcpMask;
-                        if (!u.isInternal) {
-                            std::string cacheKey = ToLowerAscii(!m.pnpId.empty() ? m.pnpId : m.id);
-                            if (!cacheKey.empty()) SavedVcpMasks[cacheKey] = u.vcpMask;
-                        }
+                        if (!cacheKey.empty()) SavedVcpMasks[cacheKey] = u.vcpMask;
                     }
                     if (u.hasColorPresets && !u.isInternal) {
                         m.colorPresets = u.colorPresets;
-                        std::string cacheKey = ToLowerAscii(!m.pnpId.empty() ? m.pnpId : m.id);
                         if (!cacheKey.empty()) SavedColorPresets[cacheKey] = u.colorPresets;
                         for (auto& bm : BoundMonitors) {
                             if (bm.id == m.id) {
@@ -3189,8 +3192,9 @@ void RequestAsyncColorPresetDiscovery(const std::vector<std::string>& cacheKeys)
             auto enumCapProc = [](HMONITOR hMon, HDC, LPRECT, LPARAM data) -> BOOL {
                 auto* list = reinterpret_cast<std::vector<EnumCapItem>*>(data);
                 std::string gdi;
-                int w = 0, h = 0;
-                std::string pnp = GetMonitorPnpId(hMon, gdi, w, h);
+                int l = 0, t = 0, w = 0, h = 0;
+                bool isPrimary = false;
+                std::string pnp = GetMonitorGeometryAndPnpId(hMon, gdi, l, t, w, h, isPrimary);
                 std::string key = ToLowerAscii(!pnp.empty() ? pnp : gdi);
                 if (!key.empty()) {
                     list->push_back({ hMon, std::move(key) });
@@ -3267,7 +3271,7 @@ void RequestEmpiricalProbe(int probeId, bool forceRebind) {
             if (rebindNow) {
                 std::lock_guard<std::mutex> pLock(ProbeMutex);
                 if (!IsRunning.load()) break;
-                BindPhysicalMonitors(&SavedFriendlyNames, false);
+                BindPhysicalMonitors(false);
             }
             if (!IsRunning.load()) break;
             ReadTelemetryFeatures(fullDiscNow);
@@ -3295,13 +3299,9 @@ void RequestEmpiricalProbe(int probeId, bool forceRebind) {
     });
 }
 
-bool ExtractJsonObjectBody(const std::string& json, const std::string& key, std::string& outBody) {
-    if (json.empty()) return false;
-    std::string search = "\"" + key + "\"";
-    size_t idx = json.find(search);
-    if (idx == std::string::npos) return false;
-    size_t braceStart = json.find('{', idx + search.size());
-    if (braceStart == std::string::npos) return false;
+bool ExtractJsonObjectBody(const std::string& json, const char* key, std::string& outBody) {
+    size_t braceStart = FindJsonValueStart(json, key);
+    if (braceStart == std::string::npos || json[braceStart] != '{') return false;
     int depth = 1;
     size_t pos = braceStart + 1;
     while (pos < json.size() && depth > 0) {
@@ -3325,8 +3325,7 @@ void ApplyVcpMasksFromJson(const std::string& json) {
         size_t q2 = body.find('"', q1 + 1);
         if (q2 == std::string::npos) break;
         std::string mapKey = body.substr(q1 + 1, q2 - q1 - 1);
-        while (!mapKey.empty() && mapKey.front() == ' ') mapKey.erase(mapKey.begin());
-        while (!mapKey.empty() && mapKey.back() == ' ') mapKey.pop_back();
+        TrimAscii(mapKey);
         size_t colon = body.find(':', q2 + 1);
         if (colon == std::string::npos) break;
         size_t valStart = colon + 1;
@@ -3466,9 +3465,7 @@ void StartWorker() {
             }
         }
         IsRunning.store(false);
-        HidHost::StopFlag.store(true);
-        if (HidHost::StopEvent) SetEvent(HidHost::StopEvent);
-        HidHost::QueueCv.notify_all();
+        HidHost::SignalStop();
         if (ProbeReadyEvent) SetEvent(ProbeReadyEvent);
         if (WakeSignal) SetEvent(WakeSignal);
     });
@@ -3502,20 +3499,15 @@ struct CT_PROCESSOR_POWER_INFORMATION {
 using CallNtPowerInfoFn = LONG (WINAPI*)(ULONG, PVOID, ULONG, PVOID, ULONG);
 CallNtPowerInfoFn pCallNtPowerInformation = nullptr;
 
-std::vector<CT_PROCESSOR_POWER_INFORMATION> GetProcessorPowerInfo() {
+bool GetProcessorPowerInfo(DWORD numThreads, std::vector<CT_PROCESSOR_POWER_INFORMATION>& out) {
     if (!pCallNtPowerInformation) {
         HMODULE hPowr = LoadLibraryW(L"powrprof.dll");
         if (hPowr) pCallNtPowerInformation = (CallNtPowerInfoFn)GetProcAddress(hPowr, "CallNtPowerInformation");
     }
-    if (!pCallNtPowerInformation) return {};
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    DWORD count = si.dwNumberOfProcessors > 0 ? si.dwNumberOfProcessors : 1;
-    std::vector<CT_PROCESSOR_POWER_INFORMATION> res(count);
-    if (pCallNtPowerInformation(11, nullptr, 0, res.data(), count * (ULONG)sizeof(CT_PROCESSOR_POWER_INFORMATION)) == 0) {
-        return res;
-    }
-    return {};
+    if (!pCallNtPowerInformation) return false;
+    DWORD count = numThreads > 0 ? numThreads : 1;
+    if (out.size() < count) out.resize(count);
+    return pCallNtPowerInformation(11, nullptr, 0, out.data(), count * (ULONG)sizeof(CT_PROCESSOR_POWER_INFORMATION)) == 0;
 }
 
 uint64_t FileTimeToUInt64(const FILETIME& ft) {
@@ -3565,39 +3557,55 @@ int GetParentProcessId() {
     return -1;
 }
 
+void AppendUsageField(std::string& sb, const char* key, double usedGB, double totalGB, int pct) {
+    sb += '"';
+    sb += key;
+    sb += "\":\"";
+    AppendFixed1(sb, usedGB);
+    sb += " / ";
+    AppendFixed1(sb, totalGB);
+    sb += " GB (";
+    AppendInt(sb, pct);
+    sb += "%)\",";
+}
+
 std::string BuildTelemetryJson(
-    const std::string& timestamp, int cpuClock, int cpuLoad, const std::string& peClock, double cpuPower, int cpuTemp,
-    double igpuPower, const std::string& igpuRam, int cpuLimit, const std::string& ramUsed, const std::string& pageUsed, const std::string& commitUsed,
-    int gpuTemp, int coreClock, int memClock, double gpuPower, const std::string& vramUsed, int gpuLoad,
+    const char* timestamp, int cpuClock, int cpuLoad, const std::string& peClock, double cpuPower, int cpuTemp,
+    double igpuPower, const std::string& igpuRam, int cpuLimit,
+    double ramUsedGB, double totalRamGB, int ramPct,
+    double pageUsedGB, double totalPageGB, int pagePct,
+    double commitUsedGB, double commitLimitGB, int commitPct,
+    int gpuTemp, int coreClock, int memClock, double gpuPower,
+    double vramUsedGB, double vramTotalGB, int vramPct, int gpuLoad,
     const std::string& pState, const std::string& vrmBrake, const std::string& hwThermal)
 {
     std::string sb;
     sb.reserve(2048);
     sb += "{\"timestamp\":"; AppendEscapedJson(sb, timestamp); sb.push_back(',');
-    sb += "\"cpuClock\":" + std::to_string(cpuClock) + ",";
-    sb += "\"cpuLoad\":" + std::to_string(cpuLoad) + ",";
+    sb += "\"cpuClock\":"; AppendInt(sb, cpuClock); sb.push_back(',');
+    sb += "\"cpuLoad\":"; AppendInt(sb, cpuLoad); sb.push_back(',');
     sb += "\"peClock\":"; AppendEscapedJson(sb, peClock); sb.push_back(',');
-    sb += "\"cpuPower\":" + FormatFixed1(cpuPower) + ",";
-    sb += "\"cpuTemp\":" + std::to_string(cpuTemp) + ",";
-    sb += "\"igpuPower\":" + FormatFixed1(igpuPower) + ",";
+    sb += "\"cpuPower\":"; AppendFixed1(sb, cpuPower); sb.push_back(',');
+    sb += "\"cpuTemp\":"; AppendInt(sb, cpuTemp); sb.push_back(',');
+    sb += "\"igpuPower\":"; AppendFixed1(sb, igpuPower); sb.push_back(',');
     sb += "\"igpuRam\":"; AppendEscapedJson(sb, igpuRam); sb.push_back(',');
-    sb += "\"cpuLimit\":" + std::to_string(cpuLimit) + ",";
-    sb += "\"ramUsed\":"; AppendEscapedJson(sb, ramUsed); sb.push_back(',');
-    sb += "\"pageUsed\":"; AppendEscapedJson(sb, pageUsed); sb.push_back(',');
-    sb += "\"commitUsed\":"; AppendEscapedJson(sb, commitUsed); sb.push_back(',');
-    sb += "\"gpuTemp\":" + std::to_string(gpuTemp) + ",";
-    sb += "\"coreClock\":" + std::to_string(coreClock) + ",";
-    sb += "\"memClock\":" + std::to_string(memClock) + ",";
-    sb += "\"gpuPower\":" + FormatFixed1(gpuPower) + ",";
-    sb += "\"vramUsed\":"; AppendEscapedJson(sb, vramUsed); sb.push_back(',');
-    sb += "\"gpuLoad\":" + std::to_string(gpuLoad) + ",";
+    sb += "\"cpuLimit\":"; AppendInt(sb, cpuLimit); sb.push_back(',');
+    AppendUsageField(sb, "ramUsed", ramUsedGB, totalRamGB, ramPct);
+    AppendUsageField(sb, "pageUsed", pageUsedGB, totalPageGB, pagePct);
+    AppendUsageField(sb, "commitUsed", commitUsedGB, commitLimitGB, commitPct);
+    sb += "\"gpuTemp\":"; AppendInt(sb, gpuTemp); sb.push_back(',');
+    sb += "\"coreClock\":"; AppendInt(sb, coreClock); sb.push_back(',');
+    sb += "\"memClock\":"; AppendInt(sb, memClock); sb.push_back(',');
+    sb += "\"gpuPower\":"; AppendFixed1(sb, gpuPower); sb.push_back(',');
+    AppendUsageField(sb, "vramUsed", vramUsedGB, vramTotalGB, vramPct);
+    sb += "\"gpuLoad\":"; AppendInt(sb, gpuLoad); sb.push_back(',');
     sb += "\"pState\":"; AppendEscapedJson(sb, pState); sb.push_back(',');
     sb += "\"vrmBrake\":"; AppendEscapedJson(sb, vrmBrake); sb.push_back(',');
     sb += "\"hwThermal\":"; AppendEscapedJson(sb, hwThermal); sb.push_back(',');
-    sb += std::string("\"nativeHid\":true,");
-    sb += std::string("\"hasProbed\":") + (HasProbed.load() ? "true," : "false,");
-    sb += std::string("\"isProbing\":") + (IsProbing.load() ? "true," : "false,");
-    sb += "\"probeId\":" + std::to_string(CompletedProbeId.load()) + ",";
+    sb += "\"nativeHid\":true,";
+    sb += HasProbed.load() ? "\"hasProbed\":true," : "\"hasProbed\":false,";
+    sb += IsProbing.load() ? "\"isProbing\":true," : "\"isProbing\":false,";
+    sb += "\"probeId\":"; AppendInt(sb, CompletedProbeId.load()); sb.push_back(',');
 
     if (!HasProbed.load()) {
         sb += "\"monitors\":null}";
@@ -3611,34 +3619,34 @@ std::string BuildTelemetryJson(
             sb += "\"pnpId\":"; AppendEscapedJson(sb, m.pnpId); sb.push_back(',');
             sb += "\"gdiDevice\":"; AppendEscapedJson(sb, m.gdiDevice); sb.push_back(',');
             sb += "\"name\":"; AppendEscapedJson(sb, m.name); sb.push_back(',');
-            sb += "\"windowsDisplayNumber\":" + std::to_string(m.windowsDisplayNumber) + ",";
-            sb += "\"left\":" + std::to_string(m.left) + ",";
-            sb += "\"top\":" + std::to_string(m.top) + ",";
-            sb += "\"width\":" + std::to_string(m.width) + ",";
-            sb += "\"height\":" + std::to_string(m.height) + ",";
-            sb += std::string("\"isPrimary\":") + (m.isPrimary ? "true," : "false,");
-            sb += std::string("\"isInternal\":") + (m.isInternal ? "true," : "false,");
-            sb += "\"brightness\":" + std::to_string(m.brightness) + ",";
-            sb += "\"contrast\":" + std::to_string(m.contrast) + ",";
-            sb += "\"gainR\":" + std::to_string(m.gainR) + ",";
-            sb += "\"gainG\":" + std::to_string(m.gainG) + ",";
-            sb += "\"gainB\":" + std::to_string(m.gainB) + ",";
-            sb += "\"inputSource\":" + std::to_string(m.inputSource) + ",";
-            sb += "\"colorPreset\":" + std::to_string(m.colorPreset) + ",";
+            sb += "\"windowsDisplayNumber\":"; AppendInt(sb, m.windowsDisplayNumber); sb.push_back(',');
+            sb += "\"left\":"; AppendInt(sb, m.left); sb.push_back(',');
+            sb += "\"top\":"; AppendInt(sb, m.top); sb.push_back(',');
+            sb += "\"width\":"; AppendInt(sb, m.width); sb.push_back(',');
+            sb += "\"height\":"; AppendInt(sb, m.height); sb.push_back(',');
+            sb += m.isPrimary ? "\"isPrimary\":true," : "\"isPrimary\":false,";
+            sb += m.isInternal ? "\"isInternal\":true," : "\"isInternal\":false,";
+            sb += "\"brightness\":"; AppendInt(sb, m.brightness); sb.push_back(',');
+            sb += "\"contrast\":"; AppendInt(sb, m.contrast); sb.push_back(',');
+            sb += "\"gainR\":"; AppendInt(sb, m.gainR); sb.push_back(',');
+            sb += "\"gainG\":"; AppendInt(sb, m.gainG); sb.push_back(',');
+            sb += "\"gainB\":"; AppendInt(sb, m.gainB); sb.push_back(',');
+            sb += "\"inputSource\":"; AppendInt(sb, m.inputSource); sb.push_back(',');
+            sb += "\"colorPreset\":"; AppendInt(sb, m.colorPreset); sb.push_back(',');
             if (!m.colorPresets.empty()) {
                 sb += "\"colorPresets\":[";
                 for (size_t cpIdx = 0; cpIdx < m.colorPresets.size(); cpIdx++) {
                     if (cpIdx > 0) sb.push_back(',');
-                    sb += std::to_string(m.colorPresets[cpIdx]);
+                    AppendInt(sb, m.colorPresets[cpIdx]);
                 }
                 sb += "],";
             }
-            sb += "\"overdrive\":" + std::to_string(m.overdrive) + ",";
-            sb += "\"strobing\":" + std::to_string(m.strobing) + ",";
-            sb += "\"freeSync\":" + std::to_string(m.freeSync) + ",";
-            sb += std::string("\"freeSyncReadOnly\":") + ((!m.isInternal && StartsWithCaseInsensitive(m.pnpId, "LEN")) ? "true," : "false,");
-            sb += "\"dcr\":" + std::to_string(m.dcr) + ",";
-            sb += "\"vcpMask\":" + std::to_string(m.vcpMask);
+            sb += "\"overdrive\":"; AppendInt(sb, m.overdrive); sb.push_back(',');
+            sb += "\"strobing\":"; AppendInt(sb, m.strobing); sb.push_back(',');
+            sb += "\"freeSync\":"; AppendInt(sb, m.freeSync); sb.push_back(',');
+            sb += (!m.isInternal && StartsWithCaseInsensitive(m.pnpId, "LEN")) ? "\"freeSyncReadOnly\":true," : "\"freeSyncReadOnly\":false,";
+            sb += "\"dcr\":"; AppendInt(sb, m.dcr); sb.push_back(',');
+            sb += "\"vcpMask\":"; AppendInt(sb, m.vcpMask);
             sb.push_back('}');
         }
         sb += "]}";
@@ -3648,50 +3656,58 @@ std::string BuildTelemetryJson(
 
 } // namespace MonitorController
 
+static bool NvidiaSmiUnavailable = false;
+
 static bool TryNvidiaSmiFallback(
     double& gpuTemp, int& coreClk, int& memClk, double& gpuWatt,
     double& vramUsedGB, double& vramTotalGB, int& vramPct, int& gpuLoad,
     std::string& pState, std::string& vrmBrake, std::string& hwThermal)
 {
+    if (NvidiaSmiUnavailable) return false;
     gpuTemp = 0.0; coreClk = 0; memClk = 0; gpuWatt = 0.0;
     vramUsedGB = 0.0; vramTotalGB = 0.0; vramPct = 0; gpuLoad = 0;
     pState = "Unknown"; vrmBrake = "Unknown"; hwThermal = "Unknown";
 
     SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
-    HANDLE hRead = nullptr, hWrite = nullptr;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return false;
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    HANDLE rawRead = nullptr, rawWrite = nullptr;
+    if (!CreatePipe(&rawRead, &rawWrite, &sa, 0)) return false;
+    ScopedWinHandle hRead{ rawRead };
+    ScopedWinHandle hWrite{ rawWrite };
+    SetHandleInformation(hRead.h, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    si.hStdOutput = hWrite;
-    si.hStdError = hWrite;
+    si.hStdOutput = hWrite.h;
+    si.hStdError = hWrite.h;
 
     wchar_t cmdLine[] = L"nvidia-smi --query-gpu=temperature.gpu,clocks.current.graphics,clocks.current.memory,power.draw,memory.used,memory.total,utilization.gpu,pstate,clocks_event_reasons.hw_power_brake_slowdown,clocks_event_reasons.hw_thermal_slowdown --format=csv,noheader,nounits";
     PROCESS_INFORMATION pi{};
     BOOL started = CreateProcessW(nullptr, cmdLine, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(hWrite);
+    hWrite.reset();
 
     if (!started) {
-        CloseHandle(hRead);
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            NvidiaSmiUnavailable = true;
+        }
         return false;
     }
+    ScopedWinHandle hProc{ pi.hProcess };
+    ScopedWinHandle hThread{ pi.hThread };
 
     std::string output;
     char buf[512];
     DWORD got = 0;
-    while (ReadFile(hRead, buf, sizeof(buf) - 1, &got, nullptr) && got > 0) {
+    while (ReadFile(hRead.h, buf, sizeof(buf) - 1, &got, nullptr) && got > 0) {
         output.append(buf, got);
     }
-    CloseHandle(hRead);
+    hRead.reset();
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    WaitForSingleObject(hProc.h, INFINITE);
     DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    GetExitCodeProcess(hProc.h, &exitCode);
 
     if (exitCode != 0 || output.empty()) return false;
     size_t eol = output.find_first_of("\r\n");
@@ -3702,8 +3718,7 @@ static bool TryNvidiaSmiFallback(
     while (start <= line.size()) {
         size_t comma = line.find(',', start);
         std::string item = (comma == std::string::npos) ? line.substr(start) : line.substr(start, comma - start);
-        while (!item.empty() && item.front() == ' ') item.erase(item.begin());
-        while (!item.empty() && item.back() == ' ') item.pop_back();
+        TrimAscii(item);
         parts.push_back(std::move(item));
         if (comma == std::string::npos) break;
         start = comma + 1;
@@ -3728,11 +3743,6 @@ static bool TryNvidiaSmiFallback(
     return false;
 }
 
-static bool WriteStdoutFrame(HANDLE hOut, const std::string& json) {
-    (void)hOut;
-    return SendNativeStdoutJson(json);
-}
-
 int main() {
     MonitorController::WakeSignal = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     MonitorController::ProbeReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -3750,7 +3760,7 @@ int main() {
     std::wstring nvmlPath = std::wstring(sysDir) + L"\\nvml.dll";
     bool hasNvmlDll = (GetFileAttributesW(nvmlPath.c_str()) != INVALID_FILE_ATTRIBUTES);
     if (hasNvmlDll) {
-        NvmlHost::StartInitAsync();
+        NvmlHost::StartInitAsync(std::move(nvmlPath));
     } else {
         NvmlHost::ReadyEvent = CreateEventW(nullptr, TRUE, TRUE, nullptr);
     }
@@ -3774,21 +3784,21 @@ int main() {
     memStat.dwLength = sizeof(MEMORYSTATUSEX);
     if (GlobalMemoryStatusEx(&memStat)) {
         if (memStat.ullTotalPhys > 0) {
-            totalRamGB = std::round(((double)memStat.ullTotalPhys / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
-            ramUsedGB = std::round(((double)(memStat.ullTotalPhys - memStat.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
+            totalRamGB = BytesToRoundedGB(memStat.ullTotalPhys);
+            ramUsedGB = BytesToRoundedGB(memStat.ullTotalPhys - memStat.ullAvailPhys);
             ramPct = (int)memStat.dwMemoryLoad;
         }
         if (memStat.ullTotalPageFile > 0) {
-            commitLimitGB = std::round(((double)memStat.ullTotalPageFile / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
-            commitUsedGB = std::round(((double)(memStat.ullTotalPageFile - memStat.ullAvailPageFile) / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
+            commitLimitGB = BytesToRoundedGB(memStat.ullTotalPageFile);
+            commitUsedGB = BytesToRoundedGB(memStat.ullTotalPageFile - memStat.ullAvailPageFile);
             if (commitLimitGB > 0.0) commitPct = std::round((commitUsedGB / commitLimitGB) * 100.0);
         }
         if (memStat.ullTotalPageFile > memStat.ullTotalPhys) {
-            totalPageGB = std::round(((double)(memStat.ullTotalPageFile - memStat.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
+            totalPageGB = BytesToRoundedGB(memStat.ullTotalPageFile - memStat.ullTotalPhys);
         }
     }
 
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    std::vector<MonitorController::CT_PROCESSOR_POWER_INFORMATION> ntCores((size_t)numThreads);
     int cpuClock = 0;
     int cpuUtil = 0;
     int cpuLimit = 100;
@@ -3840,8 +3850,8 @@ int main() {
             gpuMemClk = (int)memC;
             gpuLoad = (int)util.gpu;
             pStateStr = "P" + std::to_string(pStateVal);
-            vramUsedGB = std::round(((double)memInfo.used / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
-            vramTotalGB = std::round(((double)memInfo.total / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
+            vramUsedGB = BytesToRoundedGB(memInfo.used);
+            vramTotalGB = BytesToRoundedGB(memInfo.total);
             vramPct = (memInfo.total > 0) ? (int)std::round(((double)memInfo.used / (double)memInfo.total) * 100.0) : 0;
             hwThermalStr = ((throttleMask & 0x60ULL) != 0) ? "Active" : "Not Active";
             vrmBrakeStr = ((throttleMask & 0x80ULL) != 0) ? "Active" : "Not Active";
@@ -3858,8 +3868,7 @@ int main() {
 
         double maxP = 0.0, maxE = 0.0;
         std::string peClock = "P: 0.0 GHz";
-        auto ntCores = MonitorController::GetProcessorPowerInfo();
-        if (!ntCores.empty()) {
+        if (MonitorController::GetProcessorPowerInfo((DWORD)numThreads, ntCores)) {
             int lim = std::min(numThreads, (int)ntCores.size());
             for (int th = 0; th < lim; th++) {
                 double mhz = (double)ntCores[(size_t)th].CurrentMhz;
@@ -3871,8 +3880,7 @@ int main() {
             }
             if (maxP > 0.0) cpuClock = (int)std::round(maxP);
             std::string pGhz = FormatFixed1(maxP / 1000.0);
-            std::string eGhz = FormatFixed1(maxE / 1000.0);
-            peClock = (maxE > 0.0) ? ("P: " + pGhz + " GHz | E: " + eGhz + " GHz") : ("P: " + pGhz + " GHz");
+            peClock = (maxE > 0.0) ? ("P: " + pGhz + " GHz | E: " + FormatFixed1(maxE / 1000.0) + " GHz") : ("P: " + pGhz + " GHz");
             if (ntCores[0].MaxMhz > 0 && ntCores[0].MhzLimit > 0) {
                 cpuLimit = std::min(100, (int)std::round(((double)ntCores[0].MhzLimit / (double)ntCores[0].MaxMhz) * 100.0));
             }
@@ -3909,17 +3917,22 @@ int main() {
 
         // 4. Physical & commit memory (<0.1ms)
         if (GlobalMemoryStatusEx(&memStat)) {
-            ramUsedGB = std::round(((double)(memStat.ullTotalPhys - memStat.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
+            ramUsedGB = BytesToRoundedGB(memStat.ullTotalPhys - memStat.ullAvailPhys);
             ramPct = (int)memStat.dwMemoryLoad;
             if (memStat.ullTotalPageFile > 0 && commitLimitGB > 0.0) {
-                commitUsedGB = std::round(((double)(memStat.ullTotalPageFile - memStat.ullAvailPageFile) / (1024.0 * 1024.0 * 1024.0)) * 10.0) / 10.0;
+                commitUsedGB = BytesToRoundedGB(memStat.ullTotalPageFile - memStat.ullAvailPageFile);
                 commitPct = std::round((commitUsedGB / commitLimitGB) * 100.0);
             }
         }
 
-        std::string igpuRamStr = (igpuSharedMB >= 1024.0)
-            ? (FormatFixed1(igpuSharedMB / 1024.0) + " GB")
-            : (FormatFixed0(igpuSharedMB) + " MB");
+        std::string igpuRamStr;
+        if (igpuSharedMB >= 1024.0) {
+            AppendFixed1(igpuRamStr, igpuSharedMB / 1024.0);
+            igpuRamStr += " GB";
+        } else {
+            AppendFixed0(igpuRamStr, igpuSharedMB);
+            igpuRamStr += " MB";
+        }
 
         if (cpuPower <= 0.0) {
             cpuPower = std::round((15.0 + (35.0 * (cpuUtil / 100.0))) * 10.0) / 10.0;
@@ -3974,21 +3987,21 @@ int main() {
             igpuPower,
             igpuRamStr,
             cpuLimit,
-            FormatFixed1(ramUsedGB) + " / " + FormatFixed1(totalRamGB) + " GB (" + std::to_string(ramPct) + "%)",
-            FormatFixed1(pageUsedGB) + " / " + FormatFixed1(totalPageGB) + " GB (" + FormatFixed0(pagePct) + "%)",
-            FormatFixed1(commitUsedGB) + " / " + FormatFixed1(commitLimitGB) + " GB (" + FormatFixed0(commitPct) + "%)",
+            ramUsedGB, totalRamGB, ramPct,
+            pageUsedGB, totalPageGB, (int)pagePct,
+            commitUsedGB, commitLimitGB, (int)commitPct,
             (int)rawGpuTemp,
             gpuCoreClk,
             gpuMemClk,
             std::round(rawGpuWatt * 10.0) / 10.0,
-            FormatFixed1(vramUsedGB) + " / " + FormatFixed1(vramTotalGB) + " GB (" + std::to_string(vramPct) + "%)",
+            vramUsedGB, vramTotalGB, vramPct,
             gpuLoad,
             pStateStr,
             vrmBrakeStr,
             hwThermalStr
         );
 
-        if (!WriteStdoutFrame(hOut, payload)) {
+        if (!SendNativeStdoutJson(payload)) {
             MonitorController::IsRunning.store(false);
             break;
         }
@@ -4027,7 +4040,6 @@ int main() {
     PdhHost::Shutdown();
     NvmlHost::WaitShutdown();
     if (hParent) CloseHandle(hParent);
-    if (NvmlHost::IsReady.load() && NvmlHost::Shutdown) NvmlHost::Shutdown();
     if (MonitorController::WakeSignal) CloseHandle(MonitorController::WakeSignal);
     if (MonitorController::ProbeReadyEvent) CloseHandle(MonitorController::ProbeReadyEvent);
     if (NvmlHost::ReadyEvent) CloseHandle(NvmlHost::ReadyEvent);
