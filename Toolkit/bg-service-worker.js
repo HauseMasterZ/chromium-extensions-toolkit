@@ -2594,6 +2594,30 @@ const updateYtFloatSearchScript = (enabled) => syncContentScripts('yt-float-sear
   runAt: 'document_idle'
 }]);
 
+async function syncOpenYouTubeFloatTabs(enabled) {
+  try {
+    const tabs = await chrome.tabs.query({ url: ['https://www.youtube.com/*', 'https://m.youtube.com/*'] });
+    await Promise.all(tabs.map(async (t) => {
+      if (!t?.id) return;
+      try {
+        await chrome.tabs.sendMessage(t.id, { action: 'setYtFloatSearchEnabled', enabled: Boolean(enabled) });
+      } catch {
+        if (!enabled) return;
+        try {
+          await chrome.scripting.insertCSS({
+            target: { tabId: t.id },
+            files: ['yt-float-search.css']
+          });
+          await chrome.scripting.executeScript({
+            target: { tabId: t.id },
+            files: ['yt-float-search.js']
+          });
+        } catch {}
+      }
+    }));
+  } catch {}
+}
+
 const updateWhatsappScript = (enabled) => syncContentScripts(['whatsapp-virtual-camera', 'whatsapp-wide-style'], enabled, [
   {
     id: 'whatsapp-virtual-camera',
@@ -2692,6 +2716,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       break;
     case 'updateYtFloatSearchScript':
       updateYtFloatSearchScript(msg.enabled);
+      syncOpenYouTubeFloatTabs(msg.enabled);
       break;
     case 'fetchYtSuggestions': {
       const query = (typeof msg.query === 'string') ? msg.query.trim().slice(0, 200) : '';

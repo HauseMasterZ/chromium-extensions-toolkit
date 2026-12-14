@@ -1,23 +1,25 @@
-ytd-feed-filter-chip-bar-renderer,
-#frosted-glass,
-yt-related-chip-cloud-renderer { display: none !important; }
+html:not(.ctk-yt-float-active) :is(#yt-float-wrapper, #yt-hover-zone) { display: none !important; }
 
-#masthead-container { display: none !important; }
-ytd-app { --ytd-masthead-height: 0px !important; }
-#content.ytd-app { margin-top: 0 !important; padding-top: 0 !important; }
+html.ctk-yt-float-active ytd-feed-filter-chip-bar-renderer,
+html.ctk-yt-float-active #frosted-glass,
+html.ctk-yt-float-active yt-related-chip-cloud-renderer { display: none !important; }
 
-.mobile-topbar-header,
-ytm-mobile-topbar-renderer { display: none !important; }
-:root { --ytm-topbar-height: 0px !important; }
-ytm-app { padding-top: 0 !important; margin-top: 0 !important; }
-ytm-single-column-watch-next-renderer,
-ytm-single-column-watch-next-results-renderer,
-ytm-browse, ytm-search, ytm-watch { margin-top: 0 !important; padding-top: 0 !important; }
-#player-container-id,
-.player-container.sticky-player { top: 0 !important; }
+html.ctk-yt-float-active #masthead-container { display: none !important; }
+html.ctk-yt-float-active ytd-app { --ytd-masthead-height: 0px !important; }
+html.ctk-yt-float-active #content.ytd-app { margin-top: 0 !important; padding-top: 0 !important; }
+
+html.ctk-yt-float-active .mobile-topbar-header,
+html.ctk-yt-float-active ytm-mobile-topbar-renderer { display: none !important; }
+html.ctk-yt-float-active { --ytm-topbar-height: 0px !important; }
+html.ctk-yt-float-active ytm-app { padding-top: 0 !important; margin-top: 0 !important; }
+html.ctk-yt-float-active ytm-single-column-watch-next-renderer,
+html.ctk-yt-float-active ytm-single-column-watch-next-results-renderer,
+html.ctk-yt-float-active ytm-browse, html.ctk-yt-float-active ytm-search, html.ctk-yt-float-active ytm-watch { margin-top: 0 !important; padding-top: 0 !important; }
+html.ctk-yt-float-active #player-container-id,
+html.ctk-yt-float-active .player-container.sticky-player { top: 0 !important; }
 
 
-#yt-hover-zone {
+html.ctk-yt-float-active #yt-hover-zone {
   position: fixed;
   top: 0; left: 50%;
   transform: translateX(-100%);
@@ -26,7 +28,7 @@ ytm-browse, ytm-search, ytm-watch { margin-top: 0 !important; padding-top: 0 !im
   pointer-events: all;
 }
 
-#yt-float-wrapper {
+html.ctk-yt-float-active #yt-float-wrapper {
   position: fixed;
   top: 8px; left: 50%;
   transform: translateX(-50%);
@@ -37,7 +39,7 @@ ytm-browse, ytm-search, ytm-watch { margin-top: 0 !important; padding-top: 0 !im
   width: max-content;
 }
 
-#yt-float-bar {
+html.ctk-yt-float-active #yt-float-bar {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -52,23 +54,23 @@ ytm-browse, ytm-search, ytm-watch { margin-top: 0 !important; padding-top: 0 !im
   pointer-events: none;
   transition: opacity 180ms ease;
 }
-#yt-float-bar.visible { opacity: 1; pointer-events: all; }
+html.ctk-yt-float-active #yt-float-bar.visible { opacity: 1; pointer-events: all; }
 
-#yt-logo { display: flex; align-items: center; flex-shrink: 0; opacity: 0.75; transition: opacity 150ms ease; text-decoration: none; }
-#yt-logo:hover { opacity: 1; }
+html.ctk-yt-float-active #yt-logo { display: flex; align-items: center; flex-shrink: 0; opacity: 0.75; transition: opacity 150ms ease; text-decoration: none; }
+html.ctk-yt-float-active #yt-logo:hover { opacity: 1; }
 
-#yt-divider, #yt-divider2 { width: 1px; height: 18px; background: rgba(255,255,255,0.2); flex-shrink: 0; }
+html.ctk-yt-float-active #yt-divider, html.ctk-yt-float-active #yt-divider2 { width: 1px; height: 18px; background: rgba(255,255,255,0.2); flex-shrink: 0; }
 
-#yt-input-wrap { display: flex; align-items: center; }
+html.ctk-yt-float-active #yt-input-wrap { display: flex; align-items: center; }
 
-#yt-float-input {
+html.ctk-yt-float-active #yt-float-input {
   width: 260px; background: transparent;
   border: none; outline: none;
   color: #fff; font-size: 14px; font-family: sans-serif;
 }
-#yt-float-input::placeholder { color: rgba(255,255,255,0.4); }
+html.ctk-yt-float-active #yt-float-input::placeholder { color: rgba(255,255,255,0.4); }
 
-#yt-suggestions {
+html.ctk-yt-float-active #yt-suggestions {
   display: none;
   position: relative;
   top: 2px;
@@ -80,38 +82,38 @@ ytm-browse, ytm-search, ytm-watch { margin-top: 0 !important; padding-top: 0 !im
   border-radius: 14px; overflow: hidden;
   box-shadow: 0 4px 24px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.1);
 }
-#yt-suggestions.visible { display: block; }
+html.ctk-yt-float-active #yt-suggestions.visible { display: block; }
 
-.yt-suggest-item {
+html.ctk-yt-float-active .yt-suggest-item {
   display: flex; align-items: center; gap: 10px;
   padding: 9px 16px;
   color: rgba(255,255,255,0.75);
   font-size: 13px; font-family: sans-serif;
   cursor: pointer; transition: background 100ms ease;
 }
-.yt-suggest-item:hover,
-.yt-suggest-item.selected { background: rgba(255,255,255,0.08); color: #fff; }
-.yt-suggest-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html.ctk-yt-float-active .yt-suggest-item:hover,
+html.ctk-yt-float-active .yt-suggest-item.selected { background: rgba(255,255,255,0.08); color: #fff; }
+html.ctk-yt-float-active .yt-suggest-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-#yt-float-btn {
+html.ctk-yt-float-active #yt-float-btn {
   background: transparent; border: none; border-radius: 50%;
   width: 30px; height: 30px; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
   flex-shrink: 0; padding: 0;
   transition: background 150ms ease;
 }
-#yt-float-btn:hover { background: rgba(255,255,255,0.1); }
+html.ctk-yt-float-active #yt-float-btn:hover { background: rgba(255,255,255,0.1); }
 
-#yt-profile-wrap { position: relative; display: flex; align-items: center; }
-#yt-profile-btn {
+html.ctk-yt-float-active #yt-profile-wrap { position: relative; display: flex; align-items: center; }
+html.ctk-yt-float-active #yt-profile-btn {
   background: transparent; border: none; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; border-radius: 50%;
   transition: background 150ms ease; padding: 0;
 }
-#yt-profile-btn:hover { background: rgba(255,255,255,0.12); }
+html.ctk-yt-float-active #yt-profile-btn:hover { background: rgba(255,255,255,0.12); }
 
-#yt-profile-menu {
+html.ctk-yt-float-active #yt-profile-menu {
   display: none;
   position: absolute; top: calc(100% + 12px); right: 0;
   width: 240px;
@@ -123,9 +125,9 @@ ytm-browse, ytm-search, ytm-watch { margin-top: 0 !important; padding-top: 0 !im
   box-shadow: 0 8px 32px rgba(0,0,0,0.7);
   padding: 6px 0;
 }
-#yt-profile-menu.visible { display: block; }
+html.ctk-yt-float-active #yt-profile-menu.visible { display: block; }
 
-.yt-menu-item {
+html.ctk-yt-float-active .yt-menu-item {
   display: flex; align-items: center; gap: 12px;
   padding: 10px 16px;
   color: rgba(255,255,255,0.8);
@@ -133,43 +135,43 @@ ytm-browse, ytm-search, ytm-watch { margin-top: 0 !important; padding-top: 0 !im
   text-decoration: none;
   transition: background 100ms ease; cursor: pointer;
 }
-.yt-menu-item svg { width: 18px; height: 18px; flex-shrink: 0; opacity: 0.7; }
-.yt-menu-item:hover { background: rgba(255,255,255,0.08); color: #fff; }
-.yt-menu-item:hover svg { opacity: 1; }
-.yt-menu-divider { height: 1px; background: rgba(255,255,255,0.1); margin: 4px 0; }
+html.ctk-yt-float-active .yt-menu-item svg { width: 18px; height: 18px; flex-shrink: 0; opacity: 0.7; }
+html.ctk-yt-float-active .yt-menu-item:hover { background: rgba(255,255,255,0.08); color: #fff; }
+html.ctk-yt-float-active .yt-menu-item:hover svg { opacity: 1; }
+html.ctk-yt-float-active .yt-menu-divider { height: 1px; background: rgba(255,255,255,0.1); margin: 4px 0; }
 
 @media (hover: none) {
-  #yt-float-wrapper { pointer-events: none; }
-  #yt-float-wrapper.bar-visible { pointer-events: auto; }
+  html.ctk-yt-float-active #yt-float-wrapper { pointer-events: none; }
+  html.ctk-yt-float-active #yt-float-wrapper.bar-visible { pointer-events: auto; }
 }
 
 /* Custom theater mode viewfinder dimensions */
-:is(ytd-watch-grid, ytd-watch-flexy)[theater] :is(#player-theater-container, #full-bleed-container) {
+html.ctk-yt-float-active :is(ytd-watch-grid, ytd-watch-flexy)[theater] :is(#player-theater-container, #full-bleed-container) {
   max-height: calc(100vh - 40px) !important;
   min-height: calc(100vh - 40px) !important;
   height: calc(100vh - 40px) !important;
 }
 
-:is(ytd-watch-grid, ytd-watch-flexy)[theater] {
+html.ctk-yt-float-active :is(ytd-watch-grid, ytd-watch-flexy)[theater] {
   --ytd-watch-flexy-theater-player-height: calc(100vh - 40px) !important;
   --ytd-watch-flexy-player-height: calc(100vh - 40px) !important;
 }
 
 /* Fullscreen mode: ensure true edge-to-edge 100vh fill without clamping */
-:is(html:fullscreen, html:-webkit-full-screen, html:has(:fullscreen)) :is(#player-theater-container, #full-bleed-container) {
+html.ctk-yt-float-active:is(:fullscreen, :-webkit-full-screen, :has(:fullscreen)) :is(#player-theater-container, #full-bleed-container) {
   max-height: 100vh !important;
   min-height: 100vh !important;
   height: 100vh !important;
 }
 
-:is(html:fullscreen, html:-webkit-full-screen, html:has(:fullscreen)) :is(ytd-watch-grid, ytd-watch-flexy) {
+html.ctk-yt-float-active:is(:fullscreen, :-webkit-full-screen, :has(:fullscreen)) :is(ytd-watch-grid, ytd-watch-flexy) {
   --ytd-watch-flexy-theater-player-height: 100vh !important;
   --ytd-watch-flexy-player-height: 100vh !important;
 }
 
 
 /* Move Like/Dislike/Share/Download actions to the right of the Title */
-ytd-watch-metadata #above-the-fold {
+html.ctk-yt-float-active ytd-watch-metadata #above-the-fold {
   display: grid !important;
   grid-template-columns: 1fr auto !important;
   grid-template-areas:
@@ -180,27 +182,27 @@ ytd-watch-metadata #above-the-fold {
   column-gap: 16px !important;
 }
 
-ytd-watch-metadata #title {
+html.ctk-yt-float-active ytd-watch-metadata #title {
   grid-area: title !important;
   margin-bottom: 0 !important;
 }
 
-ytd-watch-metadata #title h1 {
+html.ctk-yt-float-active ytd-watch-metadata #title h1 {
   margin-bottom: 0 !important;
 }
 
-ytd-watch-metadata #top-row {
+html.ctk-yt-float-active ytd-watch-metadata #top-row {
   display: contents !important;
 }
 
-ytd-watch-metadata #owner {
+html.ctk-yt-float-active ytd-watch-metadata #owner {
   grid-area: owner !important;
   display: flex !important;
   align-items: center !important;
   margin-top: 0 !important;
 }
 
-ytd-watch-metadata #actions {
+html.ctk-yt-float-active ytd-watch-metadata #actions {
   grid-area: actions !important;
   display: flex !important;
   align-items: center !important;
@@ -209,60 +211,60 @@ ytd-watch-metadata #actions {
   margin-top: 0 !important;
 }
 
-ytd-watch-metadata #actions #menu,
-ytd-watch-metadata ytd-menu-renderer {
+html.ctk-yt-float-active ytd-watch-metadata #actions #menu,
+html.ctk-yt-float-active ytd-watch-metadata ytd-menu-renderer {
   margin-top: 0 !important;
   display: flex !important;
   align-items: center !important;
 }
 
 /* Collapse empty spacing divs and reduce gap between player bottom edge and title */
-ytd-watch-flexy #alerts:empty,
-ytd-watch-flexy #messages:empty,
-ytd-watch-flexy #clarify-box:empty,
-ytd-watch-grid #alerts:empty,
-ytd-watch-grid #messages:empty,
-ytd-watch-grid #clarify-box:empty,
-#alerts:empty,
-#messages:empty,
-#clarify-box:empty,
-#alerts,
-#messages,
-#clarify-box {
+html.ctk-yt-float-active ytd-watch-flexy #alerts:empty,
+html.ctk-yt-float-active ytd-watch-flexy #messages:empty,
+html.ctk-yt-float-active ytd-watch-flexy #clarify-box:empty,
+html.ctk-yt-float-active ytd-watch-grid #alerts:empty,
+html.ctk-yt-float-active ytd-watch-grid #messages:empty,
+html.ctk-yt-float-active ytd-watch-grid #clarify-box:empty,
+html.ctk-yt-float-active #alerts:empty,
+html.ctk-yt-float-active #messages:empty,
+html.ctk-yt-float-active #clarify-box:empty,
+html.ctk-yt-float-active #alerts,
+html.ctk-yt-float-active #messages,
+html.ctk-yt-float-active #clarify-box {
   margin-top: 0 !important;
   margin-bottom: 0 !important;
   padding-top: 0 !important;
   padding-bottom: 0 !important;
 }
 
-#alerts:empty,
-#messages:empty,
-#clarify-box:empty {
+html.ctk-yt-float-active #alerts:empty,
+html.ctk-yt-float-active #messages:empty,
+html.ctk-yt-float-active #clarify-box:empty {
   display: none !important;
 }
 
-#columns.ytd-watch-flexy,
-#columns.ytd-watch-grid,
-#primary.ytd-watch-flexy,
-#primary.ytd-watch-grid,
-#primary-inner.ytd-watch-flexy,
-#primary-inner.ytd-watch-grid,
-#meta.ytd-watch-flexy,
-#meta.ytd-watch-grid {
+html.ctk-yt-float-active #columns.ytd-watch-flexy,
+html.ctk-yt-float-active #columns.ytd-watch-grid,
+html.ctk-yt-float-active #primary.ytd-watch-flexy,
+html.ctk-yt-float-active #primary.ytd-watch-grid,
+html.ctk-yt-float-active #primary-inner.ytd-watch-flexy,
+html.ctk-yt-float-active #primary-inner.ytd-watch-grid,
+html.ctk-yt-float-active #meta.ytd-watch-flexy,
+html.ctk-yt-float-active #meta.ytd-watch-grid {
   margin-top: 0 !important;
   padding-top: 0 !important;
 }
 
-ytd-watch-metadata {
+html.ctk-yt-float-active ytd-watch-metadata {
   margin-top: 2px !important;
   padding-top: 0 !important;
 }
 
-ytd-watch-grid #player-theater-container,
-ytd-watch-grid #full-bleed-container,
-ytd-watch-flexy #player-theater-container,
-ytd-watch-flexy #full-bleed-container,
-#player-container-outer {
+html.ctk-yt-float-active ytd-watch-grid #player-theater-container,
+html.ctk-yt-float-active ytd-watch-grid #full-bleed-container,
+html.ctk-yt-float-active ytd-watch-flexy #player-theater-container,
+html.ctk-yt-float-active ytd-watch-flexy #full-bleed-container,
+html.ctk-yt-float-active #player-container-outer {
   margin-bottom: 0 !important;
   padding-bottom: 0 !important;
 }

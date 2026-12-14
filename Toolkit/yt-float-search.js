@@ -2,7 +2,12 @@
 if (window.__ytFloatSearchInjected) return;
 window.__ytFloatSearchInjected = true;
 
+const ACTIVE_CLASS = 'ctk-yt-float-active';
+let isFloatEnabled = true;
+let urlWatcherTimer = null;
+
 const inject = () => {
+  if (!isFloatEnabled || document.getElementById('yt-float-wrapper')) return;
   const bar = document.createElement('div');
   bar.id = 'yt-float-bar';
   bar.innerHTML = `<a id="yt-logo" href="https://www.youtube.com/" title="YouTube Home"><svg width="28" height="20" viewBox="0 0 28 20" fill="none"><rect x="1" y="1" width="26" height="18" rx="5" stroke="rgba(255,255,255,0.8)" stroke-width="1.8"/><polygon points="11.5,6 11.5,14 19,10" fill="rgba(255,255,255,0.8)"/></svg></a><div id="yt-divider"></div><div id="yt-input-wrap"><input id="yt-float-input" type="text" placeholder="Search YouTube..." autocomplete="off" spellcheck="false"/></div><button id="yt-float-btn" title="Search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.8)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button><div id="yt-divider2"></div><div id="yt-profile-wrap"><button id="yt-profile-btn" title="Account"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.85)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg></button><div id="yt-profile-menu"><a class="yt-menu-item" href="https://www.youtube.com/channel_switcher" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Switch account</a><a class="yt-menu-item" href="https://accounts.google.com/SignOutOptions" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>Sign out</a><div class="yt-menu-divider"></div><a class="yt-menu-item" href="https://studio.youtube.com/" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><polyline points="8 21 12 17 16 21"/></svg>YouTube Studio</a><a class="yt-menu-item" href="https://www.youtube.com/paid_memberships" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>Purchases &amp; memberships</a><div class="yt-menu-divider"></div><a class="yt-menu-item" href="https://www.youtube.com/account" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 4.93a10 10 0 0 0 0 14.14"/></svg>Settings</a><a class="yt-menu-item" href="https://support.google.com/youtube" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>Help</a></div></div>`;
@@ -215,7 +220,7 @@ const inject = () => {
     input.value = p;
     typedQuery = p;
   }
-  const showBar = () => { clearTimeout(hideTimeout); bar.classList.add('visible'); wrapper.classList.add('bar-visible'); };
+  const showBar = () => { if (!isFloatEnabled) return; clearTimeout(hideTimeout); bar.classList.add('visible'); wrapper.classList.add('bar-visible'); };
   const schedHide = () => {
     hideTimeout = setTimeout(() => {
       if (document.activeElement !== input && !menuOpen) { bar.classList.remove('visible'); wrapper.classList.remove('bar-visible'); hideSugg(); }
@@ -254,6 +259,7 @@ const inject = () => {
     zone.id = 'yt-hover-zone';
     document.body.appendChild(zone);
     const applyFix = () => {
+      if (!isFloatEnabled) return;
       document.querySelectorAll('ytm-chip-cloud-renderer.chip-bar').forEach(el => {
         el.style.setProperty('display', 'none', 'important');
       });
@@ -400,7 +406,7 @@ function cancelTheaterSync() {
 }
 
 function syncTheaterMode(force = false) {
-  if (!isWatchPage()) {
+  if (!isFloatEnabled || !isWatchPage()) {
     cancelTheaterSync();
     activeSessionKey = '';
     return;
@@ -430,8 +436,8 @@ function syncTheaterMode(force = false) {
   let settledSuccessCount = 0;
 
   const tick = () => {
-    // Abort if session changed or navigated away
-    if (sessionId !== activeSessionId || getVideoSessionKey() !== sessionKey || !isWatchPage()) {
+    // Abort if feature disabled, session changed, or navigated away
+    if (!isFloatEnabled || sessionId !== activeSessionId || getVideoSessionKey() !== sessionKey || !isWatchPage()) {
       cancelTheaterSync();
       return;
     }
@@ -488,7 +494,7 @@ function syncTheaterMode(force = false) {
 
 // User manual override detection: never override physical user interaction
 const onUserToggle = (e) => {
-  if (!e.isTrusted) return;
+  if (!isFloatEnabled || !e.isTrusted) return;
   if (e.type === 'keydown' && (e.key === 't' || e.key === 'T') && !e.ctrlKey && !e.altKey && !e.metaKey) {
     const target = e.target;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
@@ -517,20 +523,24 @@ window.addEventListener('click', onUserToggle, { capture: true, passive: true })
 let lastKnownHref = location.href;
 document.addEventListener('yt-navigate-finish', () => {
   lastKnownHref = location.href;
+  if (!isFloatEnabled) return;
   syncTheaterMode(true);
 }, { passive: true });
 
 document.addEventListener('yt-page-data-updated', () => {
+  if (!isFloatEnabled) return;
   syncTheaterMode();
 }, { passive: true });
 
 window.addEventListener('popstate', () => {
   lastKnownHref = location.href;
+  if (!isFloatEnabled) return;
   syncTheaterMode(true);
 }, { passive: true });
 
 // Immediate sync when tab transitions from background to foreground
 document.addEventListener('visibilitychange', () => {
+  if (!isFloatEnabled) return;
   if (!document.hidden && location.href !== lastKnownHref) {
     lastKnownHref = location.href;
     if (isWatchPage()) {
@@ -542,25 +552,101 @@ document.addEventListener('visibilitychange', () => {
   }
 }, { passive: true });
 
-// Fallback background URL watcher for unattended auto-advances
-setInterval(() => {
-  if (document.hidden) return;
-  if (location.href !== lastKnownHref) {
-    lastKnownHref = location.href;
-    if (isWatchPage()) {
-      syncTheaterMode();
+function stopUrlWatcher() {
+  if (urlWatcherTimer !== null) {
+    clearInterval(urlWatcherTimer);
+    urlWatcherTimer = null;
+  }
+}
+
+function startUrlWatcher() {
+  if (urlWatcherTimer !== null || !isFloatEnabled) return;
+  // Fallback background URL watcher for unattended auto-advances
+  urlWatcherTimer = setInterval(() => {
+    if (!isFloatEnabled || document.hidden) return;
+    if (location.href !== lastKnownHref) {
+      lastKnownHref = location.href;
+      if (isWatchPage()) {
+        syncTheaterMode();
+      } else {
+        cancelTheaterSync();
+        activeSessionKey = '';
+      }
+    }
+  }, 800);
+}
+
+function restoreMobileHiddenHeaders() {
+  document.querySelectorAll('ytm-chip-cloud-renderer.chip-bar, div.rich-grid-renderer-header.rich-grid-sticky-header').forEach(el => {
+    if (el.style.getPropertyValue('display') === 'none') {
+      el.style.removeProperty('display');
+    }
+  });
+}
+
+function setFloatEnabled(enabled, { initial = false } = {}) {
+  const next = Boolean(enabled);
+  if (!initial && isFloatEnabled === next) return;
+  isFloatEnabled = next;
+
+  if (!next) {
+    document.documentElement.classList.remove(ACTIVE_CLASS);
+    cancelTheaterSync();
+    stopUrlWatcher();
+    activeSessionKey = '';
+    document.getElementById('yt-float-bar')?.classList.remove('visible');
+    document.getElementById('yt-suggestions')?.classList.remove('visible');
+    document.getElementById('yt-profile-menu')?.classList.remove('visible');
+    document.getElementById('yt-float-wrapper')?.classList.remove('bar-visible');
+    restoreMobileHiddenHeaders();
+    if (!initial && isWatchPage() && isTheaterActive()) {
+      executeTheaterToggle();
+    }
+    return;
+  }
+
+  document.documentElement.classList.add(ACTIVE_CLASS);
+  userOverriddenSessionKey = '';
+  startUrlWatcher();
+  syncTheaterMode(true);
+  if (!document.getElementById('yt-float-wrapper')) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', inject, { once: true });
+    } else if (initial && 'requestIdleCallback' in window) {
+      requestIdleCallback(inject, { timeout: 3000 });
     } else {
-      cancelTheaterSync();
-      activeSessionKey = '';
+      inject();
     }
   }
-}, 800);
+}
+
+try {
+  chrome.runtime?.onMessage?.addListener((msg, _sender, sendResponse) => {
+    if (msg?.action === 'setYtFloatSearchEnabled') {
+      setFloatEnabled(Boolean(msg.enabled));
+      sendResponse({ ok: true });
+    }
+  });
+} catch {}
+
+try {
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && 'featureYtFloatSearch' in changes) {
+      setFloatEnabled(Boolean(changes.featureYtFloatSearch.newValue));
+    }
+  });
+} catch {}
 
 const init = () => {
-  syncTheaterMode(true);
-  'requestIdleCallback' in window
-    ? requestIdleCallback(inject, { timeout: 3000 })
-    : window.addEventListener('load', inject, { once: true });
+  setFloatEnabled(true, { initial: true });
+  try {
+    chrome.storage?.local?.get({ featureYtFloatSearch: true }, (res) => {
+      if (chrome.runtime?.lastError) return;
+      if (res && res.featureYtFloatSearch === false) {
+        setFloatEnabled(false);
+      }
+    });
+  } catch {}
 };
 
 if (document.readyState === 'loading') {
