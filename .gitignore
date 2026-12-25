@@ -1,0 +1,22 @@
+# Local native messaging host manifest containing local file paths
+Toolkit/native-host/com.gpu.telemetry.json
+
+# Project guidance and agent configurations
+GEMINI.md
+.agents/
+
+# Local scratch and debug files
+scratch/
+.system_generated/
+test_*.ps1
+verify_*.ps1
+
+# Operating System & Temporary Files
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.tmp
+*.log
+Toolkit/native-host/*.dll
+Toolkit/native-host/*.exe
+!Toolkit/native-host/host.exe

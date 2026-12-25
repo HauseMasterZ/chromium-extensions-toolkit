@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Unified Toolkit</title>
+    <style>
+        :root {
+            --bg-color: #000;
+            --surface-color: #000;
+            --border-color: #2c2c2e;
+            --text-main: #ffffff;
+            --text-secondary: #8e8e93;
+            --accent-color: #a05080;
+            --accent-hover: #b86797;
+            --toggle-bg: #3a3a3c;
+        }
+
+        body {
+            width: 300px;
+            padding: 8px 12px;
+            font-family: Arial, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            margin: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            user-select: none;
+        }
+
+        input, button, select {
+            font-family: inherit;
+        }
+
+        /* Typography & Headers */
+        .section-header {
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            color: var(--text-secondary);
+            margin-bottom: 2px;
+            padding-left: 4px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .edit-shortcuts-btn {
+            color: var(--accent-color);
+            text-decoration: none;
+            text-transform: none;
+            letter-spacing: normal;
+            font-size: 11px;
+            cursor: pointer;
+            transition: color 0.2s;
+        }
+
+        .edit-shortcuts-btn:hover {
+            color: var(--accent-hover);
+        }
+
+        .header-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        /* Sections */
+        .card {
+            background-color: var(--surface-color);
+            border-radius: 10px;
+            padding: 6px 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        /* Toggles */
+        .toggle-group {
+            display: flex;
+            flex-direction: column;
+            background-color: var(--surface-color);
+            border-radius: 10px;
+            overflow: hidden;
+        }
+
+        .toggle-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background-color: var(--surface-color);
+            padding: 7px 12px;
+            font-size: 13px;
+            font-weight: 500;
+            color: var(--text-main);
+            transition: opacity 0.2s ease, background-color 0.2s ease;
+            cursor: pointer;
+        }
+
+        .toggle-row:hover {
+            background-color: #222224;
+        }
+
+        .toggle-row.disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+        }
+
+        .toggle-row.disabled > * {
+            pointer-events: none;
+        }
+
+        /* Switch UI */
+        .switch {
+            position: relative;
+            display: inline-block;
+            width: 40px;
+            height: 24px;
+            flex-shrink: 0;
+        }
+
+        .switch input {
+            opacity: 0;
+            width: 0;
+            height: 0;
+        }
+
+        .slider-round {
+            position: absolute;
+            cursor: pointer;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background-color: var(--toggle-bg);
+            transition: 0.3s cubic-bezier(0.4, 0.0, 0.2, 1);
+            border-radius: 24px;
+        }
+
+        .slider-round:before {
+            position: absolute;
+            content: "";
+            height: 18px;
+            width: 18px;
+            left: 3px;
+            bottom: 3px;
+            background-color: var(--text-main);
+            transition: 0.3s cubic-bezier(0.4, 0.0, 0.2, 1);
+            border-radius: 50%;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+        }
+
+        input:checked + .slider-round {
+            background-color: var(--accent-color);
+        }
+
+        input:checked + .slider-round:before {
+            transform: translateX(16px);
+        }
+
+        input:focus + .slider-round {
+            box-shadow: 0 0 0 2px rgba(160, 80, 128, 0.3);
+        }
+
+        .toggle-controls-wrap {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .seek-input-box {
+            display: flex;
+            align-items: center;
+            background: var(--toggle-bg);
+            border-radius: 6px;
+            padding: 2px 6px;
+            border: 1px solid var(--border-color);
+            transition: border-color 0.2s, background-color 0.2s;
+        }
+
+        .seek-input-box:focus-within {
+            border-color: var(--accent-color);
+            background: #252528;
+        }
+
+        .seek-input-box input {
+            width: 30px;
+            background: transparent;
+            border: none;
+            outline: none;
+            color: var(--text-main);
+            font-size: 12px;
+            font-weight: 600;
+            text-align: right;
+            padding: 0 2px 0 0;
+            -moz-appearance: textfield;
+        }
+
+        .seek-input-box input::-webkit-outer-spin-button,
+        .seek-input-box input::-webkit-inner-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
+
+        .seek-unit {
+            font-size: 11px;
+            color: var(--text-secondary);
+            font-weight: 500;
+            user-select: none;
+        }
+
+        #sectionDisplays {
+            border-top: 1px solid var(--border-color);
+            padding-top: 8px;
+            margin-top: 2px;
+        }
+
+        /* Static Connected Monitor Placement Grid */
+        .display-stage-wrap {
+            width: 100%;
+            overflow-x: auto;
+            display: flex;
+        }
+
+        .display-stage {
+            margin: 0 auto;
+            display: grid;
+            grid-auto-columns: 84px;
+            grid-auto-rows: 50px;
+            padding: 1px 0 0 1px;
+        }
+
+        .display-tile {
+            position: relative;
+            box-sizing: border-box;
+            width: 84px;
+            height: 50px;
+            margin: -1px 0 0 -1px;
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            border-radius: 3px;
+            background: #2b2b30;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 3px;
+            padding: 4px;
+            cursor: text;
+            z-index: 1;
+            transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease;
+        }
+
+        .display-tile.is-default {
+            background: #202024;
+            border-color: rgba(255, 255, 255, 0.14);
+            opacity: 0.72;
+        }
+
+        .display-tile.is-default:hover {
+            opacity: 0.96;
+        }
+
+        .display-tile.is-current {
+            border-color: rgba(184, 103, 151, 0.72);
+            box-shadow: inset 0 2px 0 var(--accent-color);
+            z-index: 2;
+        }
+
+        .display-tile:hover {
+            border-color: var(--accent-hover);
+            background: #2e2e34;
+            opacity: 1;
+            z-index: 3;
+        }
+
+        .display-tile:focus-within {
+            opacity: 1;
+        }
+
+        .display-tile.disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .display-tile-zoom {
+            display: inline-flex;
+            align-items: baseline;
+            justify-content: center;
+        }
+
+        .display-tile-input {
+            width: 3ch;
+            min-width: 24px;
+            background: transparent;
+            border: none;
+            outline: none;
+            color: var(--text-main);
+            font-size: 13px;
+            font-weight: 700;
+            text-align: right;
+            padding: 0;
+            font-variant-numeric: tabular-nums;
+            -moz-appearance: textfield;
+        }
+
+        .display-tile-input::placeholder {
+            color: var(--text-secondary);
+            opacity: 0.75;
+        }
+
+        .display-tile-input::-webkit-outer-spin-button,
+        .display-tile-input::-webkit-inner-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
+
+        .display-tile-input:disabled {
+            cursor: not-allowed;
+        }
+
+        .display-tile-unit {
+            font-size: 10.5px;
+            color: var(--text-secondary);
+            font-weight: 600;
+            margin-left: 1px;
+            user-select: none;
+        }
+
+        .display-tile-incognito {
+            position: absolute;
+            top: 3px;
+            right: 3px;
+            width: 16px;
+            height: 16px;
+            padding: 0;
+            border: none;
+            border-radius: 3px;
+            background: transparent;
+            color: rgba(255, 255, 255, 0.28);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: color 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+        }
+
+        .display-tile-incognito svg {
+            width: 11px;
+            height: 11px;
+            display: block;
+            pointer-events: none;
+        }
+
+        .display-tile-incognito:hover {
+            color: rgba(255, 255, 255, 0.85);
+            background: rgba(255, 255, 255, 0.08);
+        }
+
+        .display-tile-incognito.is-active {
+            color: var(--accent-hover);
+            background: rgba(160, 80, 128, 0.24);
+        }
+
+        .display-tile-incognito.is-active:hover {
+            color: #d685b5;
+            background: rgba(160, 80, 128, 0.36);
+        }
+
+        .display-tile-incognito:disabled {
+            opacity: 0.35;
+            cursor: not-allowed;
+        }
+
+        .display-tile-res {
+            font-size: 9.5px;
+            line-height: 1.1;
+            color: var(--text-secondary);
+            font-weight: 500;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            pointer-events: none;
+        }
+
+        .display-zoom-box {
+            display: inline-flex;
+            align-items: center;
+            background: var(--toggle-bg);
+            border-radius: 6px;
+            padding: 2px 6px;
+            border: 1px solid var(--border-color);
+            transition: border-color 0.2s, background-color 0.2s, opacity 0.2s;
+            cursor: text;
+        }
+
+        .display-zoom-box:focus-within {
+            border-color: var(--accent-color);
+            background: #252528;
+        }
+
+        .display-zoom-box.is-default {
+            border-color: rgba(255, 255, 255, 0.08);
+        }
+
+        .display-zoom-input {
+            width: 38px;
+            background: transparent;
+            border: none;
+            outline: none;
+            color: var(--text-main);
+            font-size: 12px;
+            font-weight: 600;
+            text-align: right;
+            padding: 0 2px 0 0;
+            -moz-appearance: textfield;
+        }
+
+        .display-zoom-input::placeholder {
+            color: var(--text-secondary);
+            opacity: 0.6;
+        }
+
+        .display-zoom-input::-webkit-outer-spin-button,
+        .display-zoom-input::-webkit-inner-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
+
+        .display-zoom-input:disabled,
+        .display-zoom-box.disabled,
+        .display-zoom-box:has(.display-zoom-input:disabled) {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .zoom-unit {
+            font-size: 11px;
+            color: var(--text-secondary);
+            font-weight: 500;
+            user-select: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div>
+        <div class="section-header">
+            <span>Features</span>
+            <span class="header-actions">
+                <a id="btnAgentMail" class="edit-shortcuts-btn" title="Open AgentMail">AgentMail</a>
+                <a id="btnEditShortcuts" class="edit-shortcuts-btn" title="Edit extension shortcuts">Edit Shortcuts</a>
+            </span>
+        </div>
+        <div class="toggle-group">
+
+            <label class="toggle-row" for="volumeInput" id="rowTabVolume" title="Tab volume (0-250%)">
+                <span>Tab Volume</span>
+                <div class="display-zoom-box is-default" id="volumeBox" title="Scroll or type (blank = 100%)">
+                    <input type="number" class="display-zoom-input" id="volumeInput" placeholder="100" value="" min="0" max="250" step="5">
+                    <span class="zoom-unit">%</span>
+                </div>
+            </label>
+
+            <label class="toggle-row" for="toggleDarkMode" title="Toggle dark mode on this tab">
+                <span>Dark Mode</span>
+                <div class="switch">
+                    <input type="checkbox" id="toggleDarkMode">
+                    <span class="slider-round"></span>
+                </div>
+            </label>
+
+            <label class="toggle-row" for="toggleAutoCopy" title="Auto-copy on select (Alt+select to paste)">
+                <span>Auto Copy on Select</span>
+                <div class="switch">
+                    <input type="checkbox" id="toggleAutoCopy" checked>
+                    <span class="slider-round"></span>
+                </div>
+            </label>
+            
+            <label class="toggle-row" for="toggleYtFloatSearch" title="Floating search and theater mode (YouTube)">
+                <span>YouTube Float Search</span>
+                <div class="switch">
+                    <input type="checkbox" id="toggleYtFloatSearch" checked>
+                    <span class="slider-round"></span>
+                </div>
+            </label>
+
+            <label class="toggle-row" for="toggleYtMusic" title="Audio-only mode (YouTube Music)">
+                <span>YouTube Music Audio-Only</span>
+                <div class="switch">
+                    <input type="checkbox" id="toggleYtMusic" checked>
+                    <span class="slider-round"></span>
+                </div>
+            </label>
+
+            <label class="toggle-row" for="toggleNewTabPage" title="Use custom New Tab page">
+                <span>Custom New Tab Page</span>
+                <div class="switch">
+                    <input type="checkbox" id="toggleNewTabPage" checked>
+                    <span class="slider-round"></span>
+                </div>
+            </label>
+
+            <label class="toggle-row" for="toggleWhatsapp" title="Wide layout and virtual camera (WhatsApp)">
+                <span>WhatsApp Tweaks</span>
+                <div class="switch">
+                    <input type="checkbox" id="toggleWhatsapp" checked>
+                    <span class="slider-round"></span>
+                </div>
+            </label>
+
+            <label class="toggle-row" for="togglePasteGo" title="Paste and go shortcuts">
+                <span>Paste & Go Shortcuts</span>
+                <div class="switch">
+                    <input type="checkbox" id="togglePasteGo" checked>
+                    <span class="slider-round"></span>
+                </div>
+            </label>
+
+            <div class="toggle-row" id="rowCustomSeek" title="Custom seek step (1-300s)">
+                <span>Custom Seek Duration</span>
+                <div class="toggle-controls-wrap">
+                    <div class="seek-input-box" title="Seconds (1-300)">
+                        <input type="number" id="inputSeekSeconds" min="1" max="300" value="1">
+                        <span class="seek-unit">s</span>
+                    </div>
+                    <label class="switch" for="toggleCustomSeek">
+                        <input type="checkbox" id="toggleCustomSeek">
+                        <span class="slider-round"></span>
+                    </label>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    <div id="sectionDisplays">
+        <div class="section-header">
+            <span title="Per-monitor page zoom">Default Zoom</span>
+            <label class="switch" for="toggleDefaultZoom" title="Toggle default zoom" style="transform: scale(0.85); margin: -3px -4px -3px 0;">
+                <input type="checkbox" id="toggleDefaultZoom" checked>
+                <span class="slider-round"></span>
+            </label>
+        </div>
+        <div class="card" id="displaysContainer" style="gap: 0; padding: 8px;">
+            <div style="font-size: 11.5px; color: var(--text-secondary);">Detecting displays...</div>
+        </div>
+    </div>
+
+    <script src="display-correlator.js"></script>
+    <script src="popup.js"></script>
+</body>
+</html>

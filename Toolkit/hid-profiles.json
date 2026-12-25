@@ -1,0 +1,83 @@
+{
+  "atk": {
+    "vendorId": 14139,
+    "usagePage": 65282,
+    "usage": 2,
+    "reportId": 8,
+    "packetSize": 16,
+    "checksumBase": 85,
+    "farDistanceLen": 10,
+    "gamingConfigIndex": 1,
+    "defaultFallbackName": "Mouse",
+    "commands": {
+      "battery": 4,
+      "eepromRead": 8,
+      "getConfig": 14,
+      "setConfig": 15,
+      "cidMid": 16,
+      "firmware": 18,
+      "setFarDistance": 22,
+      "getFarDistance": 23
+    },
+    "eeprom": {
+      "rateAddr": 0,
+      "rateLen": 10,
+      "debounceAddr": 169,
+      "debounceLen": 10,
+      "dpiClassicAddr": 12,
+      "dpi3955Addr": 6912
+    },
+    "timeouts": {
+      "queryMs": 150,
+      "farDistanceReadMs": 150,
+      "farDistanceWriteMs": 400,
+      "switchConfigMs": 400,
+      "switchConfigReadbackMs": 250,
+      "switchRateReadbackMs": 200,
+      "switchSettleDelayMs": 20,
+      "farDistanceRetryDelayMs": 900,
+      "farDistanceMaxRetries": 2
+    },
+    "sensorMap": {
+      "1,62": "PAW3955",
+      "1,63": "PAW3955",
+      "1,64": "PAW3955",
+      "1,12": "PAW3950 Ultra",
+      "1,33": "PAW3950 Ultra",
+      "2,36": "PAW3395",
+      "2,37": "PAW3395",
+      "2,42": "PAW3950 Ultra",
+      "2,45": "PAW3950 Ultra",
+      "2,50": "PAW3950 Ultra",
+      "2,48": "PAW3395",
+      "2,52": "PAW3395",
+      "2,104": "PAW3395",
+      "2,105": "PAW3395",
+      "2,5": "PAW3395",
+      "2,6": "PAW3395",
+      "2,33": "PAW3395",
+      "2,106": "PAW3395",
+      "2,95": "PAW3395",
+      "2,93": "PAW3395",
+      "2,94": "PAW3395",
+      "1,6": "PAW3950 Ultra",
+      "1,15": "PAW3950 Ultra",
+      "1,27": "PAW3395",
+      "1,28": "PAW3395"
+    },
+    "rateMap": {
+      "64": "8000Hz",
+      "32": "4000Hz",
+      "16": "2000Hz",
+      "1": "1000Hz",
+      "2": "500Hz",
+      "4": "250Hz",
+      "8": "125Hz"
+    }
+  },
+  "mchose": {
+    "vendorId": 16868,
+    "usagePage": 1,
+    "usage": 0
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "vcpCodes": {
+    "brightness": 16,
+    "contrast": 18,
+    "colorPreset": 20,
+    "gainR": 22,
+    "gainG": 24,
+    "gainB": 26,
+    "inputSource": 96,
+    "mprtE5": 229,
+    "overdrive": 232,
+    "vendorEa": 234,
+    "freeSyncEd": 237,
+    "mprtEf": 239
+  },
+  "defaultQuirk": {
+    "mprtVcp": 239,
+    "eaRole": "freeSync",
+    "freeSyncReadOnly": false,
+    "freeSyncVcp": 0
+  },
+  "vendorQuirks": {
+    "ACR": {
+      "mprtVcp": 229,
+      "eaRole": "freeSync",
+      "freeSyncReadOnly": false,
+      "freeSyncVcp": 0
+    },
+    "LEN": {
+      "mprtVcp": 239,
+      "eaRole": "dcr",
+      "freeSyncReadOnly": true,
+      "freeSyncVcp": 237
+    }
+  },
+  "externalFeatures": [
+    { "key": "brightness", "label": "Brightness", "type": "number", "min": 0, "max": 100 },
+    { "key": "contrast", "label": "Contrast", "type": "number", "min": 0, "max": 100 },
+    {
+      "key": "colorPreset",
+      "label": "Color Preset",
+      "type": "select",
+      "options": [
+        { "value": 1, "text": "sRGB" },
+        { "value": 5, "text": "6500K (Standard)" },
+        { "value": 6, "text": "7500K" },
+        { "value": 8, "text": "9300K (Cool)" },
+        { "value": 11, "text": "User / Custom" }
+      ]
+    },
+    { "key": "gainR", "label": "Red Gain", "type": "number", "min": 0, "max": 100, "requiresUserMode": true },
+    { "key": "gainG", "label": "Green Gain", "type": "number", "min": 0, "max": 100, "requiresUserMode": true },
+    { "key": "gainB", "label": "Blue Gain", "type": "number", "min": 0, "max": 100, "requiresUserMode": true },
+    {
+      "key": "overdrive",
+      "label": "Overdrive",
+      "type": "select",
+      "options": [
+        { "value": 0, "text": "Off" },
+        { "value": 1, "text": "Normal / Level 1" },
+        { "value": 2, "text": "Extreme / Level 2" }
+      ]
+    },
+    {
+      "key": "strobing",
+      "label": "VRB / Strobing",
+      "type": "select",
+      "options": [
+        { "value": 0, "text": "Off" },
+        { "value": 1, "text": "Normal / On" },
+        { "value": 2, "text": "Extreme" }
+      ]
+    },
+    {
+      "key": "freeSync",
+      "label": "FreeSync / VRR",
+      "type": "select",
+      "options": [
+        { "value": 0, "text": "Off" },
+        { "value": 1, "text": "On" }
+      ]
+    },
+    {
+      "key": "dcr",
+      "label": "DCR",
+      "type": "select",
+      "options": [
+        { "value": 0, "text": "Off" },
+        { "value": 1, "text": "On" }
+      ]
+    },
+    {
+      "key": "inputSource",
+      "label": "Input Source",
+      "type": "select",
+      "options": [
+        { "value": 15, "text": "DisplayPort 1" },
+        { "value": 17, "text": "HDMI 1" },
+        { "value": 18, "text": "HDMI 2" }
+      ]
+    }
+  ],
+  "internalFeatures": [
+    { "key": "brightness", "label": "Brightness", "min": 0, "max": 100, "type": "numeric" },
+    { "key": "contrast", "label": "Contrast", "min": 0, "max": 100, "type": "numeric" },
+    { "key": "gainR", "label": "Red Gain", "min": 0, "max": 100, "type": "numeric" },
+    { "key": "gainG", "label": "Green Gain", "min": 0, "max": 100, "type": "numeric" },
+    { "key": "gainB", "label": "Blue Gain", "min": 0, "max": 100, "type": "numeric" }
+  ]
+}
