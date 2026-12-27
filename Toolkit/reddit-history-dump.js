@@ -184,9 +184,14 @@
     });
   }
 
-  function enqueueProviderRequest(providerKey, task, signal, runId) {
+  async function acquireProviderSlot(providerKey, signal, runId) {
     const prev = state.providerQueues[providerKey] || Promise.resolve();
-    const next = prev.catch(() => {}).then(async () => {
+    let release;
+    const slotDone = new Promise((resolve) => { release = resolve; });
+    state.providerQueues[providerKey] = slotDone;
+
+    try {
+      await prev;
       if (signal.aborted || runId !== state.runId) {
         throw new DOMException('Aborted', 'AbortError');
       }
@@ -202,10 +207,17 @@
         }
         state.lastRequestAt[providerKey] = Date.now();
       }
-      return task();
-    });
-    state.providerQueues[providerKey] = next.catch(() => {});
-    return next;
+    } finally {
+      release();
+    }
+  }
+
+  async function enqueueProviderRequest(providerKey, task, signal, runId) {
+    await acquireProviderSlot(providerKey, signal, runId);
+    if (signal.aborted || runId !== state.runId) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    return task();
   }
 
   function sendAbortToBackground(runId) {
@@ -834,6 +846,9 @@
           if (!Array.isArray(proxyRes.json?.data)) {
             return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, error: 'Malformed payload' };
           }
+          if (proxyRes.json?.error) {
+            return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, error: String(proxyRes.json.error) };
+          }
           return proxyRes;
         },
         signal,
@@ -895,12 +910,13 @@
     while (true) {
       if (signal.aborted || runId !== state.runId) return false;
 
+      const isFirstPage = boundaryUtc === null;
       const url = new URL(endpoint);
       url.searchParams.set('author', username);
       url.searchParams.set('sort', 'desc');
       url.searchParams.set('sort_type', 'created_utc');
       url.searchParams.set('size', String(ARCHIVE_PAGE_SIZE));
-      if (boundaryUtc !== null) {
+      if (!isFirstPage) {
         url.searchParams.set('before', String(boundaryUtc));
         if (boundaryExcludeIds.size > 0) {
           url.searchParams.set('exclude_ids', Array.from(boundaryExcludeIds).join(','));
@@ -915,6 +931,12 @@
           if (!Array.isArray(proxyRes.json?.data)) {
             return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, error: 'Malformed payload' };
           }
+          if (proxyRes.json?.error) {
+            return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, error: String(proxyRes.json.error) };
+          }
+          if (isFirstPage && proxyRes.json.data.length === 0) {
+            return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, emptyInitial: true, error: 'Empty initial response' };
+          }
           return proxyRes;
         },
         signal,
@@ -923,6 +945,10 @@
       if (signal.aborted || runId !== state.runId) return false;
 
       if (!res.ok) {
+        if (isFirstPage && res.error === 'Empty initial response') {
+          setStreamStatus('pullpush', statusKey, 'ok', '');
+          return true;
+        }
         setStreamStatus('pullpush', statusKey, 'error', res.error);
         return false;
       }
@@ -1222,7 +1248,7 @@
 
   function formatStatusSegment(label, status, count, detail) {
     if (status === 'error') return `${label}=error${detail ? ` (${detail})` : ''}`;
-    if (status === 'ok') return `${label}=ok (${count})`;
+    if (status === 'ok') return `${label}=${count > 0 ? 'ok' : 'empty'} (${count})`;
     if (status === 'active') return `${label}=active (${count})`;
     return `${label}=idle`;
   }
@@ -1246,9 +1272,10 @@
         const st = state.sourceStatus[key];
         const pill = document.createElement('span');
         let cls = 'toolkit-rh-source-pill';
+        const hasData = st.postCount > 0 || st.commentCount > 0;
         if (st.posts === 'active' || st.comments === 'active') cls += ' active';
         else if (st.posts === 'error' && st.comments === 'error') cls += ' error';
-        else if (st.posts === 'ok' || st.comments === 'ok') cls += ' ok';
+        else if (hasData && (st.posts === 'ok' || st.comments === 'ok')) cls += ' ok';
         pill.className = cls;
 
         const pText = formatStatusSegment('P', st.posts, st.postCount, st.postDetail);
@@ -1651,10 +1678,10 @@
     }
 
     try {
-      // Async parallel fetch across all 3 providers (each provider paces its own P/C streams internally)
+      // Async parallel fetch across all 3 providers (comment first; dispatch-paced per provider)
       const tasks = [];
       for (const providerKey of PROVIDER_ORDER) {
-        for (const kind of ['post', 'comment']) {
+        for (const kind of ['comment', 'post']) {
           if (providerKey === 'reddit-live') {
             tasks.push(runRedditLiveProvider(kind, targetUser, controller.signal, runId));
           } else if (providerKey === 'arctic-shift') {
