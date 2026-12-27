@@ -4634,25 +4634,57 @@ function parseModernRedditUserUrl(rawUrl) {
 }
 
 async function handleRedditHistoryCommand(tab) {
-  const username = parseModernRedditUserUrl(tab?.url || '');
-  if (!tab?.id || !username) {
-    if (tab?.id) {
-      await showPillToast(tab.id, 'Not user page', 1500);
+  let targetTab = tab;
+  if (targetTab?.id != null && !targetTab.url) {
+    try {
+      targetTab = await chrome.tabs.get(targetTab.id);
+    } catch {}
+  }
+
+  const username = parseModernRedditUserUrl(targetTab?.url || targetTab?.pendingUrl || '');
+  if (!targetTab?.id || !username) {
+    if (targetTab?.id) {
+      await showPillToast(targetTab.id, 'Not user page', 1500);
     }
     return;
   }
 
   try {
-    await chrome.tabs.sendMessage(tab.id, { action: 'toggle_reddit_history', username });
+    const [probe] = await chrome.scripting.executeScript({
+      target: { tabId: targetTab.id },
+      func: (u) => {
+        if (typeof window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__ === 'function') {
+          return window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__(u);
+        }
+        return null;
+      },
+      args: [username]
+    });
+    if (probe?.result?.handled === true) return;
+  } catch (err) {
+    await showPillToast(targetTab.id, `Reddit history failed: ${err?.message || 'probe error'}`, 3000);
     return;
-  } catch {}
+  }
 
   try {
-    await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ['reddit-history-dump.css'] });
-    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['reddit-history-dump.js'] });
-    await chrome.tabs.sendMessage(tab.id, { action: 'toggle_reddit_history', username });
+    await chrome.scripting.insertCSS({ target: { tabId: targetTab.id }, files: ['reddit-history-dump.css'] });
+    await chrome.scripting.executeScript({ target: { tabId: targetTab.id }, files: ['reddit-history-dump.js'] });
+    const [run] = await chrome.scripting.executeScript({
+      target: { tabId: targetTab.id },
+      func: (u) => {
+        if (typeof window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__ === 'function') {
+          return window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__(u);
+        }
+        return { ok: false, handled: false, reason: 'missing_entrypoint' };
+      },
+      args: [username]
+    });
+    if (!run?.result?.handled) {
+      await showPillToast(targetTab.id, 'Reddit history failed to initialize', 3000);
+    }
   } catch (err) {
     console.warn('Failed to inject Reddit history script:', err);
+    await showPillToast(targetTab.id, `Reddit history failed: ${err?.message || 'injection error'}`, 3000);
   }
 }
 

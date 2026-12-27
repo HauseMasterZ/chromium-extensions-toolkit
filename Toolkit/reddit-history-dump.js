@@ -1362,18 +1362,25 @@
 
     const targetUser = username || route.username;
     resetStateForUser(targetUser, route.tab);
-    ensureRootElement();
-    ensureSpaWatcher();
-
     const runId = ++state.runId;
     const controller = new AbortController();
     state.abortController = controller;
     state.running = true;
     state.lastKnownPath = location.pathname;
 
-    updateHeaderAndSources();
     updateToast(`Reddit history: starting u/${targetUser}...`, 'active');
-    renderList();
+
+    try {
+      ensureRootElement();
+      ensureSpaWatcher();
+      updateHeaderAndSources();
+      renderList();
+    } catch (err) {
+      state.running = false;
+      state.abortController = null;
+      updateToast(`Reddit history UI error: ${err?.message || 'mount failed'}`, 'error', 4000);
+      return;
+    }
 
     try {
       // Synchronous per-provider sequence: complete or switch on failure after MAX_RETRIES
@@ -1415,29 +1422,32 @@
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (msg?.action !== 'toggle_reddit_history') return false;
+  function toggleRedditHistory(requestedUsername) {
     const route = parseModernUserRoute(location.pathname, location.hostname);
     if (!route) {
       updateToast('Not user page', 'warn', 1500);
-      sendResponse({ ok: false, reason: 'not_user_page' });
-      return false;
+      return { ok: false, handled: true, reason: 'not_user_page' };
     }
 
     if (state.running) {
       stopFetch('Stopped');
-      sendResponse({ ok: true, state: 'stopped' });
-      return false;
+      return { ok: true, handled: true, state: 'stopped' };
     }
 
     if (state.rootEl && state.rootEl.isConnected && state.username.toLowerCase() === route.username.toLowerCase()) {
       teardown(true);
-      sendResponse({ ok: true, state: 'dismissed' });
-      return false;
+      return { ok: true, handled: true, state: 'dismissed' };
     }
 
-    startDump(msg.username || route.username);
-    sendResponse({ ok: true, state: 'started' });
+    startDump(requestedUsername || route.username);
+    return { ok: true, handled: true, state: 'started' };
+  }
+
+  window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__ = toggleRedditHistory;
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.action !== 'toggle_reddit_history') return false;
+    sendResponse(toggleRedditHistory(msg.username));
     return false;
   });
 })();

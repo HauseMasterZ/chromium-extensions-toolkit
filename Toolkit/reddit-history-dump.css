@@ -4,8 +4,12 @@
 #toolkit-reddit-toast {
   position: fixed !important;
   top: 16px !important;
+  right: auto !important;
+  bottom: auto !important;
   left: 50% !important;
-  inset: 16px auto auto 50% !important;
+  width: fit-content !important;
+  height: fit-content !important;
+  overflow: visible !important;
   margin: 0 !important;
   transform: translateX(-50%) translateY(-6px) !important;
   background: rgba(18, 18, 22, 0.92) !important;
