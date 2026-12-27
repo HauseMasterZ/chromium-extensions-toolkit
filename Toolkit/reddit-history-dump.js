@@ -1,5 +1,5 @@
 /* reddit-history-dump.js */
-/* Ephemeral modern Reddit user history dumper (async hybrid: Live + PullPush default; manual Arctic Shift + Apify) */
+/* Ephemeral modern Reddit user history dumper (async hybrid: Live + PullPush default; manual Arctic Shift + Thinkpol) */
 
 (() => {
   if (window.__TOOLKIT_REDDIT_HISTORY_LOADED__) return;
@@ -15,15 +15,15 @@
     'reddit-live': { label: 'Live', minIntervalMs: 1200 },
     'arctic-shift': { label: 'Arctic Shift', minIntervalMs: 700 },
     'pullpush': { label: 'PullPush', minIntervalMs: 4000 },
-    'apify': { label: 'Apify', minIntervalMs: 0 }
+    'thinkpol': { label: 'Thinkpol', minIntervalMs: 0 }
   };
 
   const DEFAULT_PROVIDER_ORDER = ['reddit-live', 'pullpush'];
-  const MANUAL_PROVIDERS = new Set(['arctic-shift', 'apify']);
-  const PROVIDER_ORDER = ['reddit-live', 'pullpush', 'arctic-shift', 'apify'];
+  const MANUAL_PROVIDERS = new Set(['arctic-shift', 'thinkpol']);
+  const PROVIDER_ORDER = ['reddit-live', 'pullpush', 'arctic-shift', 'thinkpol'];
   const PLACEHOLDER_TEXTS = new Set(['[deleted]', '[removed]', 'removed by reddit', 'deleted by user']);
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const APIFY_POPOVER_ID = 'toolkit-reddit-apify-popover';
+  const THINKPOL_POPOVER_ID = 'toolkit-reddit-thinkpol-popover';
 
   const state = {
     username: '',
@@ -34,7 +34,7 @@
     hasHydratedRun: false,
     manualRunning: {
       'arctic-shift': false,
-      'apify': false
+      'thinkpol': false
     },
     abortController: null,
     abortSignalCleanup: null,
@@ -45,13 +45,13 @@
       'reddit-live': 0,
       'arctic-shift': 0,
       'pullpush': 0,
-      'apify': 0
+      'thinkpol': 0
     },
     providerQueues: {
       'reddit-live': Promise.resolve(),
       'arctic-shift': Promise.resolve(),
       'pullpush': Promise.resolve(),
-      'apify': Promise.resolve()
+      'thinkpol': Promise.resolve()
     },
     sourceStatus: createEmptySourceStatus(),
     displayLimit: 100,
@@ -66,11 +66,11 @@
     pagehideHandler: null,
     rootEl: null,
     toastEl: null,
-    apifyPopoverEl: null,
-    apifyPopoverOpen: false,
-    apifyPoolSummary: null,
-    apifyStatusMsg: '',
-    apifyStatusKind: ''
+    thinkpolPopoverEl: null,
+    thinkpolPopoverOpen: false,
+    thinkpolPoolSummary: null,
+    thinkpolStatusMsg: '',
+    thinkpolStatusKind: ''
   };
 
   function createEmptySourceStatus() {
@@ -78,7 +78,7 @@
       'reddit-live': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
       'pullpush': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
       'arctic-shift': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
-      'apify': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' }
+      'thinkpol': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' }
     };
   }
 
@@ -87,7 +87,7 @@
       'reddit-live': Promise.resolve(),
       'arctic-shift': Promise.resolve(),
       'pullpush': Promise.resolve(),
-      'apify': Promise.resolve()
+      'thinkpol': Promise.resolve()
     };
   }
 
@@ -364,12 +364,13 @@
     });
   }
 
-  function proxyApifyFetch(username, runId, signal) {
+  function proxyThinkpolFetch(username, runId, signal) {
     if (signal?.aborted || runId !== state.runId) {
       return Promise.resolve({
         ok: false,
         aborted: true,
-        items: [],
+        csvText: '',
+        notFound: false,
         usedTokenSuffix: '',
         rolledOverCount: 0,
         allFatalAuthOrQuota: false,
@@ -390,7 +391,8 @@
         finish({
           ok: false,
           aborted: true,
-          items: [],
+          csvText: '',
+          notFound: false,
           usedTokenSuffix: '',
           rolledOverCount: 0,
           allFatalAuthOrQuota: false,
@@ -401,12 +403,13 @@
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
       try {
-        chrome.runtime.sendMessage({ action: 'reddit_history_apify_fetch', username, requestId, runId }, (response) => {
+        chrome.runtime.sendMessage({ action: 'reddit_history_thinkpol_fetch', username, requestId, runId }, (response) => {
           if (chrome.runtime.lastError) {
             finish({
               ok: false,
               aborted: Boolean(signal?.aborted),
-              items: [],
+              csvText: '',
+              notFound: false,
               usedTokenSuffix: '',
               rolledOverCount: 0,
               allFatalAuthOrQuota: false,
@@ -418,19 +421,21 @@
           finish(response || {
             ok: false,
             aborted: false,
-            items: [],
+            csvText: '',
+            notFound: false,
             usedTokenSuffix: '',
             rolledOverCount: 0,
             allFatalAuthOrQuota: false,
             tokenPool: null,
-            error: 'Empty Apify proxy response'
+            error: 'Empty Thinkpol proxy response'
           });
         });
       } catch (err) {
         finish({
           ok: false,
           aborted: false,
-          items: [],
+          csvText: '',
+          notFound: false,
           usedTokenSuffix: '',
           rolledOverCount: 0,
           allFatalAuthOrQuota: false,
@@ -700,79 +705,159 @@
     };
   }
 
-  function normalizeApifyPost(item, targetUserLower) {
-    if (!item || typeof item !== 'object' || item.dataType !== 'post') return null;
-    const authorName = String(item.authorName || item.author || '').trim().replace(/^u\//i, '');
-    if (authorName && targetUserLower && authorName.toLowerCase() !== targetUserLower) return null;
-    const id = normalizeBase36Id(item.parsedId || item.id, 't3');
-    if (!id) return null;
-    const title = typeof item.title === 'string' ? item.title : '';
-    const body = typeof item.body === 'string' ? item.body : '';
-    const rawPermalink = typeof item.postUrl === 'string' ? item.postUrl : (typeof item.url === 'string' ? item.url : '');
-    const permalink = rawPermalink
-      ? sanitizeHttpUrl(rawPermalink.startsWith('/') ? `https://www.reddit.com${rawPermalink}` : rawPermalink)
-      : `https://www.reddit.com/comments/${id}/`;
-    const contentUrl = typeof item.contentUrl === 'string' ? sanitizeHttpUrl(item.contentUrl) : '';
-    const externalUrl = contentUrl && !contentUrl.includes(`/comments/${id}`) ? contentUrl : '';
-    const subreddit = String(item.parsedCommunityName || item.communityName || '').replace(/^r\//i, '');
-    const removalStatus = String(item.removalStatus || '').toLowerCase();
-    const deleted = Boolean(item.removedByCategory)
-      || removalStatus === 'removed'
-      || removalStatus === 'deleted'
-      || (Boolean(body) && isPlaceholderText(body))
-      || isPlaceholderText(title);
-    return {
-      kind: 'post',
-      id,
-      fullname: `t3_${id}`,
-      author: authorName || state.username,
-      subreddit,
-      title: title || '(untitled post)',
-      body,
-      linkTitle: '',
-      externalUrl,
-      permalink,
-      score: parseOptionalNumber(item.score ?? item.upVotes),
-      numComments: parseOptionalNumber(item.commentsCount),
-      createdUtc: parseTimestampAttr(item.createdAt),
-      editedUtc: parseTimestampAttr(item.editedAt),
-      deleted,
-      source: 'apify'
-    };
+  function parseThinkpolTimestamp(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return 0;
+    const direct = parseTimestampAttr(trimmed);
+    if (direct > 0) return direct;
+    // Documented Thinkpol Go format: '15:04 January 2006' (no day-of-month; anchor to day 01 UTC)
+    const match = trimmed.match(/^(\d{1,2}):(\d{2})\s+([A-Za-z]+)\s+(\d{4})$/);
+    if (match) {
+      const ms = Date.parse(`01 ${match[3]} ${match[4]} ${match[1].padStart(2, '0')}:${match[2]}:00 UTC`);
+      if (Number.isFinite(ms) && ms > 0) return Math.floor(ms / 1000);
+    }
+    const dmy = trimmed.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})(?:\s+(\d{1,2}):(\d{2}))?$/);
+    if (dmy) {
+      const hh = (dmy[4] || '00').padStart(2, '0');
+      const mm = (dmy[5] || '00').padStart(2, '0');
+      const ms = Date.parse(`${dmy[1].padStart(2, '0')} ${dmy[2]} ${dmy[3]} ${hh}:${mm}:00 UTC`);
+      if (Number.isFinite(ms) && ms > 0) return Math.floor(ms / 1000);
+    }
+    return 0;
   }
 
-  function normalizeApifyComment(item, targetUserLower) {
-    if (!item || typeof item !== 'object' || item.dataType !== 'comment') return null;
-    const authorName = String(item.authorName || item.author || '').trim().replace(/^u\//i, '');
-    if (authorName && targetUserLower && authorName.toLowerCase() !== targetUserLower) return null;
-    const id = normalizeBase36Id(item.id, 't1');
-    if (!id) return null;
-    const body = typeof item.body === 'string' ? item.body : '';
-    const linkId = normalizeBase36Id(item.postId, 't3');
-    const rawUrl = typeof item.url === 'string' ? item.url : '';
-    const permalink = rawUrl
-      ? sanitizeHttpUrl(rawUrl.startsWith('/') ? `https://www.reddit.com${rawUrl}` : rawUrl)
-      : (linkId ? `https://www.reddit.com/comments/${linkId}/_/${id}/` : '');
-    const collapsedReason = String(item.collapsedReason || '').toLowerCase();
-    const deleted = isPlaceholderText(body) || collapsedReason.includes('delete') || collapsedReason.includes('remove');
-    return {
-      kind: 'comment',
-      id,
-      fullname: `t1_${id}`,
-      author: authorName || state.username,
-      subreddit: String(item.subredditName || '').replace(/^r\//i, ''),
-      title: '',
-      body,
-      linkTitle: typeof item.postTitle === 'string' ? item.postTitle : '',
-      externalUrl: '',
-      permalink,
-      score: parseOptionalNumber(item.score ?? item.commentUpVotes),
-      numComments: null,
-      createdUtc: parseTimestampAttr(item.commentCreatedAt || item.createdAt),
-      editedUtc: parseTimestampAttr(item.editedAt),
-      deleted,
-      source: 'apify'
-    };
+  function parseSemicolonCsvRows(csvText) {
+    const text = String(csvText || '').replace(/^\uFEFF/, '');
+    const rows = [];
+    let row = [];
+    let field = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            field += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ';') {
+        row.push(field);
+        field = '';
+      } else if (ch === '\r') {
+        if (text[i + 1] === '\n') i += 1;
+        row.push(field);
+        field = '';
+        if (row.some((c) => c.length > 0)) rows.push(row);
+        row = [];
+      } else if (ch === '\n') {
+        row.push(field);
+        field = '';
+        if (row.some((c) => c.length > 0)) rows.push(row);
+        row = [];
+      } else {
+        field += ch;
+      }
+    }
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      if (row.some((c) => c.length > 0)) rows.push(row);
+    }
+    return rows;
+  }
+
+  function parseThinkpolCsv(csvText, username) {
+    const rows = parseSemicolonCsvRows(csvText);
+    const items = [];
+    const seen = new Set();
+
+    for (let idx = 0; idx < rows.length; idx++) {
+      const cols = rows[idx];
+      if (cols.length < 2) continue;
+      const rawText = String(cols[0] || '').trim();
+      const rawIdCell = String(cols[1] || '').trim();
+      const rawTime = String(cols[2] || '').trim();
+      const rawSub = String(cols[3] || '').trim().replace(/^r\//i, '');
+
+      // Skip optional CSV header row if present
+      if (idx === 0 && /^(text|comment|body)$/i.test(rawText) && /^(id|comment_id)$/i.test(rawIdCell)) {
+        continue;
+      }
+
+      const unwrappedId = rawIdCell.replace(/^\[(.*)\]$/, '$1').trim();
+      const isPostFullname = /^t3_/i.test(unwrappedId);
+      const id = normalizeBase36Id(unwrappedId, isPostFullname ? 't3' : 't1');
+      if (!id) continue;
+
+      const prefix = isPostFullname ? 't3' : 't1';
+      const fullname = `${prefix}_${id}`;
+      if (seen.has(fullname)) continue;
+      seen.add(fullname);
+
+      let linkTitle = '';
+      let body = rawText;
+      const titlePrefixMatch = rawText.match(/^\[([^\]]+)\]\s+([\s\S]*)$/);
+      if (titlePrefixMatch) {
+        linkTitle = titlePrefixMatch[1].trim();
+        body = titlePrefixMatch[2].trim();
+      }
+
+      const createdUtc = parseThinkpolTimestamp(rawTime);
+      const deleted = isPlaceholderText(body) && !linkTitle;
+      const subreddit = rawSub;
+
+      if (isPostFullname) {
+        const permalink = subreddit
+          ? `https://www.reddit.com/r/${encodeURIComponent(subreddit)}/comments/${id}/`
+          : `https://www.reddit.com/comments/${id}/`;
+        items.push({
+          kind: 'post',
+          id,
+          fullname,
+          author: username,
+          subreddit,
+          title: linkTitle || body || '(untitled post)',
+          body: linkTitle ? body : '',
+          linkTitle: '',
+          externalUrl: '',
+          permalink,
+          score: null,
+          numComments: null,
+          createdUtc,
+          editedUtc: 0,
+          deleted: isPlaceholderText(linkTitle || body),
+          source: 'thinkpol'
+        });
+      } else {
+        items.push({
+          kind: 'comment',
+          id,
+          fullname,
+          author: username,
+          subreddit,
+          title: '',
+          body,
+          linkTitle,
+          externalUrl: '',
+          permalink: '',
+          score: null,
+          numComments: null,
+          createdUtc,
+          editedUtc: 0,
+          deleted,
+          source: 'thinkpol'
+        });
+      }
+    }
+
+    return items;
   }
 
   const SHREDDIT_COMMENT_OWNER_SEL = 'shreddit-profile-comment, shreddit-comment, [data-testid="search-comment"]';
@@ -1353,62 +1438,55 @@
     return true;
   }
 
-  async function runApifyProvider(username, signal, runId) {
-    const targetLower = username.toLowerCase();
-    setStreamStatus('apify', 'posts', 'active', '');
-    setStreamStatus('apify', 'comments', 'active', '');
+  async function runThinkpolProvider(username, signal, runId) {
+    setStreamStatus('thinkpol', 'posts', 'active', '');
+    setStreamStatus('thinkpol', 'comments', 'active', '');
     refreshActiveToast(username);
 
-    const res = await proxyApifyFetch(username, runId, signal);
+    const res = await proxyThinkpolFetch(username, runId, signal);
     if (signal.aborted || runId !== state.runId || res?.aborted) return false;
 
     if (res?.tokenPool) {
-      state.apifyPoolSummary = res.tokenPool;
-      if (state.apifyPopoverOpen) renderApifyPopover();
+      state.thinkpolPoolSummary = res.tokenPool;
+      if (state.thinkpolPopoverOpen) renderThinkpolPopover();
     }
 
     if (!res?.ok) {
       const errMsg = res?.error || 'Failed';
-      setStreamStatus('apify', 'posts', 'error', errMsg);
-      setStreamStatus('apify', 'comments', 'error', errMsg);
+      setStreamStatus('thinkpol', 'posts', 'error', errMsg);
+      setStreamStatus('thinkpol', 'comments', 'error', errMsg);
       return false;
     }
 
-    const rows = Array.isArray(res.items) ? res.items : [];
+    const items = res.notFound ? [] : parseThinkpolCsv(res.csvText, username);
     const seenPosts = new Set();
     const seenComments = new Set();
     let newPosts = 0;
     let newComments = 0;
 
-    for (const row of rows) {
-      if (!row || typeof row !== 'object') continue;
-      if (row.dataType === 'post') {
-        const normalized = normalizeApifyPost(row, targetLower);
-        if (!normalized) continue;
-        recordHydratedItem(normalized, runId);
-        if (!seenPosts.has(normalized.fullname)) {
-          seenPosts.add(normalized.fullname);
+    for (const item of items) {
+      recordHydratedItem(item, runId);
+      if (item.kind === 'post') {
+        if (!seenPosts.has(item.fullname)) {
+          seenPosts.add(item.fullname);
           newPosts += 1;
         }
-      } else if (row.dataType === 'comment') {
-        const normalized = normalizeApifyComment(row, targetLower);
-        if (!normalized) continue;
-        recordHydratedItem(normalized, runId);
-        if (!seenComments.has(normalized.fullname)) {
-          seenComments.add(normalized.fullname);
-          newComments += 1;
-        }
+      } else if (!seenComments.has(item.fullname)) {
+        seenComments.add(item.fullname);
+        newComments += 1;
       }
     }
 
-    bumpStreamCount('apify', 'posts', newPosts);
-    bumpStreamCount('apify', 'comments', newComments);
+    bumpStreamCount('thinkpol', 'posts', newPosts);
+    bumpStreamCount('thinkpol', 'comments', newComments);
 
-    const detail = res.rolledOverCount > 0
-      ? `${res.rolledOverCount} rollover`
-      : (res.usedTokenSuffix ? `...${res.usedTokenSuffix}` : '');
-    setStreamStatus('apify', 'posts', 'ok', detail);
-    setStreamStatus('apify', 'comments', 'ok', detail);
+    const detail = res.notFound
+      ? 'not indexed'
+      : (res.rolledOverCount > 0
+        ? `${res.rolledOverCount} rollover`
+        : (res.usedTokenSuffix ? `...${res.usedTokenSuffix}` : ''));
+    setStreamStatus('thinkpol', 'posts', 'ok', detail);
+    setStreamStatus('thinkpol', 'comments', 'ok', detail);
     scheduleRender();
     refreshActiveToast(username);
     return true;
@@ -1450,10 +1528,13 @@
       path.setAttribute('stroke-linecap', 'round');
       path.setAttribute('fill', 'none');
       svg.appendChild(path);
-    } else if (mode === 'apify') {
+    } else if (mode === 'thinkpol') {
       const path = document.createElementNS(SVG_NS, 'path');
-      path.setAttribute('d', 'M7 1L2.5 6.5H6L5 11L9.5 5.5H6L7 1Z');
-      path.setAttribute('fill', 'currentColor');
+      path.setAttribute('d', 'M6 1.2L10 2.8V5.9C10 8.2 8.3 10 6 10.8C3.7 10 2 8.2 2 5.9V2.8L6 1.2Z');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.3');
+      path.setAttribute('stroke-linejoin', 'round');
+      path.setAttribute('fill', 'none');
       svg.appendChild(path);
     } else {
       const path = document.createElementNS(SVG_NS, 'path');
@@ -1483,7 +1564,7 @@
     if (!toast) return;
     const showManual = Boolean(state.hasHydratedRun && state.rootEl && state.rootEl.isConnected);
     const arcticBtn = toast.querySelector('.toolkit-rh-toast-arctic');
-    const apifyBtn = toast.querySelector('.toolkit-rh-toast-apify');
+    const thinkpolBtn = toast.querySelector('.toolkit-rh-toast-thinkpol');
 
     if (arcticBtn) {
       arcticBtn.hidden = !showManual;
@@ -1491,16 +1572,16 @@
       arcticBtn.disabled = isActive;
       arcticBtn.classList.toggle('manual-active', isActive);
     }
-    if (apifyBtn) {
-      apifyBtn.hidden = !showManual;
-      const isActive = Boolean(state.manualRunning['apify']);
-      apifyBtn.classList.toggle('manual-active', isActive);
+    if (thinkpolBtn) {
+      thinkpolBtn.hidden = !showManual;
+      const isActive = Boolean(state.manualRunning['thinkpol']);
+      thinkpolBtn.classList.toggle('manual-active', isActive);
     }
     if (showManual && supportsNativePopover()) {
-      ensureApifyPopoverElement();
+      ensureThinkpolPopoverElement();
     }
-    if (!showManual && state.apifyPopoverOpen) {
-      closeApifyPopover();
+    if (!showManual && state.thinkpolPopoverOpen) {
+      closeThinkpolPopover();
     }
   }
 
@@ -1508,8 +1589,8 @@
     return typeof HTMLElement !== 'undefined' && 'popover' in HTMLElement.prototype;
   }
 
-  function closeApifyPopover() {
-    const popover = state.apifyPopoverEl;
+  function closeThinkpolPopover() {
+    const popover = state.thinkpolPopoverEl;
     if (!popover) return;
     if (popover.hasAttribute('popover') && typeof popover.hidePopover === 'function') {
       try {
@@ -1518,101 +1599,105 @@
     } else {
       popover.hidden = true;
     }
-    state.apifyPopoverOpen = false;
+    state.thinkpolPopoverOpen = false;
   }
 
-  function removeApifyPopover() {
-    const popover = state.apifyPopoverEl;
+  function removeThinkpolPopover() {
+    const popover = state.thinkpolPopoverEl;
     if (popover) {
-      closeApifyPopover();
+      closeThinkpolPopover();
       popover.remove();
-      state.apifyPopoverEl = null;
+      state.thinkpolPopoverEl = null;
     }
-    state.apifyPopoverOpen = false;
-    state.apifyPoolSummary = null;
-    state.apifyStatusMsg = '';
-    state.apifyStatusKind = '';
+    state.thinkpolPopoverOpen = false;
+    state.thinkpolPoolSummary = null;
+    state.thinkpolStatusMsg = '';
+    state.thinkpolStatusKind = '';
   }
 
-  function setApifyStatus(msg, kind = '') {
-    state.apifyStatusMsg = msg;
-    state.apifyStatusKind = kind;
-    const popover = state.apifyPopoverEl;
+  function setThinkpolStatus(msg, kind = '') {
+    state.thinkpolStatusMsg = msg;
+    state.thinkpolStatusKind = kind;
+    const popover = state.thinkpolPopoverEl;
     if (!popover) return;
-    const statusEl = popover.querySelector('.toolkit-rh-apify-status');
+    const statusEl = popover.querySelector('.toolkit-rh-thinkpol-status');
     if (!statusEl) return;
     statusEl.textContent = msg;
     statusEl.hidden = !msg;
-    statusEl.className = `toolkit-rh-apify-status${kind ? ` ${kind}` : ''}`;
+    statusEl.className = `toolkit-rh-thinkpol-status${kind ? ` ${kind}` : ''}`;
   }
 
-  function applyApifyPoolResponse(res) {
+  function applyThinkpolPoolResponse(res) {
     if (!res || typeof res !== 'object') return;
-    state.apifyPoolSummary = {
+    state.thinkpolPoolSummary = {
       configured: Boolean(res.configured),
       totalCount: Number(res.totalCount || 0),
       activeCount: Number(res.activeCount || 0),
       tokens: Array.isArray(res.tokens) ? res.tokens : []
     };
-    renderApifyPopover();
+    renderThinkpolPopover();
   }
 
-  async function refreshApifyTokenPool() {
-    const res = await sendPoolMessage({ action: 'get_apify_token_status' });
-    if (!state.apifyPopoverEl) return;
+  async function refreshThinkpolTokenPool() {
+    const res = await sendPoolMessage({ action: 'get_thinkpol_token_status' });
+    if (!state.thinkpolPopoverEl) return;
     if (!res?.ok) {
-      setApifyStatus(res?.error || 'Could not load token pool.', 'err');
+      setThinkpolStatus(res?.error || 'Could not load token pool.', 'err');
       return;
     }
-    applyApifyPoolResponse(res);
+    applyThinkpolPoolResponse(res);
   }
 
-  function renderApifyPopover() {
-    const popover = state.apifyPopoverEl;
+  function renderThinkpolPopover() {
+    const popover = state.thinkpolPopoverEl;
     if (!popover) return;
-    const summary = state.apifyPoolSummary || { configured: false, totalCount: 0, activeCount: 0, tokens: [] };
-    const readyEl = popover.querySelector('.toolkit-rh-apify-ready');
-    const runBtn = popover.querySelector('.toolkit-rh-apify-run');
-    const listEl = popover.querySelector('.toolkit-rh-apify-list');
-    const clearBtn = popover.querySelector('.toolkit-rh-apify-clear');
-    const statusEl = popover.querySelector('.toolkit-rh-apify-status');
+    const summary = state.thinkpolPoolSummary || { configured: false, totalCount: 0, activeCount: 0, tokens: [] };
+    const readyEl = popover.querySelector('.toolkit-rh-thinkpol-ready');
+    const runBtn = popover.querySelector('.toolkit-rh-thinkpol-run');
+    const quotaBtn = popover.querySelector('.toolkit-rh-thinkpol-quota');
+    const listEl = popover.querySelector('.toolkit-rh-thinkpol-list');
+    const clearBtn = popover.querySelector('.toolkit-rh-thinkpol-clear');
+    const statusEl = popover.querySelector('.toolkit-rh-thinkpol-status');
 
     if (readyEl) readyEl.textContent = `${summary.activeCount}/${summary.totalCount} ready`;
     if (runBtn) {
-      const running = Boolean(state.manualRunning['apify']);
+      const running = Boolean(state.manualRunning['thinkpol']);
       runBtn.disabled = running || summary.activeCount === 0 || !state.username;
-      runBtn.textContent = running ? 'Running...' : 'Run Apify';
+      runBtn.textContent = running ? 'Running...' : 'Run Thinkpol';
+    }
+    if (quotaBtn) {
+      quotaBtn.disabled = summary.totalCount === 0;
     }
     if (clearBtn) {
       clearBtn.disabled = summary.totalCount === 0;
     }
     if (statusEl) {
-      statusEl.textContent = state.apifyStatusMsg;
-      statusEl.hidden = !state.apifyStatusMsg;
-      statusEl.className = `toolkit-rh-apify-status${state.apifyStatusKind ? ` ${state.apifyStatusKind}` : ''}`;
+      statusEl.textContent = state.thinkpolStatusMsg;
+      statusEl.hidden = !state.thinkpolStatusMsg;
+      statusEl.className = `toolkit-rh-thinkpol-status${state.thinkpolStatusKind ? ` ${state.thinkpolStatusKind}` : ''}`;
     }
     if (listEl) {
       if (!summary.tokens.length) {
         const empty = document.createElement('div');
-        empty.className = 'toolkit-rh-apify-empty';
-        empty.textContent = 'No Apify tokens configured.';
+        empty.className = 'toolkit-rh-thinkpol-empty';
+        empty.textContent = 'No Thinkpol tokens configured.';
         listEl.replaceChildren(empty);
       } else {
         const rows = summary.tokens.map((tok) => {
           const row = document.createElement('div');
-          row.className = 'toolkit-rh-apify-token-row';
+          row.className = 'toolkit-rh-thinkpol-token-row';
 
           const idLabel = document.createElement('span');
-          idLabel.className = 'toolkit-rh-apify-token-id';
+          idLabel.className = 'toolkit-rh-thinkpol-token-id';
           idLabel.textContent = `#${tok.index || 1} ...${tok.suffix || ''}`;
 
           const badge = document.createElement('span');
-          badge.className = `toolkit-rh-apify-token-state ${tok.stateKind || 'ok'}`;
+          badge.className = `toolkit-rh-thinkpol-token-state ${tok.stateKind || 'ok'}`;
           badge.textContent = tok.stateLabel || 'Ready';
 
           const removeBtn = document.createElement('button');
           removeBtn.type = 'button';
-          removeBtn.className = 'toolkit-rh-apify-token-remove';
+          removeBtn.className = 'toolkit-rh-thinkpol-token-remove';
           removeBtn.dataset.tokenId = tok.id || '';
           removeBtn.setAttribute('aria-label', `Remove token ...${tok.suffix || ''}`);
           removeBtn.title = 'Remove token';
@@ -1628,14 +1713,14 @@
     }
   }
 
-  function ensureApifyPopoverElement() {
-    if (state.apifyPopoverEl && state.apifyPopoverEl.isConnected) return state.apifyPopoverEl;
-    const existing = document.getElementById(APIFY_POPOVER_ID);
+  function ensureThinkpolPopoverElement() {
+    if (state.thinkpolPopoverEl && state.thinkpolPopoverEl.isConnected) return state.thinkpolPopoverEl;
+    const existing = document.getElementById(THINKPOL_POPOVER_ID);
     if (existing) existing.remove();
 
     const popover = document.createElement('div');
-    popover.id = APIFY_POPOVER_ID;
-    popover.setAttribute('aria-label', 'Apify Reddit token pool');
+    popover.id = THINKPOL_POPOVER_ID;
+    popover.setAttribute('aria-label', 'Thinkpol API token pool');
     if (supportsNativePopover()) {
       popover.setAttribute('popover', 'auto');
     } else {
@@ -1643,62 +1728,81 @@
     }
 
     const head = document.createElement('div');
-    head.className = 'toolkit-rh-apify-head';
+    head.className = 'toolkit-rh-thinkpol-head';
     const title = document.createElement('span');
-    title.className = 'toolkit-rh-apify-title';
-    title.textContent = 'Apify Reddit';
+    title.className = 'toolkit-rh-thinkpol-title';
+    title.textContent = 'Thinkpol';
     const ready = document.createElement('span');
-    ready.className = 'toolkit-rh-apify-ready';
+    ready.className = 'toolkit-rh-thinkpol-ready';
     ready.textContent = '0/0 ready';
     head.appendChild(title);
     head.appendChild(ready);
     popover.appendChild(head);
 
     const runRow = document.createElement('div');
-    runRow.className = 'toolkit-rh-apify-run-row';
+    runRow.className = 'toolkit-rh-thinkpol-run-row';
     const runBtn = document.createElement('button');
     runBtn.type = 'button';
-    runBtn.className = 'toolkit-rh-apify-run';
-    runBtn.textContent = 'Run Apify';
+    runBtn.className = 'toolkit-rh-thinkpol-run';
+    runBtn.textContent = 'Run Thinkpol';
     runBtn.addEventListener('click', () => {
-      closeApifyPopover();
-      triggerApify();
+      closeThinkpolPopover();
+      triggerThinkpol();
+    });
+    const quotaBtn = document.createElement('button');
+    quotaBtn.type = 'button';
+    quotaBtn.className = 'toolkit-rh-thinkpol-quota';
+    quotaBtn.textContent = 'Check quota';
+    quotaBtn.title = 'Check remaining credits via GET /quota';
+    quotaBtn.addEventListener('click', async () => {
+      quotaBtn.disabled = true;
+      setThinkpolStatus('Checking quotas...', '');
+      const res = await sendPoolMessage({ action: 'check_thinkpol_quotas' });
+      quotaBtn.disabled = false;
+      if (!state.thinkpolPopoverEl) return;
+      if (!res?.ok) {
+        setThinkpolStatus(res?.error || 'Quota check failed.', 'err');
+        return;
+      }
+      setThinkpolStatus('Quota check updated.', 'ok');
+      applyThinkpolPoolResponse(res);
     });
     runRow.appendChild(runBtn);
+    runRow.appendChild(quotaBtn);
     popover.appendChild(runRow);
 
     const addRow = document.createElement('div');
-    addRow.className = 'toolkit-rh-apify-add-row';
+    addRow.className = 'toolkit-rh-thinkpol-add-row';
     const input = document.createElement('input');
     input.type = 'password';
-    input.className = 'toolkit-rh-apify-input';
-    input.placeholder = 'apify_api_... (comma/space)';
+    input.className = 'toolkit-rh-thinkpol-input';
+    input.placeholder = 'Bearer token(s) (comma/space)';
     input.autocomplete = 'off';
     input.spellcheck = false;
-    input.setAttribute('aria-label', 'Apify API tokens');
+    input.setAttribute('aria-label', 'Thinkpol Bearer tokens');
 
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
-    addBtn.className = 'toolkit-rh-apify-add-btn';
+    addBtn.className = 'toolkit-rh-thinkpol-add-btn';
     addBtn.textContent = 'Add';
 
     const handleAddTokens = async () => {
       const raw = input.value.trim();
       if (!raw) {
-        setApifyStatus('Enter one or more Apify tokens.', 'err');
+        setThinkpolStatus('Enter one or more Thinkpol Bearer tokens.', 'err');
         return;
       }
       addBtn.disabled = true;
-      const res = await sendPoolMessage({ action: 'add_apify_tokens', rawTokens: raw });
+      const res = await sendPoolMessage({ action: 'add_thinkpol_tokens', rawTokens: raw });
       addBtn.disabled = false;
-      if (!state.apifyPopoverEl) return;
+      if (!state.thinkpolPopoverEl) return;
       if (!res?.ok) {
-        setApifyStatus(res?.error || 'Failed to add token(s).', 'err');
+        setThinkpolStatus(res?.error || 'Failed to add token(s).', 'err');
         return;
       }
       input.value = '';
-      setApifyStatus(res.addedCount > 0 ? `Added ${res.addedCount} token(s).` : 'Pool refreshed.', 'ok');
-      applyApifyPoolResponse(res);
+      setThinkpolStatus(res.addedCount > 0 ? `Added ${res.addedCount} token(s).` : 'Pool refreshed.', 'ok');
+      applyThinkpolPoolResponse(res);
     };
 
     addBtn.addEventListener('click', handleAddTokens);
@@ -1715,43 +1819,43 @@
     popover.appendChild(addRow);
 
     const statusEl = document.createElement('div');
-    statusEl.className = 'toolkit-rh-apify-status';
+    statusEl.className = 'toolkit-rh-thinkpol-status';
     statusEl.hidden = true;
     popover.appendChild(statusEl);
 
     const listEl = document.createElement('div');
-    listEl.className = 'toolkit-rh-apify-list';
+    listEl.className = 'toolkit-rh-thinkpol-list';
     listEl.addEventListener('click', async (e) => {
-      const rmBtn = e.target?.closest?.('.toolkit-rh-apify-token-remove');
+      const rmBtn = e.target?.closest?.('.toolkit-rh-thinkpol-token-remove');
       if (!rmBtn || rmBtn.disabled) return;
       const tokenId = rmBtn.dataset.tokenId || '';
       if (!tokenId) return;
       rmBtn.disabled = true;
-      const res = await sendPoolMessage({ action: 'remove_apify_token', tokenId });
+      const res = await sendPoolMessage({ action: 'remove_thinkpol_token', tokenId });
       rmBtn.disabled = false;
-      if (!state.apifyPopoverEl || !res?.ok) return;
-      setApifyStatus('', '');
-      applyApifyPoolResponse(res);
+      if (!state.thinkpolPopoverEl || !res?.ok) return;
+      setThinkpolStatus('', '');
+      applyThinkpolPoolResponse(res);
     });
     popover.appendChild(listEl);
 
     const footer = document.createElement('div');
-    footer.className = 'toolkit-rh-apify-footer';
+    footer.className = 'toolkit-rh-thinkpol-footer';
     const note = document.createElement('span');
-    note.className = 'toolkit-rh-apify-note';
+    note.className = 'toolkit-rh-thinkpol-note';
     note.textContent = 'LRU multi-token rollover';
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
-    clearBtn.className = 'toolkit-rh-apify-clear';
+    clearBtn.className = 'toolkit-rh-thinkpol-clear';
     clearBtn.textContent = 'Clear all';
     clearBtn.addEventListener('click', async () => {
       clearBtn.disabled = true;
-      const res = await sendPoolMessage({ action: 'clear_apify_tokens' });
+      const res = await sendPoolMessage({ action: 'clear_thinkpol_tokens' });
       clearBtn.disabled = false;
-      if (!state.apifyPopoverEl || !res?.ok) return;
+      if (!state.thinkpolPopoverEl || !res?.ok) return;
       input.value = '';
-      setApifyStatus('Cleared token pool.', 'warn');
-      applyApifyPoolResponse(res);
+      setThinkpolStatus('Cleared token pool.', 'warn');
+      applyThinkpolPoolResponse(res);
     });
     footer.appendChild(note);
     footer.appendChild(clearBtn);
@@ -1759,20 +1863,20 @@
 
     popover.addEventListener('toggle', (e) => {
       const isOpen = e.newState === 'open';
-      state.apifyPopoverOpen = isOpen;
+      state.thinkpolPopoverOpen = isOpen;
       if (isOpen) {
         if (state.toastDismissTimer) {
           clearTimeout(state.toastDismissTimer);
           state.toastDismissTimer = null;
         }
-        renderApifyPopover();
-        refreshApifyTokenPool();
+        renderThinkpolPopover();
+        refreshThinkpolTokenPool();
       }
     });
 
     (document.body || document.documentElement).appendChild(popover);
-    state.apifyPopoverEl = popover;
-    renderApifyPopover();
+    state.thinkpolPopoverEl = popover;
+    renderThinkpolPopover();
     return popover;
   }
 
@@ -1810,31 +1914,31 @@
     });
     toast.appendChild(arcticBtn);
 
-    const apifyBtn = document.createElement('button');
-    apifyBtn.type = 'button';
-    apifyBtn.className = 'toolkit-rh-toast-btn toolkit-rh-toast-apify';
-    apifyBtn.setAttribute('aria-label', 'Apify Reddit tokens');
-    apifyBtn.title = 'Apify Reddit (token pool)';
-    apifyBtn.hidden = true;
-    apifyBtn.appendChild(createToastIconSvg('apify'));
+    const thinkpolBtn = document.createElement('button');
+    thinkpolBtn.type = 'button';
+    thinkpolBtn.className = 'toolkit-rh-toast-btn toolkit-rh-toast-thinkpol';
+    thinkpolBtn.setAttribute('aria-label', 'Thinkpol API tokens');
+    thinkpolBtn.title = 'Thinkpol (token pool)';
+    thinkpolBtn.hidden = true;
+    thinkpolBtn.appendChild(createToastIconSvg('thinkpol'));
     if (supportsNativePopover()) {
-      apifyBtn.setAttribute('popovertarget', APIFY_POPOVER_ID);
-      apifyBtn.addEventListener('click', () => {
-        ensureApifyPopoverElement();
+      thinkpolBtn.setAttribute('popovertarget', THINKPOL_POPOVER_ID);
+      thinkpolBtn.addEventListener('click', () => {
+        ensureThinkpolPopoverElement();
       });
     } else {
-      apifyBtn.addEventListener('click', () => {
-        const popover = ensureApifyPopoverElement();
+      thinkpolBtn.addEventListener('click', () => {
+        const popover = ensureThinkpolPopoverElement();
         const nextOpen = Boolean(popover.hidden);
         popover.hidden = !nextOpen;
-        state.apifyPopoverOpen = nextOpen;
+        state.thinkpolPopoverOpen = nextOpen;
         if (nextOpen) {
-          renderApifyPopover();
-          refreshApifyTokenPool();
+          renderThinkpolPopover();
+          refreshThinkpolTokenPool();
         }
       });
     }
-    toast.appendChild(apifyBtn);
+    toast.appendChild(thinkpolBtn);
 
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -1859,7 +1963,7 @@
     toast.addEventListener('focusout', () => {
       state.toastFocused = false;
       const keepOpen = Boolean(state.rootEl && state.rootEl.isConnected);
-      if (!state.running && !state.apifyPopoverOpen && !keepOpen && state.toastEl && state.toastEl.classList.contains('visible')) {
+      if (!state.running && !state.thinkpolPopoverOpen && !keepOpen && state.toastEl && state.toastEl.classList.contains('visible')) {
         scheduleToastDismiss(3000);
       }
     });
@@ -1875,7 +1979,7 @@
     state.toastDismissTimer = setTimeout(() => {
       state.toastDismissTimer = null;
       const keepOpen = Boolean(state.rootEl && state.rootEl.isConnected);
-      if (!state.toastFocused && !state.running && !state.apifyPopoverOpen && !keepOpen) {
+      if (!state.toastFocused && !state.running && !state.thinkpolPopoverOpen && !keepOpen) {
         hideToast();
       }
     }, delayMs);
@@ -1887,7 +1991,7 @@
       state.toastDismissTimer = null;
     }
     state.toastFocused = false;
-    removeApifyPopover();
+    removeThinkpolPopover();
     const toast = state.toastEl;
     if (!toast) return;
     toast.classList.remove('visible');
@@ -1930,7 +2034,7 @@
       clearTimeout(state.toastDismissTimer);
       state.toastDismissTimer = null;
     }
-    if (autoDismissMs > 0 && !state.running && !state.toastFocused && !state.apifyPopoverOpen) {
+    if (autoDismissMs > 0 && !state.running && !state.toastFocused && !state.thinkpolPopoverOpen) {
       scheduleToastDismiss(autoDismissMs);
     }
   }
@@ -2328,7 +2432,7 @@
     state.running = false;
     state.activeStreams = 0;
     state.manualRunning['arctic-shift'] = false;
-    state.manualRunning['apify'] = false;
+    state.manualRunning['thinkpol'] = false;
     state.runId += 1;
     state.rawRecords = null;
     resetProviderQueues();
@@ -2383,7 +2487,7 @@
     state.activeFilter = tab || 'all';
     state.activeStreams = 0;
     state.manualRunning['arctic-shift'] = false;
-    state.manualRunning['apify'] = false;
+    state.manualRunning['thinkpol'] = false;
     state.itemsById.clear();
     state.rawRecords = [];
     state.displayLimit = 100;
@@ -2473,29 +2577,29 @@
     }
   }
 
-  async function triggerApify() {
+  async function triggerThinkpol() {
     if (!state.username || !state.rootEl || !state.rootEl.isConnected) return;
-    if (state.manualRunning['apify']) return;
+    if (state.manualRunning['thinkpol']) return;
 
     const { runId, controller } = ensureActiveRunController();
     const targetUser = state.username;
     if (!state.rawRecords) {
       state.rawRecords = Array.from(state.itemsById.values());
     }
-    state.manualRunning['apify'] = true;
+    state.manualRunning['thinkpol'] = true;
     state.running = true;
     state.activeStreams += 1;
     updateManualTriggerButtons();
-    if (state.apifyPopoverOpen) renderApifyPopover();
+    if (state.thinkpolPopoverOpen) renderThinkpolPopover();
     refreshActiveToast(targetUser);
 
     try {
-      await runApifyProvider(targetUser, controller.signal, runId);
+      await runThinkpolProvider(targetUser, controller.signal, runId);
     } finally {
       if (runId === state.runId) {
-        state.manualRunning['apify'] = false;
+        state.manualRunning['thinkpol'] = false;
         state.activeStreams = Math.max(0, state.activeStreams - 1);
-        if (state.apifyPopoverOpen) renderApifyPopover();
+        if (state.thinkpolPopoverOpen) renderThinkpolPopover();
         await finalizeStreamGroup(runId, controller);
       }
     }
@@ -2508,7 +2612,7 @@
     state.activeStreams = 0;
     state.hasHydratedRun = false;
     state.manualRunning['arctic-shift'] = false;
-    state.manualRunning['apify'] = false;
+    state.manualRunning['thinkpol'] = false;
     state.runId += 1;
     state.renderVersion += 1;
     state.rawRecords = null;
@@ -2517,7 +2621,7 @@
     state.sourceStatus = createEmptySourceStatus();
     resetProviderQueues();
     disconnectSpaWatcher();
-    removeApifyPopover();
+    removeThinkpolPopover();
 
     if (state.rootEl) {
       state.rootEl.remove();
@@ -2583,7 +2687,7 @@
     }
 
     try {
-      // Default auto-run: Live + PullPush only (Arctic Shift + Apify require explicit toast icon trigger)
+      // Default auto-run: Live + PullPush only (Arctic Shift + Thinkpol require explicit toast icon trigger)
       const tasks = [];
       for (const providerKey of DEFAULT_PROVIDER_ORDER) {
         for (const kind of ['comment', 'post']) {

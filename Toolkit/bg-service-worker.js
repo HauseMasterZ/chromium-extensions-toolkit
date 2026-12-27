@@ -429,7 +429,6 @@ const APIFY_ACTOR_NEURALVERGE = 'neuralverge~neuralverge-phone-enrichment';
 const APIFY_ACTOR_WHATSAPP = 'apivault_labs~whatsapp-data-lookup';
 const APIFY_ACTOR_TELEGRAM = 'agentx~telegram-info-scraper';
 const APIFY_ACTOR_WEB_BUSINESS = 'automation-lab~business-reverse-phone-lookup';
-const APIFY_ACTOR_REDDIT = 'harshmaur~reddit-scraper';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
 const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
 const LOOKUP_STAGE_LABELS = ['Number Lookup', 'NeuralVerge', 'WhatsApp', 'Telegram + Web'];
@@ -4622,8 +4621,53 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       );
       try { sendResponse({ ok: true }); } catch {}
       return false;
-    case 'reddit_history_apify_fetch':
-      runRedditApifyFetch(msg.username, {
+    case 'get_thinkpol_token_status':
+      loadThinkpolTokenPool()
+        .then((pool) => {
+          try { sendResponse({ ok: true, ...buildSanitizedThinkpolPoolSummary(pool.entries) }); } catch {}
+        })
+        .catch(() => {
+          try { sendResponse({ ok: false, configured: false, totalCount: 0, activeCount: 0, suffix: '', tokens: [] }); } catch {}
+        });
+      return true;
+    case 'add_thinkpol_tokens':
+      addThinkpolTokensToPool(msg.rawTokens ?? msg.token ?? '')
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Storage write failed.' }); } catch {}
+        });
+      return true;
+    case 'remove_thinkpol_token':
+      removeThinkpolTokenFromPool(msg.tokenId)
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Token removal failed.' }); } catch {}
+        });
+      return true;
+    case 'clear_thinkpol_tokens':
+      clearThinkpolTokenPool()
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch(() => {
+          try { sendResponse({ ok: false, configured: false, totalCount: 0, activeCount: 0, suffix: '', tokens: [] }); } catch {}
+        });
+      return true;
+    case 'check_thinkpol_quotas':
+      checkThinkpolPoolQuotas()
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Quota check failed.' }); } catch {}
+        });
+      return true;
+    case 'reddit_history_thinkpol_fetch':
+      runRedditThinkpolFetch(msg.username, {
         requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
         runId: Number.isFinite(Number(msg.runId)) ? Number(msg.runId) : 0,
         tabId: sender?.tab?.id ?? null
@@ -4637,12 +4681,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             sendResponse({
               ok: false,
               aborted,
-              items: [],
+              csvText: '',
+              notFound: false,
               usedTokenSuffix: '',
               rolledOverCount: 0,
               allFatalAuthOrQuota: false,
               tokenPool: null,
-              error: aborted ? 'Aborted' : (err?.message || 'Apify Reddit fetch failed')
+              error: aborted ? 'Aborted' : (err?.message || 'Thinkpol fetch failed')
             });
           } catch {}
         });
@@ -4858,13 +4903,265 @@ async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
   }
 }
 
-async function runRedditApifyFetch(rawUsername, meta = {}) {
+const THINKPOL_API_BASE = 'https://api.think-pol.com';
+const THINKPOL_TOKENS_KEY = 'thinkpol_api_tokens';
+const THINKPOL_TOKEN_STATES_KEY = 'thinkpol_api_token_states';
+let thinkpolPoolQueue = Promise.resolve();
+
+function queueThinkpolPoolTask(taskFn) {
+  const next = thinkpolPoolQueue.then(taskFn, taskFn);
+  thinkpolPoolQueue = next.catch(() => {});
+  return next;
+}
+
+function normalizeThinkpolToken(raw) {
+  return String(raw || '').trim().replace(/^Bearer\s+/i, '').trim();
+}
+
+function parseThinkpolTokenBatch(rawInput) {
+  const parts = String(rawInput || '')
+    .split(/[\s,]+/)
+    .map(normalizeThinkpolToken)
+    .filter((t) => t && !/^bearer$/i.test(t));
+  return [...new Set(parts)];
+}
+
+function createEmptyThinkpolTokenState() {
+  return {
+    invalid: false,
+    quotaExhausted: false,
+    quotaRemaining: null,
+    lastUsedAt: 0
+  };
+}
+
+function normalizeThinkpolTokenState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const quotaVal = src.quotaRemaining;
+  return {
+    invalid: Boolean(src.invalid),
+    quotaExhausted: Boolean(src.quotaExhausted),
+    quotaRemaining: typeof quotaVal === 'number' && Number.isFinite(quotaVal) ? quotaVal : null,
+    lastUsedAt: Number(src.lastUsedAt) || 0
+  };
+}
+
+async function readThinkpolPoolUnsafe() {
+  const res = await chrome.storage.local.get({
+    [THINKPOL_TOKENS_KEY]: [],
+    [THINKPOL_TOKEN_STATES_KEY]: {}
+  });
+  const tokens = Array.isArray(res[THINKPOL_TOKENS_KEY])
+    ? [...new Set(res[THINKPOL_TOKENS_KEY].map(normalizeThinkpolToken).filter(Boolean))]
+    : [];
+  const states = (res[THINKPOL_TOKEN_STATES_KEY] && typeof res[THINKPOL_TOKEN_STATES_KEY] === 'object')
+    ? { ...res[THINKPOL_TOKEN_STATES_KEY] }
+    : {};
+  const entries = await Promise.all(tokens.map(async (token, idx) => {
+    const id = await computeTokenId(token);
+    return {
+      token,
+      id,
+      index: idx + 1,
+      suffix: getTokenSummary(token).suffix,
+      state: normalizeThinkpolTokenState(states[id])
+    };
+  }));
+  return { tokens, entries, states };
+}
+
+function loadThinkpolTokenPool() {
+  return queueThinkpolPoolTask(() => readThinkpolPoolUnsafe());
+}
+
+function patchThinkpolTokenStateById(tokenId, patch) {
+  if (!tokenId || !patch || typeof patch !== 'object') return Promise.resolve();
+  return queueThinkpolPoolTask(async () => {
+    const { entries, states } = await readThinkpolPoolUnsafe();
+    const target = entries.find((e) => e.id === tokenId);
+    if (!target) return;
+    states[tokenId] = {
+      ...target.state,
+      ...patch
+    };
+    await chrome.storage.local.set({ [THINKPOL_TOKEN_STATES_KEY]: states });
+  }).catch(() => {});
+}
+
+function isThinkpolEntryEligible(entry) {
+  if (!entry || entry.state.invalid || entry.state.quotaExhausted) return false;
+  if (entry.state.quotaRemaining !== null && entry.state.quotaRemaining <= 0) return false;
+  return true;
+}
+
+function buildSanitizedThinkpolPoolSummary(entries) {
+  const tokens = entries.map((entry) => {
+    const invalid = Boolean(entry.state.invalid);
+    const quotaRemaining = entry.state.quotaRemaining;
+    const quotaExhausted = Boolean(entry.state.quotaExhausted) || (quotaRemaining !== null && quotaRemaining <= 0);
+    const ready = !invalid && !quotaExhausted;
+
+    let stateKind = 'ok';
+    let stateLabel = 'Ready';
+    if (invalid) {
+      stateKind = 'error';
+      stateLabel = 'Invalid (401)';
+    } else if (quotaExhausted) {
+      stateKind = 'error';
+      stateLabel = quotaRemaining === 0 ? '0 credits' : 'Quota exhausted';
+    } else if (quotaRemaining !== null) {
+      stateLabel = `${quotaRemaining} credits`;
+    }
+
+    return {
+      id: entry.id,
+      index: entry.index,
+      suffix: entry.suffix,
+      stateKind,
+      stateLabel,
+      invalid,
+      quotaExhausted,
+      quotaRemaining,
+      ready
+    };
+  });
+
+  return {
+    configured: tokens.length > 0,
+    totalCount: tokens.length,
+    activeCount: tokens.filter((t) => t.ready).length,
+    suffix: tokens[0]?.suffix || '',
+    tokens
+  };
+}
+
+function addThinkpolTokensToPool(rawInput) {
+  const parsed = parseThinkpolTokenBatch(rawInput);
+  if (parsed.length === 0) {
+    return Promise.resolve({ ok: false, error: 'Enter one or more Thinkpol Bearer tokens.' });
+  }
+  return queueThinkpolPoolTask(async () => {
+    const { tokens, states } = await readThinkpolPoolUnsafe();
+    const existingSet = new Set(tokens);
+    const nextTokens = [...tokens];
+    const nextStates = { ...states };
+    let addedCount = 0;
+
+    for (const token of parsed) {
+      const id = await computeTokenId(token);
+      if (existingSet.has(token)) {
+        nextStates[id] = {
+          ...normalizeThinkpolTokenState(nextStates[id]),
+          invalid: false,
+          quotaExhausted: false,
+          quotaRemaining: null
+        };
+      } else {
+        existingSet.add(token);
+        nextTokens.push(token);
+        nextStates[id] = createEmptyThinkpolTokenState();
+        addedCount += 1;
+      }
+    }
+
+    await chrome.storage.local.set({
+      [THINKPOL_TOKENS_KEY]: nextTokens,
+      [THINKPOL_TOKEN_STATES_KEY]: nextStates
+    });
+    const refreshed = await readThinkpolPoolUnsafe();
+    return {
+      ok: true,
+      addedCount,
+      ...buildSanitizedThinkpolPoolSummary(refreshed.entries)
+    };
+  });
+}
+
+function removeThinkpolTokenFromPool(tokenId) {
+  const targetId = typeof tokenId === 'string' ? tokenId.trim() : '';
+  return queueThinkpolPoolTask(async () => {
+    const { entries, states } = await readThinkpolPoolUnsafe();
+    const keptEntries = entries.filter((e) => e.id !== targetId);
+    const nextTokens = keptEntries.map((e) => e.token);
+    const nextStates = {};
+    for (const entry of keptEntries) {
+      nextStates[entry.id] = states[entry.id] || entry.state;
+    }
+    await chrome.storage.local.set({
+      [THINKPOL_TOKENS_KEY]: nextTokens,
+      [THINKPOL_TOKEN_STATES_KEY]: nextStates
+    });
+    const refreshed = await readThinkpolPoolUnsafe();
+    return {
+      ok: true,
+      ...buildSanitizedThinkpolPoolSummary(refreshed.entries)
+    };
+  });
+}
+
+function clearThinkpolTokenPool() {
+  return queueThinkpolPoolTask(async () => {
+    await chrome.storage.local.set({
+      [THINKPOL_TOKENS_KEY]: [],
+      [THINKPOL_TOKEN_STATES_KEY]: {}
+    });
+    return {
+      ok: true,
+      ...buildSanitizedThinkpolPoolSummary([])
+    };
+  });
+}
+
+async function checkThinkpolPoolQuotas() {
+  const pool = await loadThinkpolTokenPool();
+  if (pool.entries.length === 0) {
+    return { ok: true, ...buildSanitizedThinkpolPoolSummary([]) };
+  }
+  await Promise.allSettled(pool.entries.map(async (entry) => {
+    try {
+      const res = await fetch(`${THINKPOL_API_BASE}/quota`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${entry.token}`,
+          Accept: 'application/json'
+        },
+        cache: 'no-store'
+      });
+      if (res.status === 401) {
+        await patchThinkpolTokenStateById(entry.id, { invalid: true });
+        return;
+      }
+      if (res.status === 402 || res.status === 429) {
+        const retryAfter = res.headers?.get?.('retry-after');
+        if (!retryAfter) {
+          await patchThinkpolTokenStateById(entry.id, { quotaExhausted: true, quotaRemaining: 0 });
+        }
+        return;
+      }
+      if (!res.ok) return;
+      const rawText = (await res.text()).trim();
+      const parsed = Number(JSON.parse(rawText));
+      if (Number.isFinite(parsed)) {
+        await patchThinkpolTokenStateById(entry.id, {
+          invalid: false,
+          quotaRemaining: parsed,
+          quotaExhausted: parsed <= 0
+        });
+      }
+    } catch {}
+  }));
+  const refreshed = await loadThinkpolTokenPool();
+  return { ok: true, ...buildSanitizedThinkpolPoolSummary(refreshed.entries) };
+}
+
+async function runRedditThinkpolFetch(rawUsername, meta = {}) {
   const username = typeof rawUsername === 'string' ? rawUsername.trim() : '';
   if (!username || !/^[A-Za-z0-9_-]+$/.test(username)) {
     return {
       ok: false,
       aborted: false,
-      items: [],
+      csvText: '',
+      notFound: false,
       usedTokenSuffix: '',
       rolledOverCount: 0,
       allFatalAuthOrQuota: false,
@@ -4873,18 +5170,19 @@ async function runRedditApifyFetch(rawUsername, meta = {}) {
     };
   }
 
-  const pool = await loadTokenPool();
-  const candidates = sortByLru(getBaseEligibleEntries(pool.entries));
+  const pool = await loadThinkpolTokenPool();
+  const candidates = sortByLru(pool.entries.filter(isThinkpolEntryEligible));
   if (candidates.length === 0) {
     return {
       ok: false,
       aborted: false,
-      items: [],
+      csvText: '',
+      notFound: false,
       usedTokenSuffix: '',
       rolledOverCount: 0,
       allFatalAuthOrQuota: true,
-      tokenPool: buildSanitizedPoolSummary(pool.entries),
-      error: pool.entries.length > 0 ? 'All Apify tokens invalid or quota-exhausted' : 'No Apify tokens configured'
+      tokenPool: buildSanitizedThinkpolPoolSummary(pool.entries),
+      error: pool.entries.length > 0 ? 'All Thinkpol tokens invalid or quota-exhausted' : 'No Thinkpol tokens configured'
     };
   }
 
@@ -4898,15 +5196,9 @@ async function runRedditApifyFetch(rawUsername, meta = {}) {
     });
   }
 
-  const inputPayload = {
-    startUrls: [{ url: `https://www.reddit.com/user/${username}` }],
-    maxPostsCount: 1000,
-    maxCommentsCount: 1000,
-    includeNSFW: true
-  };
-
+  const endpoint = `${THINKPOL_API_BASE}/user/${encodeURIComponent(username)}?latest=true`;
   let rolledOverCount = 0;
-  let lastError = 'No valid Apify tokens remain';
+  let lastError = 'No valid Thinkpol tokens remain';
 
   try {
     for (const entry of candidates) {
@@ -4914,7 +5206,8 @@ async function runRedditApifyFetch(rawUsername, meta = {}) {
         return {
           ok: false,
           aborted: true,
-          items: [],
+          csvText: '',
+          notFound: false,
           usedTokenSuffix: '',
           rolledOverCount,
           allFatalAuthOrQuota: false,
@@ -4923,61 +5216,124 @@ async function runRedditApifyFetch(rawUsername, meta = {}) {
         };
       }
 
-      await patchTokenStateById(entry.id, { lastUsedAt: Date.now() });
-      const run = await runApifyActorSync(APIFY_ACTOR_REDDIT, inputPayload, entry.token, controller.signal);
-
-      if (run.ok) {
-        const refreshed = await loadTokenPool();
+      await patchThinkpolTokenStateById(entry.id, { lastUsedAt: Date.now() });
+      let res;
+      try {
+        res = await fetch(endpoint, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${entry.token}`,
+            Accept: 'text/csv, text/plain'
+          },
+          cache: 'no-store',
+          signal: controller.signal
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) throw err;
+        lastError = err?.message || 'Network request failed';
+        const refreshed = await loadThinkpolTokenPool();
         return {
-          ok: true,
+          ok: false,
           aborted: false,
-          items: Array.isArray(run.items) ? run.items : [],
+          csvText: '',
+          notFound: false,
           usedTokenSuffix: entry.suffix,
           rolledOverCount,
           allFatalAuthOrQuota: false,
-          tokenPool: buildSanitizedPoolSummary(refreshed.entries),
+          tokenPool: buildSanitizedThinkpolPoolSummary(refreshed.entries),
+          error: lastError
+        };
+      }
+
+      const bodyText = await res.text();
+      if (res.status === 404) {
+        const refreshed = await loadThinkpolTokenPool();
+        return {
+          ok: true,
+          aborted: false,
+          csvText: '',
+          notFound: true,
+          usedTokenSuffix: entry.suffix,
+          rolledOverCount,
+          allFatalAuthOrQuota: false,
+          tokenPool: buildSanitizedThinkpolPoolSummary(refreshed.entries),
           error: ''
         };
       }
 
-      lastError = run.error || 'Apify actor run failed';
-      if (run.fatalAuthOrQuota) {
-        if (run.httpStatus === 401) {
-          await patchTokenStateById(entry.id, { invalid: true });
-        } else {
-          await patchTokenStateById(entry.id, { accountQuotaMonth: getUtcMonthKey() });
+      if (res.ok) {
+        const refreshed = await loadThinkpolTokenPool();
+        return {
+          ok: true,
+          aborted: false,
+          csvText: bodyText,
+          notFound: false,
+          usedTokenSuffix: entry.suffix,
+          rolledOverCount,
+          allFatalAuthOrQuota: false,
+          tokenPool: buildSanitizedThinkpolPoolSummary(refreshed.entries),
+          error: ''
+        };
+      }
+
+      const msg = bodyText.trim().slice(0, 120);
+      lastError = msg ? `HTTP ${res.status}: ${msg}` : `HTTP ${res.status}`;
+
+      if (res.status === 401) {
+        await patchThinkpolTokenStateById(entry.id, { invalid: true });
+        rolledOverCount += 1;
+        continue;
+      }
+
+      if (res.status === 402) {
+        await patchThinkpolTokenStateById(entry.id, { quotaExhausted: true, quotaRemaining: 0 });
+        rolledOverCount += 1;
+        continue;
+      }
+
+      if (res.status === 403) {
+        if (/quota|credit|exhaust/i.test(bodyText)) {
+          await patchThinkpolTokenStateById(entry.id, { quotaExhausted: true });
+        } else if (/invalid|revoked|expired|disabled/i.test(bodyText)) {
+          await patchThinkpolTokenStateById(entry.id, { invalid: true });
         }
         rolledOverCount += 1;
         continue;
       }
 
-      if (run.isActorLimit) {
+      if (res.status === 429) {
+        const retryAfter = res.headers?.get?.('retry-after');
+        if (/quota|credit|exhaust/i.test(bodyText) || !retryAfter) {
+          await patchThinkpolTokenStateById(entry.id, { quotaExhausted: true, quotaRemaining: 0 });
+        }
         rolledOverCount += 1;
         continue;
       }
 
-      const refreshed = await loadTokenPool();
+      const refreshed = await loadThinkpolTokenPool();
       return {
         ok: false,
         aborted: false,
-        items: [],
+        csvText: '',
+        notFound: false,
         usedTokenSuffix: entry.suffix,
         rolledOverCount,
         allFatalAuthOrQuota: false,
-        tokenPool: buildSanitizedPoolSummary(refreshed.entries),
+        tokenPool: buildSanitizedThinkpolPoolSummary(refreshed.entries),
         error: lastError
       };
     }
 
-    const refreshed = await loadTokenPool();
+    const refreshed = await loadThinkpolTokenPool();
     return {
       ok: false,
       aborted: false,
-      items: [],
+      csvText: '',
+      notFound: false,
       usedTokenSuffix: '',
       rolledOverCount,
       allFatalAuthOrQuota: true,
-      tokenPool: buildSanitizedPoolSummary(refreshed.entries),
+      tokenPool: buildSanitizedThinkpolPoolSummary(refreshed.entries),
       error: lastError
     };
   } catch (err) {
@@ -4985,12 +5341,13 @@ async function runRedditApifyFetch(rawUsername, meta = {}) {
     return {
       ok: false,
       aborted,
-      items: [],
+      csvText: '',
+      notFound: false,
       usedTokenSuffix: '',
       rolledOverCount,
       allFatalAuthOrQuota: false,
       tokenPool: null,
-      error: aborted ? 'Aborted' : (err?.message || 'Apify Reddit fetch failed')
+      error: aborted ? 'Aborted' : (err?.message || 'Thinkpol fetch failed')
     };
   } finally {
     if (reqId) {
