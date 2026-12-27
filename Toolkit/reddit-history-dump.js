@@ -23,7 +23,6 @@
   const PROVIDER_ORDER = ['reddit-live', 'pullpush', 'arctic-shift', 'thinkpol'];
   const PLACEHOLDER_TEXTS = new Set(['[deleted]', '[removed]', 'removed by reddit', 'deleted by user']);
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const THINKPOL_POPOVER_ID = 'toolkit-reddit-thinkpol-popover';
 
   const state = {
     username: '',
@@ -65,12 +64,7 @@
     popstateHandler: null,
     pagehideHandler: null,
     rootEl: null,
-    toastEl: null,
-    thinkpolPopoverEl: null,
-    thinkpolPopoverOpen: false,
-    thinkpolPoolSummary: null,
-    thinkpolStatusMsg: '',
-    thinkpolStatusKind: ''
+    toastEl: null
   };
 
   function createEmptySourceStatus() {
@@ -348,104 +342,6 @@
     });
   }
 
-  function sendPoolMessage(payload) {
-    return new Promise((resolve) => {
-      try {
-        chrome.runtime.sendMessage(payload, (response) => {
-          if (chrome.runtime.lastError) {
-            resolve({ ok: false, error: chrome.runtime.lastError.message || 'IPC error' });
-            return;
-          }
-          resolve(response || { ok: false, error: 'Empty response' });
-        });
-      } catch (err) {
-        resolve({ ok: false, error: err?.message || 'sendMessage failed' });
-      }
-    });
-  }
-
-  function proxyThinkpolFetch(username, runId, signal) {
-    if (signal?.aborted || runId !== state.runId) {
-      return Promise.resolve({
-        ok: false,
-        aborted: true,
-        csvText: '',
-        notFound: false,
-        usedTokenSuffix: '',
-        rolledOverCount: 0,
-        allFatalAuthOrQuota: false,
-        tokenPool: null,
-        error: 'Aborted'
-      });
-    }
-    const requestId = `${runId}-${++state.reqSeq}`;
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (payload) => {
-        if (settled) return;
-        settled = true;
-        if (signal) signal.removeEventListener('abort', onAbort);
-        resolve(payload);
-      };
-      const onAbort = () => {
-        finish({
-          ok: false,
-          aborted: true,
-          csvText: '',
-          notFound: false,
-          usedTokenSuffix: '',
-          rolledOverCount: 0,
-          allFatalAuthOrQuota: false,
-          tokenPool: null,
-          error: 'Aborted'
-        });
-      };
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
-
-      try {
-        chrome.runtime.sendMessage({ action: 'reddit_history_thinkpol_fetch', username, requestId, runId }, (response) => {
-          if (chrome.runtime.lastError) {
-            finish({
-              ok: false,
-              aborted: Boolean(signal?.aborted),
-              csvText: '',
-              notFound: false,
-              usedTokenSuffix: '',
-              rolledOverCount: 0,
-              allFatalAuthOrQuota: false,
-              tokenPool: null,
-              error: chrome.runtime.lastError.message || 'IPC error'
-            });
-            return;
-          }
-          finish(response || {
-            ok: false,
-            aborted: false,
-            csvText: '',
-            notFound: false,
-            usedTokenSuffix: '',
-            rolledOverCount: 0,
-            allFatalAuthOrQuota: false,
-            tokenPool: null,
-            error: 'Empty Thinkpol proxy response'
-          });
-        });
-      } catch (err) {
-        finish({
-          ok: false,
-          aborted: false,
-          csvText: '',
-          notFound: false,
-          usedTokenSuffix: '',
-          rolledOverCount: 0,
-          allFatalAuthOrQuota: false,
-          tokenPool: null,
-          error: err?.message || 'sendMessage failed'
-        });
-      }
-    });
-  }
-
   function parseRetryAfterMs(headerValue) {
     if (!headerValue) return 0;
     const trimmed = String(headerValue).trim();
@@ -705,159 +601,36 @@
     };
   }
 
-  function parseThinkpolTimestamp(raw) {
-    const trimmed = String(raw || '').trim();
-    if (!trimmed) return 0;
-    const direct = parseTimestampAttr(trimmed);
-    if (direct > 0) return direct;
-    // Documented Thinkpol Go format: '15:04 January 2006' (no day-of-month; anchor to day 01 UTC)
-    const match = trimmed.match(/^(\d{1,2}):(\d{2})\s+([A-Za-z]+)\s+(\d{4})$/);
-    if (match) {
-      const ms = Date.parse(`01 ${match[3]} ${match[4]} ${match[1].padStart(2, '0')}:${match[2]}:00 UTC`);
-      if (Number.isFinite(ms) && ms > 0) return Math.floor(ms / 1000);
-    }
-    const dmy = trimmed.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})(?:\s+(\d{1,2}):(\d{2}))?$/);
-    if (dmy) {
-      const hh = (dmy[4] || '00').padStart(2, '0');
-      const mm = (dmy[5] || '00').padStart(2, '0');
-      const ms = Date.parse(`${dmy[1].padStart(2, '0')} ${dmy[2]} ${dmy[3]} ${hh}:${mm}:00 UTC`);
-      if (Number.isFinite(ms) && ms > 0) return Math.floor(ms / 1000);
-    }
-    return 0;
-  }
-
-  function parseSemicolonCsvRows(csvText) {
-    const text = String(csvText || '').replace(/^\uFEFF/, '');
-    const rows = [];
-    let row = [];
-    let field = '';
-    let inQuotes = false;
-
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      if (inQuotes) {
-        if (ch === '"') {
-          if (text[i + 1] === '"') {
-            field += '"';
-            i += 1;
-          } else {
-            inQuotes = false;
-          }
-        } else {
-          field += ch;
-        }
-      } else if (ch === '"') {
-        inQuotes = true;
-      } else if (ch === ';') {
-        row.push(field);
-        field = '';
-      } else if (ch === '\r') {
-        if (text[i + 1] === '\n') i += 1;
-        row.push(field);
-        field = '';
-        if (row.some((c) => c.length > 0)) rows.push(row);
-        row = [];
-      } else if (ch === '\n') {
-        row.push(field);
-        field = '';
-        if (row.some((c) => c.length > 0)) rows.push(row);
-        row = [];
-      } else {
-        field += ch;
-      }
-    }
-    if (field.length > 0 || row.length > 0) {
-      row.push(field);
-      if (row.some((c) => c.length > 0)) rows.push(row);
-    }
-    return rows;
-  }
-
-  function parseThinkpolCsv(csvText, username) {
-    const rows = parseSemicolonCsvRows(csvText);
-    const items = [];
-    const seen = new Set();
-
-    for (let idx = 0; idx < rows.length; idx++) {
-      const cols = rows[idx];
-      if (cols.length < 2) continue;
-      const rawText = String(cols[0] || '').trim();
-      const rawIdCell = String(cols[1] || '').trim();
-      const rawTime = String(cols[2] || '').trim();
-      const rawSub = String(cols[3] || '').trim().replace(/^r\//i, '');
-
-      // Skip optional CSV header row if present
-      if (idx === 0 && /^(text|comment|body)$/i.test(rawText) && /^(id|comment_id)$/i.test(rawIdCell)) {
-        continue;
-      }
-
-      const unwrappedId = rawIdCell.replace(/^\[(.*)\]$/, '$1').trim();
-      const isPostFullname = /^t3_/i.test(unwrappedId);
-      const id = normalizeBase36Id(unwrappedId, isPostFullname ? 't3' : 't1');
-      if (!id) continue;
-
-      const prefix = isPostFullname ? 't3' : 't1';
-      const fullname = `${prefix}_${id}`;
-      if (seen.has(fullname)) continue;
-      seen.add(fullname);
-
-      let linkTitle = '';
-      let body = rawText;
-      const titlePrefixMatch = rawText.match(/^\[([^\]]+)\]\s+([\s\S]*)$/);
-      if (titlePrefixMatch) {
-        linkTitle = titlePrefixMatch[1].trim();
-        body = titlePrefixMatch[2].trim();
-      }
-
-      const createdUtc = parseThinkpolTimestamp(rawTime);
-      const deleted = isPlaceholderText(body) && !linkTitle;
-      const subreddit = rawSub;
-
-      if (isPostFullname) {
-        const permalink = subreddit
-          ? `https://www.reddit.com/r/${encodeURIComponent(subreddit)}/comments/${id}/`
-          : `https://www.reddit.com/comments/${id}/`;
-        items.push({
-          kind: 'post',
-          id,
-          fullname,
-          author: username,
-          subreddit,
-          title: linkTitle || body || '(untitled post)',
-          body: linkTitle ? body : '',
-          linkTitle: '',
-          externalUrl: '',
-          permalink,
-          score: null,
-          numComments: null,
-          createdUtc,
-          editedUtc: 0,
-          deleted: isPlaceholderText(linkTitle || body),
-          source: 'thinkpol'
-        });
-      } else {
-        items.push({
-          kind: 'comment',
-          id,
-          fullname,
-          author: username,
-          subreddit,
-          title: '',
-          body,
-          linkTitle,
-          externalUrl: '',
-          permalink: '',
-          score: null,
-          numComments: null,
-          createdUtc,
-          editedUtc: 0,
-          deleted,
-          source: 'thinkpol'
-        });
-      }
-    }
-
-    return items;
+  function normalizeThinkpolComment(item, targetUserLower) {
+    if (!item || typeof item !== 'object') return null;
+    const author = String(item.author || '').trim().replace(/^u\//i, '');
+    if (author && targetUserLower && author.toLowerCase() !== targetUserLower) return null;
+    const id = normalizeBase36Id(item.id, 't1');
+    if (!id) return null;
+    const linkId = normalizeBase36Id(item.submission_id, 't3');
+    const body = typeof item.text === 'string' ? item.text : '';
+    const rawUrl = typeof item.comment_url === 'string' ? item.comment_url : '';
+    const permalink = rawUrl
+      ? sanitizeHttpUrl(rawUrl)
+      : (linkId ? `https://www.reddit.com/comments/${linkId}/comment/${id}` : '');
+    return {
+      kind: 'comment',
+      id,
+      fullname: `t1_${id}`,
+      author: author || state.username,
+      subreddit: String(item.subreddit || '').replace(/^r\//i, ''),
+      title: '',
+      body,
+      linkTitle: '',
+      externalUrl: '',
+      permalink,
+      score: parseOptionalNumber(item.score),
+      numComments: null,
+      createdUtc: parseTimestampAttr(item.created_utc),
+      editedUtc: 0,
+      deleted: isPlaceholderText(body),
+      source: 'thinkpol'
+    };
   }
 
   const SHREDDIT_COMMENT_OWNER_SEL = 'shreddit-profile-comment, shreddit-comment, [data-testid="search-comment"]';
@@ -1439,56 +1212,79 @@
   }
 
   async function runThinkpolProvider(username, signal, runId) {
-    setStreamStatus('thinkpol', 'posts', 'active', '');
+    const targetLower = username.toLowerCase();
     setStreamStatus('thinkpol', 'comments', 'active', '');
     refreshActiveToast(username);
 
-    const res = await proxyThinkpolFetch(username, runId, signal);
-    if (signal.aborted || runId !== state.runId || res?.aborted) return false;
+    let after = null;
+    let lastRemaining = '';
+    const seenIds = new Set();
 
-    if (res?.tokenPool) {
-      state.thinkpolPoolSummary = res.tokenPool;
-      if (state.thinkpolPopoverOpen) renderThinkpolPopover();
-    }
+    while (true) {
+      if (signal.aborted || runId !== state.runId) return false;
 
-    if (!res?.ok) {
-      const errMsg = res?.error || 'Failed';
-      setStreamStatus('thinkpol', 'posts', 'error', errMsg);
-      setStreamStatus('thinkpol', 'comments', 'error', errMsg);
-      return false;
-    }
+      const url = new URL(`https://think-pol.com/api/tp/user/${encodeURIComponent(username)}/comments`);
+      url.searchParams.set('limit', '1000');
+      if (after !== null) url.searchParams.set('after', String(after));
 
-    const items = res.notFound ? [] : parseThinkpolCsv(res.csvText, username);
-    const seenPosts = new Set();
-    const seenComments = new Set();
-    let newPosts = 0;
-    let newComments = 0;
+      const proxyRes = await enqueueProviderRequest(
+        'thinkpol',
+        () => proxyArchiveFetch(url.toString(), runId, signal),
+        signal,
+        runId
+      );
+      if (signal.aborted || runId !== state.runId || proxyRes?.aborted) return false;
 
-    for (const item of items) {
-      recordHydratedItem(item, runId);
-      if (item.kind === 'post') {
-        if (!seenPosts.has(item.fullname)) {
-          seenPosts.add(item.fullname);
-          newPosts += 1;
-        }
-      } else if (!seenComments.has(item.fullname)) {
-        seenComments.add(item.fullname);
-        newComments += 1;
+      if (proxyRes?.tpRemaining) {
+        lastRemaining = String(proxyRes.tpRemaining);
       }
+
+      if (!proxyRes?.ok) {
+        if (proxyRes?.status === 404) {
+          setStreamStatus('thinkpol', 'comments', 'ok', lastRemaining ? `not indexed, ${lastRemaining} left` : 'not indexed');
+          return true;
+        }
+        const detail = proxyRes?.status === 429
+          ? 'daily limit reached'
+          : (proxyRes?.error || 'Failed');
+        setStreamStatus('thinkpol', 'comments', 'error', detail);
+        return false;
+      }
+
+      const items = Array.isArray(proxyRes.json?.items) ? proxyRes.json.items : null;
+      if (!items) {
+        setStreamStatus('thinkpol', 'comments', 'error', 'Malformed payload');
+        return false;
+      }
+      if (items.length === 0) break;
+
+      let newInPage = 0;
+      for (const row of items) {
+        const normalized = normalizeThinkpolComment(row, targetLower);
+        if (!normalized) continue;
+        recordHydratedItem(normalized, runId);
+        if (!seenIds.has(normalized.fullname)) {
+          seenIds.add(normalized.fullname);
+          newInPage += 1;
+        }
+      }
+      bumpStreamCount('thinkpol', 'comments', newInPage);
+      scheduleRender();
+      refreshActiveToast(username);
+
+      const hasMore = proxyRes.json.has_more === true;
+      const nextAfterRaw = proxyRes.json.after;
+      const nextAfter = nextAfterRaw !== null && nextAfterRaw !== undefined ? Number(nextAfterRaw) : NaN;
+      if (!hasMore || !Number.isFinite(nextAfter) || newInPage === 0 || lastRemaining === '0') {
+        break;
+      }
+      if (after !== null && nextAfter >= after) {
+        break;
+      }
+      after = nextAfter;
     }
 
-    bumpStreamCount('thinkpol', 'posts', newPosts);
-    bumpStreamCount('thinkpol', 'comments', newComments);
-
-    const detail = res.notFound
-      ? 'not indexed'
-      : (res.rolledOverCount > 0
-        ? `${res.rolledOverCount} rollover`
-        : (res.usedTokenSuffix ? `...${res.usedTokenSuffix}` : ''));
-    setStreamStatus('thinkpol', 'posts', 'ok', detail);
-    setStreamStatus('thinkpol', 'comments', 'ok', detail);
-    scheduleRender();
-    refreshActiveToast(username);
+    setStreamStatus('thinkpol', 'comments', 'ok', lastRemaining !== '' ? `${lastRemaining} left` : '');
     return true;
   }
 
@@ -1575,309 +1371,13 @@
     if (thinkpolBtn) {
       thinkpolBtn.hidden = !showManual;
       const isActive = Boolean(state.manualRunning['thinkpol']);
+      thinkpolBtn.disabled = isActive;
       thinkpolBtn.classList.toggle('manual-active', isActive);
-    }
-    if (showManual && supportsNativePopover()) {
-      ensureThinkpolPopoverElement();
-    }
-    if (!showManual && state.thinkpolPopoverOpen) {
-      closeThinkpolPopover();
     }
   }
 
   function supportsNativePopover() {
     return typeof HTMLElement !== 'undefined' && 'popover' in HTMLElement.prototype;
-  }
-
-  function closeThinkpolPopover() {
-    const popover = state.thinkpolPopoverEl;
-    if (!popover) return;
-    if (popover.hasAttribute('popover') && typeof popover.hidePopover === 'function') {
-      try {
-        if (popover.matches(':popover-open')) popover.hidePopover();
-      } catch {}
-    } else {
-      popover.hidden = true;
-    }
-    state.thinkpolPopoverOpen = false;
-  }
-
-  function removeThinkpolPopover() {
-    const popover = state.thinkpolPopoverEl;
-    if (popover) {
-      closeThinkpolPopover();
-      popover.remove();
-      state.thinkpolPopoverEl = null;
-    }
-    state.thinkpolPopoverOpen = false;
-    state.thinkpolPoolSummary = null;
-    state.thinkpolStatusMsg = '';
-    state.thinkpolStatusKind = '';
-  }
-
-  function setThinkpolStatus(msg, kind = '') {
-    state.thinkpolStatusMsg = msg;
-    state.thinkpolStatusKind = kind;
-    const popover = state.thinkpolPopoverEl;
-    if (!popover) return;
-    const statusEl = popover.querySelector('.toolkit-rh-thinkpol-status');
-    if (!statusEl) return;
-    statusEl.textContent = msg;
-    statusEl.hidden = !msg;
-    statusEl.className = `toolkit-rh-thinkpol-status${kind ? ` ${kind}` : ''}`;
-  }
-
-  function applyThinkpolPoolResponse(res) {
-    if (!res || typeof res !== 'object') return;
-    state.thinkpolPoolSummary = {
-      configured: Boolean(res.configured),
-      totalCount: Number(res.totalCount || 0),
-      activeCount: Number(res.activeCount || 0),
-      tokens: Array.isArray(res.tokens) ? res.tokens : []
-    };
-    renderThinkpolPopover();
-  }
-
-  async function refreshThinkpolTokenPool() {
-    const res = await sendPoolMessage({ action: 'get_thinkpol_token_status' });
-    if (!state.thinkpolPopoverEl) return;
-    if (!res?.ok) {
-      setThinkpolStatus(res?.error || 'Could not load token pool.', 'err');
-      return;
-    }
-    applyThinkpolPoolResponse(res);
-  }
-
-  function renderThinkpolPopover() {
-    const popover = state.thinkpolPopoverEl;
-    if (!popover) return;
-    const summary = state.thinkpolPoolSummary || { configured: false, totalCount: 0, activeCount: 0, tokens: [] };
-    const readyEl = popover.querySelector('.toolkit-rh-thinkpol-ready');
-    const runBtn = popover.querySelector('.toolkit-rh-thinkpol-run');
-    const quotaBtn = popover.querySelector('.toolkit-rh-thinkpol-quota');
-    const listEl = popover.querySelector('.toolkit-rh-thinkpol-list');
-    const clearBtn = popover.querySelector('.toolkit-rh-thinkpol-clear');
-    const statusEl = popover.querySelector('.toolkit-rh-thinkpol-status');
-
-    if (readyEl) readyEl.textContent = `${summary.activeCount}/${summary.totalCount} ready`;
-    if (runBtn) {
-      const running = Boolean(state.manualRunning['thinkpol']);
-      runBtn.disabled = running || summary.activeCount === 0 || !state.username;
-      runBtn.textContent = running ? 'Running...' : 'Run Thinkpol';
-    }
-    if (quotaBtn) {
-      quotaBtn.disabled = summary.totalCount === 0;
-    }
-    if (clearBtn) {
-      clearBtn.disabled = summary.totalCount === 0;
-    }
-    if (statusEl) {
-      statusEl.textContent = state.thinkpolStatusMsg;
-      statusEl.hidden = !state.thinkpolStatusMsg;
-      statusEl.className = `toolkit-rh-thinkpol-status${state.thinkpolStatusKind ? ` ${state.thinkpolStatusKind}` : ''}`;
-    }
-    if (listEl) {
-      if (!summary.tokens.length) {
-        const empty = document.createElement('div');
-        empty.className = 'toolkit-rh-thinkpol-empty';
-        empty.textContent = 'No Thinkpol tokens configured.';
-        listEl.replaceChildren(empty);
-      } else {
-        const rows = summary.tokens.map((tok) => {
-          const row = document.createElement('div');
-          row.className = 'toolkit-rh-thinkpol-token-row';
-
-          const idLabel = document.createElement('span');
-          idLabel.className = 'toolkit-rh-thinkpol-token-id';
-          idLabel.textContent = `#${tok.index || 1} ...${tok.suffix || ''}`;
-
-          const badge = document.createElement('span');
-          badge.className = `toolkit-rh-thinkpol-token-state ${tok.stateKind || 'ok'}`;
-          badge.textContent = tok.stateLabel || 'Ready';
-
-          const removeBtn = document.createElement('button');
-          removeBtn.type = 'button';
-          removeBtn.className = 'toolkit-rh-thinkpol-token-remove';
-          removeBtn.dataset.tokenId = tok.id || '';
-          removeBtn.setAttribute('aria-label', `Remove token ...${tok.suffix || ''}`);
-          removeBtn.title = 'Remove token';
-          removeBtn.textContent = 'x';
-
-          row.appendChild(idLabel);
-          row.appendChild(badge);
-          row.appendChild(removeBtn);
-          return row;
-        });
-        listEl.replaceChildren(...rows);
-      }
-    }
-  }
-
-  function ensureThinkpolPopoverElement() {
-    if (state.thinkpolPopoverEl && state.thinkpolPopoverEl.isConnected) return state.thinkpolPopoverEl;
-    const existing = document.getElementById(THINKPOL_POPOVER_ID);
-    if (existing) existing.remove();
-
-    const popover = document.createElement('div');
-    popover.id = THINKPOL_POPOVER_ID;
-    popover.setAttribute('aria-label', 'Thinkpol API token pool');
-    if (supportsNativePopover()) {
-      popover.setAttribute('popover', 'auto');
-    } else {
-      popover.hidden = true;
-    }
-
-    const head = document.createElement('div');
-    head.className = 'toolkit-rh-thinkpol-head';
-    const title = document.createElement('span');
-    title.className = 'toolkit-rh-thinkpol-title';
-    title.textContent = 'Thinkpol';
-    const ready = document.createElement('span');
-    ready.className = 'toolkit-rh-thinkpol-ready';
-    ready.textContent = '0/0 ready';
-    head.appendChild(title);
-    head.appendChild(ready);
-    popover.appendChild(head);
-
-    const runRow = document.createElement('div');
-    runRow.className = 'toolkit-rh-thinkpol-run-row';
-    const runBtn = document.createElement('button');
-    runBtn.type = 'button';
-    runBtn.className = 'toolkit-rh-thinkpol-run';
-    runBtn.textContent = 'Run Thinkpol';
-    runBtn.addEventListener('click', () => {
-      closeThinkpolPopover();
-      triggerThinkpol();
-    });
-    const quotaBtn = document.createElement('button');
-    quotaBtn.type = 'button';
-    quotaBtn.className = 'toolkit-rh-thinkpol-quota';
-    quotaBtn.textContent = 'Check quota';
-    quotaBtn.title = 'Check remaining credits via GET /quota';
-    quotaBtn.addEventListener('click', async () => {
-      quotaBtn.disabled = true;
-      setThinkpolStatus('Checking quotas...', '');
-      const res = await sendPoolMessage({ action: 'check_thinkpol_quotas' });
-      quotaBtn.disabled = false;
-      if (!state.thinkpolPopoverEl) return;
-      if (!res?.ok) {
-        setThinkpolStatus(res?.error || 'Quota check failed.', 'err');
-        return;
-      }
-      setThinkpolStatus('Quota check updated.', 'ok');
-      applyThinkpolPoolResponse(res);
-    });
-    runRow.appendChild(runBtn);
-    runRow.appendChild(quotaBtn);
-    popover.appendChild(runRow);
-
-    const addRow = document.createElement('div');
-    addRow.className = 'toolkit-rh-thinkpol-add-row';
-    const input = document.createElement('input');
-    input.type = 'password';
-    input.className = 'toolkit-rh-thinkpol-input';
-    input.placeholder = 'Bearer token(s) (comma/space)';
-    input.autocomplete = 'off';
-    input.spellcheck = false;
-    input.setAttribute('aria-label', 'Thinkpol Bearer tokens');
-
-    const addBtn = document.createElement('button');
-    addBtn.type = 'button';
-    addBtn.className = 'toolkit-rh-thinkpol-add-btn';
-    addBtn.textContent = 'Add';
-
-    const handleAddTokens = async () => {
-      const raw = input.value.trim();
-      if (!raw) {
-        setThinkpolStatus('Enter one or more Thinkpol Bearer tokens.', 'err');
-        return;
-      }
-      addBtn.disabled = true;
-      const res = await sendPoolMessage({ action: 'add_thinkpol_tokens', rawTokens: raw });
-      addBtn.disabled = false;
-      if (!state.thinkpolPopoverEl) return;
-      if (!res?.ok) {
-        setThinkpolStatus(res?.error || 'Failed to add token(s).', 'err');
-        return;
-      }
-      input.value = '';
-      setThinkpolStatus(res.addedCount > 0 ? `Added ${res.addedCount} token(s).` : 'Pool refreshed.', 'ok');
-      applyThinkpolPoolResponse(res);
-    };
-
-    addBtn.addEventListener('click', handleAddTokens);
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        e.stopPropagation();
-        handleAddTokens();
-      }
-    });
-
-    addRow.appendChild(input);
-    addRow.appendChild(addBtn);
-    popover.appendChild(addRow);
-
-    const statusEl = document.createElement('div');
-    statusEl.className = 'toolkit-rh-thinkpol-status';
-    statusEl.hidden = true;
-    popover.appendChild(statusEl);
-
-    const listEl = document.createElement('div');
-    listEl.className = 'toolkit-rh-thinkpol-list';
-    listEl.addEventListener('click', async (e) => {
-      const rmBtn = e.target?.closest?.('.toolkit-rh-thinkpol-token-remove');
-      if (!rmBtn || rmBtn.disabled) return;
-      const tokenId = rmBtn.dataset.tokenId || '';
-      if (!tokenId) return;
-      rmBtn.disabled = true;
-      const res = await sendPoolMessage({ action: 'remove_thinkpol_token', tokenId });
-      rmBtn.disabled = false;
-      if (!state.thinkpolPopoverEl || !res?.ok) return;
-      setThinkpolStatus('', '');
-      applyThinkpolPoolResponse(res);
-    });
-    popover.appendChild(listEl);
-
-    const footer = document.createElement('div');
-    footer.className = 'toolkit-rh-thinkpol-footer';
-    const note = document.createElement('span');
-    note.className = 'toolkit-rh-thinkpol-note';
-    note.textContent = 'LRU multi-token rollover';
-    const clearBtn = document.createElement('button');
-    clearBtn.type = 'button';
-    clearBtn.className = 'toolkit-rh-thinkpol-clear';
-    clearBtn.textContent = 'Clear all';
-    clearBtn.addEventListener('click', async () => {
-      clearBtn.disabled = true;
-      const res = await sendPoolMessage({ action: 'clear_thinkpol_tokens' });
-      clearBtn.disabled = false;
-      if (!state.thinkpolPopoverEl || !res?.ok) return;
-      input.value = '';
-      setThinkpolStatus('Cleared token pool.', 'warn');
-      applyThinkpolPoolResponse(res);
-    });
-    footer.appendChild(note);
-    footer.appendChild(clearBtn);
-    popover.appendChild(footer);
-
-    popover.addEventListener('toggle', (e) => {
-      const isOpen = e.newState === 'open';
-      state.thinkpolPopoverOpen = isOpen;
-      if (isOpen) {
-        if (state.toastDismissTimer) {
-          clearTimeout(state.toastDismissTimer);
-          state.toastDismissTimer = null;
-        }
-        renderThinkpolPopover();
-        refreshThinkpolTokenPool();
-      }
-    });
-
-    (document.body || document.documentElement).appendChild(popover);
-    state.thinkpolPopoverEl = popover;
-    renderThinkpolPopover();
-    return popover;
   }
 
   function ensureToastElement() {
@@ -1917,27 +1417,13 @@
     const thinkpolBtn = document.createElement('button');
     thinkpolBtn.type = 'button';
     thinkpolBtn.className = 'toolkit-rh-toast-btn toolkit-rh-toast-thinkpol';
-    thinkpolBtn.setAttribute('aria-label', 'Thinkpol API tokens');
-    thinkpolBtn.title = 'Thinkpol (token pool)';
+    thinkpolBtn.setAttribute('aria-label', 'Fetch Thinkpol free lookup');
+    thinkpolBtn.title = 'Fetch Thinkpol (free comments lookup)';
     thinkpolBtn.hidden = true;
     thinkpolBtn.appendChild(createToastIconSvg('thinkpol'));
-    if (supportsNativePopover()) {
-      thinkpolBtn.setAttribute('popovertarget', THINKPOL_POPOVER_ID);
-      thinkpolBtn.addEventListener('click', () => {
-        ensureThinkpolPopoverElement();
-      });
-    } else {
-      thinkpolBtn.addEventListener('click', () => {
-        const popover = ensureThinkpolPopoverElement();
-        const nextOpen = Boolean(popover.hidden);
-        popover.hidden = !nextOpen;
-        state.thinkpolPopoverOpen = nextOpen;
-        if (nextOpen) {
-          renderThinkpolPopover();
-          refreshThinkpolTokenPool();
-        }
-      });
-    }
+    thinkpolBtn.addEventListener('click', () => {
+      triggerThinkpol();
+    });
     toast.appendChild(thinkpolBtn);
 
     const btn = document.createElement('button');
@@ -1963,7 +1449,7 @@
     toast.addEventListener('focusout', () => {
       state.toastFocused = false;
       const keepOpen = Boolean(state.rootEl && state.rootEl.isConnected);
-      if (!state.running && !state.thinkpolPopoverOpen && !keepOpen && state.toastEl && state.toastEl.classList.contains('visible')) {
+      if (!state.running && !keepOpen && state.toastEl && state.toastEl.classList.contains('visible')) {
         scheduleToastDismiss(3000);
       }
     });
@@ -1979,7 +1465,7 @@
     state.toastDismissTimer = setTimeout(() => {
       state.toastDismissTimer = null;
       const keepOpen = Boolean(state.rootEl && state.rootEl.isConnected);
-      if (!state.toastFocused && !state.running && !state.thinkpolPopoverOpen && !keepOpen) {
+      if (!state.toastFocused && !state.running && !keepOpen) {
         hideToast();
       }
     }, delayMs);
@@ -1991,7 +1477,6 @@
       state.toastDismissTimer = null;
     }
     state.toastFocused = false;
-    removeThinkpolPopover();
     const toast = state.toastEl;
     if (!toast) return;
     toast.classList.remove('visible');
@@ -2034,7 +1519,7 @@
       clearTimeout(state.toastDismissTimer);
       state.toastDismissTimer = null;
     }
-    if (autoDismissMs > 0 && !state.running && !state.toastFocused && !state.thinkpolPopoverOpen) {
+    if (autoDismissMs > 0 && !state.running && !state.toastFocused) {
       scheduleToastDismiss(autoDismissMs);
     }
   }
@@ -2129,7 +1614,7 @@
 
   function formatStatusSegment(label, status, count, detail, isManual = false) {
     if (status === 'error') return `${label}=error${detail ? ` (${detail})` : ''}`;
-    if (status === 'ok') return `${label}=${count > 0 ? 'ok' : 'empty'} (${count})`;
+    if (status === 'ok') return `${label}=${count > 0 ? 'ok' : 'empty'} (${count}${detail ? `, ${detail}` : ''})`;
     if (status === 'active') return `${label}=active (${count})`;
     return isManual ? `${label}=manual` : `${label}=idle`;
   }
@@ -2152,16 +1637,26 @@
       for (const key of PROVIDER_ORDER) {
         const st = state.sourceStatus[key];
         const isManual = MANUAL_PROVIDERS.has(key);
+        const isCommentsOnly = key === 'thinkpol';
         const pill = document.createElement('span');
         let cls = 'toolkit-rh-source-pill';
         const hasData = st.postCount > 0 || st.commentCount > 0;
-        if (st.posts === 'active' || st.comments === 'active') cls += ' active';
-        else if (st.posts === 'error' && st.comments === 'error') cls += ' error';
-        else if (hasData && (st.posts === 'ok' || st.comments === 'ok')) cls += ' ok';
-        else if (isManual && st.posts === 'idle' && st.comments === 'idle') cls += ' manual';
+        if (isCommentsOnly) {
+          if (st.comments === 'active') cls += ' active';
+          else if (st.comments === 'error') cls += ' error';
+          else if (st.commentCount > 0 && st.comments === 'ok') cls += ' ok';
+          else if (isManual && st.comments === 'idle') cls += ' manual';
+        } else {
+          if (st.posts === 'active' || st.comments === 'active') cls += ' active';
+          else if (st.posts === 'error' && st.comments === 'error') cls += ' error';
+          else if (hasData && (st.posts === 'ok' || st.comments === 'ok')) cls += ' ok';
+          else if (isManual && st.posts === 'idle' && st.comments === 'idle') cls += ' manual';
+        }
         pill.className = cls;
 
-        const pText = formatStatusSegment('P', st.posts, st.postCount, st.postDetail, isManual);
+        const pText = isCommentsOnly
+          ? 'P=n/a'
+          : formatStatusSegment('P', st.posts, st.postCount, st.postDetail, isManual);
         const cText = formatStatusSegment('C', st.comments, st.commentCount, st.commentDetail, isManual);
         pill.textContent = `${PROVIDERS[key].label}: ${pText}, ${cText}`;
         pills.push(pill);
@@ -2590,7 +2085,6 @@
     state.running = true;
     state.activeStreams += 1;
     updateManualTriggerButtons();
-    if (state.thinkpolPopoverOpen) renderThinkpolPopover();
     refreshActiveToast(targetUser);
 
     try {
@@ -2599,7 +2093,6 @@
       if (runId === state.runId) {
         state.manualRunning['thinkpol'] = false;
         state.activeStreams = Math.max(0, state.activeStreams - 1);
-        if (state.thinkpolPopoverOpen) renderThinkpolPopover();
         await finalizeStreamGroup(runId, controller);
       }
     }
@@ -2621,7 +2114,6 @@
     state.sourceStatus = createEmptySourceStatus();
     resetProviderQueues();
     disconnectSpaWatcher();
-    removeThinkpolPopover();
 
     if (state.rootEl) {
       state.rootEl.remove();
