@@ -105,6 +105,9 @@
     },
     "generate_signup_credentials": {
       "description": "Generate signup email/password, autofill, and watch mail"
+    },
+    "reddit_history": {
+      "description": "Reddit history"
     }
   }
 }

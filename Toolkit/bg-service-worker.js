@@ -3875,6 +3875,11 @@ chrome.commands.onCommand.addListener(async (c, commandTab) => {
     return;
   }
 
+  if (c === 'reddit_history') {
+    await handleRedditHistoryCommand(tab);
+    return;
+  }
+
   if (!['run', 'run_yt', 'run_incognito'].includes(c) || !tab?.id) return;
   const { featurePasteGo = true } = await chrome.storage.local.get('featurePasteGo');
   if (!featurePasteGo) return;
@@ -4584,8 +4589,158 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { sendResponse(formatAgentMailError(err)); } catch {}
         });
       return true;
+    case 'reddit_history_fetch':
+      proxyRedditArchiveFetch(msg.url)
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try {
+            sendResponse({
+              ok: false,
+              status: 0,
+              retryAfterMs: 0,
+              cfCacheStatus: '',
+              contentType: '',
+              json: null,
+              error: err?.message || 'Archive fetch failed'
+            });
+          } catch {}
+        });
+      return true;
   }
 });
+
+const REDDIT_MODERN_HOSTS = new Set(['www.reddit.com', 'reddit.com', 'sh.reddit.com']);
+const REDDIT_ARCHIVE_ALLOWLIST = [
+  { origin: 'https://arctic-shift.photon-reddit.com', pathPrefix: '/api/' },
+  { origin: 'https://api.pullpush.io', pathPrefix: '/reddit/search/' }
+];
+
+function parseModernRedditUserUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (!REDDIT_MODERN_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    const match = parsed.pathname.match(/^\/(?:user|u)\/([^/]+)(?:\/|$)/i);
+    if (!match) return null;
+    const username = decodeURIComponent(match[1]).trim();
+    if (!username || !/^[A-Za-z0-9_-]+$/.test(username)) return null;
+    return username;
+  } catch {
+    return null;
+  }
+}
+
+async function handleRedditHistoryCommand(tab) {
+  const username = parseModernRedditUserUrl(tab?.url || '');
+  if (!tab?.id || !username) {
+    if (tab?.id) {
+      await showPillToast(tab.id, 'Not user page', 1500);
+    }
+    return;
+  }
+
+  try {
+    await chrome.tabs.sendMessage(tab.id, { action: 'toggle_reddit_history', username });
+    return;
+  } catch {}
+
+  try {
+    await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ['reddit-history-dump.css'] });
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['reddit-history-dump.js'] });
+    await chrome.tabs.sendMessage(tab.id, { action: 'toggle_reddit_history', username });
+  } catch (err) {
+    console.warn('Failed to inject Reddit history script:', err);
+  }
+}
+
+function parseRetryAfterHeaderMs(headerValue) {
+  if (!headerValue) return 0;
+  const trimmed = String(headerValue).trim();
+  const numericSeconds = Number(trimmed);
+  if (Number.isFinite(numericSeconds) && numericSeconds >= 0) {
+    return Math.round(numericSeconds * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return 0;
+}
+
+function isAllowedRedditArchiveUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    return REDDIT_ARCHIVE_ALLOWLIST.some(
+      (entry) => parsed.origin === entry.origin && parsed.pathname.startsWith(entry.pathPrefix)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function proxyRedditArchiveFetch(rawUrl) {
+  if (!isAllowedRedditArchiveUrl(rawUrl)) {
+    return {
+      ok: false,
+      status: 0,
+      retryAfterMs: 0,
+      cfCacheStatus: '',
+      contentType: '',
+      json: null,
+      error: 'Disallowed archive URL'
+    };
+  }
+
+  const res = await fetch(rawUrl, {
+    method: 'GET',
+    credentials: 'omit',
+    cache: 'no-store',
+    headers: { Accept: 'application/json' }
+  });
+  const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
+  const cfCacheStatus = String(res.headers.get('cf-cache-status') || '').toUpperCase();
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      retryAfterMs,
+      cfCacheStatus,
+      contentType,
+      json: null,
+      error: `HTTP ${res.status}`
+    };
+  }
+
+  if (!contentType.includes('application/json')) {
+    return {
+      ok: false,
+      status: res.status,
+      retryAfterMs,
+      cfCacheStatus,
+      contentType,
+      json: null,
+      error: `Unexpected content-type: ${contentType || 'unknown'}`
+    };
+  }
+
+  const json = await res.json();
+  return {
+    ok: true,
+    status: res.status,
+    retryAfterMs,
+    cfCacheStatus,
+    contentType,
+    json,
+    error: ''
+  };
+}
 
 // Track newly created background tabs awaiting URL commit before immediate discard
 const pendingSleepTabIds = new Set();
