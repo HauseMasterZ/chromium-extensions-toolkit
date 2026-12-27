@@ -429,6 +429,7 @@ const APIFY_ACTOR_NEURALVERGE = 'neuralverge~neuralverge-phone-enrichment';
 const APIFY_ACTOR_WHATSAPP = 'apivault_labs~whatsapp-data-lookup';
 const APIFY_ACTOR_TELEGRAM = 'agentx~telegram-info-scraper';
 const APIFY_ACTOR_WEB_BUSINESS = 'automation-lab~business-reverse-phone-lookup';
+const APIFY_ACTOR_REDDIT = 'harshmaur~reddit-scraper';
 const PHONE_LOOKUP_WAIT_SECONDS = 60;
 const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
 const LOOKUP_STAGE_LABELS = ['Number Lookup', 'NeuralVerge', 'WhatsApp', 'Telegram + Web'];
@@ -4621,6 +4622,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       );
       try { sendResponse({ ok: true }); } catch {}
       return false;
+    case 'reddit_history_apify_fetch':
+      runRedditApifyFetch(msg.username, {
+        requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+        runId: Number.isFinite(Number(msg.runId)) ? Number(msg.runId) : 0,
+        tabId: sender?.tab?.id ?? null
+      })
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          const aborted = err?.name === 'AbortError';
+          try {
+            sendResponse({
+              ok: false,
+              aborted,
+              items: [],
+              usedTokenSuffix: '',
+              rolledOverCount: 0,
+              allFatalAuthOrQuota: false,
+              tokenPool: null,
+              error: aborted ? 'Aborted' : (err?.message || 'Apify Reddit fetch failed')
+            });
+          } catch {}
+        });
+      return true;
   }
 });
 
@@ -4824,6 +4850,147 @@ async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
       contentType: '',
       json: null,
       error: aborted ? 'Aborted' : (err?.message || 'Archive fetch failed')
+    };
+  } finally {
+    if (reqId) {
+      redditHistoryRequests.delete(reqId);
+    }
+  }
+}
+
+async function runRedditApifyFetch(rawUsername, meta = {}) {
+  const username = typeof rawUsername === 'string' ? rawUsername.trim() : '';
+  if (!username || !/^[A-Za-z0-9_-]+$/.test(username)) {
+    return {
+      ok: false,
+      aborted: false,
+      items: [],
+      usedTokenSuffix: '',
+      rolledOverCount: 0,
+      allFatalAuthOrQuota: false,
+      tokenPool: null,
+      error: 'Invalid username'
+    };
+  }
+
+  const pool = await loadTokenPool();
+  const candidates = sortByLru(getBaseEligibleEntries(pool.entries));
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      aborted: false,
+      items: [],
+      usedTokenSuffix: '',
+      rolledOverCount: 0,
+      allFatalAuthOrQuota: true,
+      tokenPool: buildSanitizedPoolSummary(pool.entries),
+      error: pool.entries.length > 0 ? 'All Apify tokens invalid or quota-exhausted' : 'No Apify tokens configured'
+    };
+  }
+
+  const controller = new AbortController();
+  const reqId = meta.requestId || '';
+  if (reqId) {
+    redditHistoryRequests.set(reqId, {
+      controller,
+      tabId: meta.tabId ?? null,
+      runId: Number.isFinite(Number(meta.runId)) ? Number(meta.runId) : 0
+    });
+  }
+
+  const inputPayload = {
+    startUrls: [{ url: `https://www.reddit.com/user/${username}` }],
+    maxPostsCount: 1000,
+    maxCommentsCount: 1000,
+    includeNSFW: true
+  };
+
+  let rolledOverCount = 0;
+  let lastError = 'No valid Apify tokens remain';
+
+  try {
+    for (const entry of candidates) {
+      if (controller.signal.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          items: [],
+          usedTokenSuffix: '',
+          rolledOverCount,
+          allFatalAuthOrQuota: false,
+          tokenPool: null,
+          error: 'Aborted'
+        };
+      }
+
+      await patchTokenStateById(entry.id, { lastUsedAt: Date.now() });
+      const run = await runApifyActorSync(APIFY_ACTOR_REDDIT, inputPayload, entry.token, controller.signal);
+
+      if (run.ok) {
+        const refreshed = await loadTokenPool();
+        return {
+          ok: true,
+          aborted: false,
+          items: Array.isArray(run.items) ? run.items : [],
+          usedTokenSuffix: entry.suffix,
+          rolledOverCount,
+          allFatalAuthOrQuota: false,
+          tokenPool: buildSanitizedPoolSummary(refreshed.entries),
+          error: ''
+        };
+      }
+
+      lastError = run.error || 'Apify actor run failed';
+      if (run.fatalAuthOrQuota) {
+        if (run.httpStatus === 401) {
+          await patchTokenStateById(entry.id, { invalid: true });
+        } else {
+          await patchTokenStateById(entry.id, { accountQuotaMonth: getUtcMonthKey() });
+        }
+        rolledOverCount += 1;
+        continue;
+      }
+
+      if (run.isActorLimit) {
+        rolledOverCount += 1;
+        continue;
+      }
+
+      const refreshed = await loadTokenPool();
+      return {
+        ok: false,
+        aborted: false,
+        items: [],
+        usedTokenSuffix: entry.suffix,
+        rolledOverCount,
+        allFatalAuthOrQuota: false,
+        tokenPool: buildSanitizedPoolSummary(refreshed.entries),
+        error: lastError
+      };
+    }
+
+    const refreshed = await loadTokenPool();
+    return {
+      ok: false,
+      aborted: false,
+      items: [],
+      usedTokenSuffix: '',
+      rolledOverCount,
+      allFatalAuthOrQuota: true,
+      tokenPool: buildSanitizedPoolSummary(refreshed.entries),
+      error: lastError
+    };
+  } catch (err) {
+    const aborted = err?.name === 'AbortError' || controller.signal.aborted;
+    return {
+      ok: false,
+      aborted,
+      items: [],
+      usedTokenSuffix: '',
+      rolledOverCount,
+      allFatalAuthOrQuota: false,
+      tokenPool: null,
+      error: aborted ? 'Aborted' : (err?.message || 'Apify Reddit fetch failed')
     };
   } finally {
     if (reqId) {
