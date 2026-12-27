@@ -1,12 +1,12 @@
 /* reddit-history-dump.js */
-/* Ephemeral modern Reddit user history dumper (hybrid: Reddit live + Arctic Shift + PullPush) */
+/* Ephemeral modern Reddit user history dumper (async hybrid: Reddit live + Arctic Shift + PullPush) */
 
 (() => {
   if (window.__TOOLKIT_REDDIT_HISTORY_LOADED__) return;
   window.__TOOLKIT_REDDIT_HISTORY_LOADED__ = true;
 
   const MODERN_REDDIT_HOSTS = new Set(['www.reddit.com', 'reddit.com', 'sh.reddit.com']);
-  const MAX_RETRIES = 2; // User-specified retry count before switching provider
+  const MAX_RETRIES = 2; // User-specified retry count before failing a stream
   const ARCHIVE_PAGE_SIZE = 100; // Documented max size/limit for Arctic Shift & PullPush
   const RENDER_BATCH_SIZE = 20;
 
@@ -19,36 +19,58 @@
 
   const PROVIDER_ORDER = ['reddit-live', 'arctic-shift', 'pullpush'];
   const PLACEHOLDER_TEXTS = new Set(['[deleted]', '[removed]', 'removed by reddit', 'deleted by user']);
+  const SVG_NS = 'http://www.w3.org/2000/svg';
 
   const state = {
     username: '',
     runId: 0,
+    reqSeq: 0,
     running: false,
     abortController: null,
+    abortSignalCleanup: null,
     activeFilter: 'all', // 'all' | 'posts' | 'comments'
     itemsById: new Map(), // key: 't3_<id>' | 't1_<id>'
+    rawRecords: null, // populated during active hydration, nulled after unification
     lastRequestAt: {
       'reddit-live': 0,
       'arctic-shift': 0,
       'pullpush': 0
     },
-    sourceStatus: {
-      'reddit-live': { posts: 'idle', comments: 'idle', detail: '' },
-      'arctic-shift': { posts: 'idle', comments: 'idle', detail: '' },
-      'pullpush': { posts: 'idle', comments: 'idle', detail: '' }
+    providerQueues: {
+      'reddit-live': Promise.resolve(),
+      'arctic-shift': Promise.resolve(),
+      'pullpush': Promise.resolve()
     },
-    renderedCount: 0,
+    sourceStatus: createEmptySourceStatus(),
     displayLimit: 100,
-    dirtyRender: false,
-    renderScheduled: false,
+    pendingRenderRafId: null,
+    batchRenderRafId: null,
     renderVersion: 0,
     toastDismissTimer: null,
     toastFocused: false,
     lastKnownPath: location.pathname,
     observer: null,
+    popstateHandler: null,
+    pagehideHandler: null,
     rootEl: null,
     toastEl: null
   };
+
+  function createEmptySourceStatus() {
+    return {
+      'reddit-live': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
+      'arctic-shift': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
+      'pullpush': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' }
+    };
+  }
+
+  function resetProviderQueues() {
+    state.providerQueues = {
+      'reddit-live': Promise.resolve(),
+      'arctic-shift': Promise.resolve(),
+      'pullpush': Promise.resolve()
+    };
+  }
 
   function parseModernUserRoute(pathname = location.pathname, hostname = location.hostname) {
     if (!MODERN_REDDIT_HOSTS.has(String(hostname).toLowerCase())) return null;
@@ -95,6 +117,23 @@
   function isPlaceholderText(text) {
     const trimmed = String(text || '').trim().toLowerCase();
     return !trimmed || PLACEHOLDER_TEXTS.has(trimmed);
+  }
+
+  function parseEditedUtc(rawEdited) {
+    if (typeof rawEdited === 'number' && Number.isFinite(rawEdited) && rawEdited > 0) {
+      return rawEdited;
+    }
+    if (typeof rawEdited === 'string' && rawEdited.trim() && rawEdited.trim().toLowerCase() !== 'false') {
+      const num = Number(rawEdited);
+      if (Number.isFinite(num) && num > 0) return num;
+    }
+    return 0;
+  }
+
+  function getEffectiveTimestamp(record) {
+    const created = Number.isFinite(record?.createdUtc) ? record.createdUtc : 0;
+    const edited = Number.isFinite(record?.editedUtc) ? record.editedUtc : 0;
+    return Math.max(created, edited);
   }
 
   function formatRelativeTime(createdUtc) {
@@ -145,25 +184,80 @@
     });
   }
 
-  async function waitForProviderPace(providerKey, signal) {
-    const provider = PROVIDERS[providerKey];
-    if (!provider) return;
-    const now = Date.now();
-    const elapsed = now - (state.lastRequestAt[providerKey] || 0);
-    const waitMs = provider.minIntervalMs - elapsed;
-    if (waitMs > 0) {
-      await abortableSleep(waitMs, signal);
-    }
-    state.lastRequestAt[providerKey] = Date.now();
+  function enqueueProviderRequest(providerKey, task, signal, runId) {
+    const prev = state.providerQueues[providerKey] || Promise.resolve();
+    const next = prev.catch(() => {}).then(async () => {
+      if (signal.aborted || runId !== state.runId) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const provider = PROVIDERS[providerKey];
+      if (provider) {
+        const elapsed = Date.now() - (state.lastRequestAt[providerKey] || 0);
+        const waitMs = provider.minIntervalMs - elapsed;
+        if (waitMs > 0) {
+          await abortableSleep(waitMs, signal);
+        }
+        if (signal.aborted || runId !== state.runId) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        state.lastRequestAt[providerKey] = Date.now();
+      }
+      return task();
+    });
+    state.providerQueues[providerKey] = next.catch(() => {});
+    return next;
   }
 
-  function proxyArchiveFetch(url) {
+  function sendAbortToBackground(runId) {
+    try {
+      chrome.runtime.sendMessage({ action: 'reddit_history_abort', runId }, () => {
+        if (chrome.runtime.lastError) return;
+      });
+    } catch {}
+  }
+
+  function proxyArchiveFetch(url, runId, signal) {
+    if (signal?.aborted || runId !== state.runId) {
+      return Promise.resolve({
+        ok: false,
+        aborted: true,
+        status: 0,
+        retryAfterMs: 0,
+        cfCacheStatus: '',
+        contentType: '',
+        json: null,
+        error: 'Aborted'
+      });
+    }
+    const requestId = `${runId}-${++state.reqSeq}`;
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(payload);
+      };
+      const onAbort = () => {
+        finish({
+          ok: false,
+          aborted: true,
+          status: 0,
+          retryAfterMs: 0,
+          cfCacheStatus: '',
+          contentType: '',
+          json: null,
+          error: 'Aborted'
+        });
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
       try {
-        chrome.runtime.sendMessage({ action: 'reddit_history_fetch', url }, (response) => {
+        chrome.runtime.sendMessage({ action: 'reddit_history_fetch', url, requestId, runId }, (response) => {
           if (chrome.runtime.lastError) {
-            resolve({
+            finish({
               ok: false,
+              aborted: Boolean(signal?.aborted),
               status: 0,
               retryAfterMs: 0,
               cfCacheStatus: '',
@@ -173,8 +267,9 @@
             });
             return;
           }
-          resolve(response || {
+          finish(response || {
             ok: false,
+            aborted: false,
             status: 0,
             retryAfterMs: 0,
             cfCacheStatus: '',
@@ -184,8 +279,9 @@
           });
         });
       } catch (err) {
-        resolve({
+        finish({
           ok: false,
+          aborted: false,
           status: 0,
           retryAfterMs: 0,
           cfCacheStatus: '',
@@ -219,31 +315,48 @@
   }
 
   async function sameOriginFetch(url, accept, signal) {
-    const res = await fetch(url, {
-      method: 'GET',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      headers: { Accept: accept },
-      signal
-    });
-    const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
-    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
-    const text = await res.text();
-    if (!res.ok) {
-      return { ok: false, status: res.status, retryAfterMs, contentType, text, error: `HTTP ${res.status}` };
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { Accept: accept },
+        signal
+      });
+      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      const text = await res.text();
+      if (!res.ok) {
+        return { ok: false, aborted: false, status: res.status, retryAfterMs, contentType, text, error: `HTTP ${res.status}` };
+      }
+      if (isChallengeHtml(text)) {
+        return { ok: false, aborted: false, status: res.status, retryAfterMs, contentType, text: '', error: 'Challenge page' };
+      }
+      return { ok: true, aborted: false, status: res.status, retryAfterMs, contentType, text, error: '' };
+    } catch (err) {
+      const aborted = err?.name === 'AbortError' || Boolean(signal?.aborted);
+      return {
+        ok: false,
+        aborted,
+        status: 0,
+        retryAfterMs: 0,
+        contentType: '',
+        text: '',
+        error: aborted ? 'Aborted' : (err?.message || 'Network error')
+      };
     }
-    if (isChallengeHtml(text)) {
-      return { ok: false, status: res.status, retryAfterMs, contentType, text: '', error: 'Challenge page' };
-    }
-    return { ok: true, status: res.status, retryAfterMs, contentType, text, error: '' };
   }
 
-  async function fetchWithRetry(providerKey, executor, signal, onRetry) {
+  async function fetchWithRetry(providerKey, executor, signal, runId, onRetry) {
     let lastError = 'Request failed';
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      await waitForProviderPace(providerKey, signal);
-      const result = await executor();
+      if (signal.aborted || runId !== state.runId) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const result = await enqueueProviderRequest(providerKey, executor, signal, runId);
+      if (signal.aborted || runId !== state.runId || result?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       if (result.ok) return result;
       lastError = result.error || `HTTP ${result.status || 0}`;
       if (attempt < MAX_RETRIES) {
@@ -254,50 +367,106 @@
         await abortableSleep(waitMs, signal);
       }
     }
-    return { ok: false, error: lastError };
+    return { ok: false, aborted: false, error: lastError };
   }
 
-  function mergeRecord(raw) {
-    if (!raw || !raw.fullname) return false;
+  function mergeTwoRecords(existing, incoming) {
+    const existingTs = getEffectiveTimestamp(existing);
+    const incomingTs = getEffectiveTimestamp(incoming);
+    const incomingIsNewer =
+      incomingTs > existingTs ||
+      (incomingTs === existingTs && incoming.source === 'reddit-live' && existing.source !== 'reddit-live');
+
+    const winner = incomingIsNewer ? incoming : existing;
+    const loser = incomingIsNewer ? existing : incoming;
+
+    const mergedSources = new Set(existing.sources || [existing.source]);
+    if (incoming.sources) {
+      for (const s of incoming.sources) mergedSources.add(s);
+    } else if (incoming.source) {
+      mergedSources.add(incoming.source);
+    }
+
+    const title = !isPlaceholderText(winner.title)
+      ? winner.title
+      : (!isPlaceholderText(loser.title) ? loser.title : (winner.title || loser.title));
+
+    const winnerHasRealBody = !isPlaceholderText(winner.body);
+    const loserHasRealBody = !isPlaceholderText(loser.body);
+    const body = winnerHasRealBody
+      ? winner.body
+      : (loserHasRealBody ? loser.body : (winner.body || loser.body));
+    const deleted = winnerHasRealBody || loserHasRealBody ? false : Boolean(winner.deleted && loser.deleted);
+
+    const score = Number.isFinite(winner.score) ? winner.score : (Number.isFinite(loser.score) ? loser.score : null);
+    const numComments = Number.isFinite(winner.numComments)
+      ? winner.numComments
+      : (Number.isFinite(loser.numComments) ? loser.numComments : null);
+
+    return {
+      kind: winner.kind || loser.kind,
+      id: winner.id || loser.id,
+      fullname: winner.fullname || loser.fullname,
+      author: winner.author || loser.author,
+      subreddit: winner.subreddit || loser.subreddit,
+      title,
+      body,
+      linkTitle: winner.linkTitle || loser.linkTitle,
+      externalUrl: winner.externalUrl || loser.externalUrl,
+      permalink: winner.permalink || loser.permalink,
+      score,
+      numComments,
+      createdUtc: Math.max(winner.createdUtc || 0, loser.createdUtc || 0),
+      editedUtc: Math.max(winner.editedUtc || 0, loser.editedUtc || 0),
+      deleted,
+      source: winner.source || loser.source,
+      sources: mergedSources
+    };
+  }
+
+  function recordHydratedItem(raw, runId) {
+    if (!raw || !raw.fullname || runId !== state.runId) return false;
+    if (Array.isArray(state.rawRecords)) {
+      state.rawRecords.push(raw);
+    }
     const existing = state.itemsById.get(raw.fullname);
     if (!existing) {
       state.itemsById.set(raw.fullname, {
         ...raw,
         sources: new Set([raw.source])
       });
-      state.dirtyRender = true;
       return true;
     }
-
-    existing.sources.add(raw.source);
-    if ((!Number.isFinite(existing.createdUtc) || existing.createdUtc <= 0) && Number.isFinite(raw.createdUtc) && raw.createdUtc > 0) {
-      existing.createdUtc = raw.createdUtc;
-    }
-    if (isPlaceholderText(existing.title) && !isPlaceholderText(raw.title)) {
-      existing.title = raw.title;
-    }
-    if (isPlaceholderText(existing.body) && !isPlaceholderText(raw.body)) {
-      existing.body = raw.body;
-      existing.deleted = Boolean(raw.deleted);
-    } else if (existing.deleted && !raw.deleted && !isPlaceholderText(raw.body)) {
-      existing.deleted = false;
-    }
-    if (!existing.subreddit && raw.subreddit) existing.subreddit = raw.subreddit;
-    if (!existing.permalink && raw.permalink) existing.permalink = raw.permalink;
-    if (!existing.externalUrl && raw.externalUrl) existing.externalUrl = raw.externalUrl;
-    if (!existing.linkTitle && raw.linkTitle) existing.linkTitle = raw.linkTitle;
-    if ((existing.score === null || existing.score === undefined) && Number.isFinite(raw.score)) {
-      existing.score = raw.score;
-    } else if (raw.source === 'reddit-live' && Number.isFinite(raw.score)) {
-      existing.score = raw.score;
-    }
-    if ((existing.numComments === null || existing.numComments === undefined) && Number.isFinite(raw.numComments)) {
-      existing.numComments = raw.numComments;
-    } else if (raw.source === 'reddit-live' && Number.isFinite(raw.numComments)) {
-      existing.numComments = raw.numComments;
-    }
-    state.dirtyRender = true;
+    state.itemsById.set(raw.fullname, mergeTwoRecords(existing, raw));
     return false;
+  }
+
+  function unifyHydratedRecords(records) {
+    const unified = new Map();
+    if (!Array.isArray(records)) return unified;
+    // Sort oldest -> newest by latest available timestamp so newest record wins ties cleanly
+    const ordered = records.slice().sort((a, b) => {
+      const diff = getEffectiveTimestamp(a) - getEffectiveTimestamp(b);
+      if (diff !== 0) return diff;
+      const createdDiff = (a.createdUtc || 0) - (b.createdUtc || 0);
+      if (createdDiff !== 0) return createdDiff;
+      if (a.source === 'reddit-live' && b.source !== 'reddit-live') return 1;
+      if (b.source === 'reddit-live' && a.source !== 'reddit-live') return -1;
+      return 0;
+    });
+    for (const rec of ordered) {
+      if (!rec || !rec.fullname) continue;
+      const prev = unified.get(rec.fullname);
+      if (!prev) {
+        unified.set(rec.fullname, {
+          ...rec,
+          sources: new Set([rec.source])
+        });
+      } else {
+        unified.set(rec.fullname, mergeTwoRecords(prev, rec));
+      }
+    }
+    return unified;
   }
 
   function normalizeArchivePost(item, source) {
@@ -311,7 +480,7 @@
       : `https://www.reddit.com/comments/${id}/`;
     const urlField = typeof item?.url === 'string' ? sanitizeHttpUrl(item.url) : '';
     const externalUrl = urlField && !urlField.includes(`/comments/${id}`) ? urlField : '';
-    const deleted = isPlaceholderText(selftext) && Boolean(selftext)
+    const deleted = (isPlaceholderText(selftext) && Boolean(selftext))
       || Boolean(item?.removed_by_category)
       || isPlaceholderText(title);
     const createdUtc = Number(item?.created_utc || 0);
@@ -329,6 +498,7 @@
       score: Number.isFinite(Number(item?.score)) ? Number(item.score) : null,
       numComments: Number.isFinite(Number(item?.num_comments)) ? Number(item.num_comments) : null,
       createdUtc: Number.isFinite(createdUtc) ? createdUtc : 0,
+      editedUtc: parseEditedUtc(item?.edited),
       deleted,
       source
     };
@@ -343,7 +513,7 @@
     const permalink = permalinkRaw
       ? sanitizeHttpUrl(permalinkRaw.startsWith('/') ? `https://www.reddit.com${permalinkRaw}` : permalinkRaw)
       : (linkId ? `https://www.reddit.com/comments/${linkId}/_/${id}/` : '');
-    const deleted = isPlaceholderText(body) || Boolean(item?.collapsed_reason_code === 'DELETED');
+    const deleted = isPlaceholderText(body) || item?.collapsed_reason_code === 'DELETED';
     const createdUtc = Number(item?.created_utc || 0);
     return {
       kind: 'comment',
@@ -359,6 +529,7 @@
       score: Number.isFinite(Number(item?.score)) ? Number(item.score) : null,
       numComments: null,
       createdUtc: Number.isFinite(createdUtc) ? createdUtc : 0,
+      editedUtc: parseEditedUtc(item?.edited),
       deleted,
       source
     };
@@ -408,6 +579,7 @@
         score: scoreAttr !== null && scoreAttr !== '' && Number.isFinite(Number(scoreAttr)) ? Number(scoreAttr) : null,
         numComments: commentAttr !== null && commentAttr !== '' && Number.isFinite(Number(commentAttr)) ? Number(commentAttr) : null,
         createdUtc,
+        editedUtc: 0,
         deleted: false,
         source: 'reddit-live'
       });
@@ -466,6 +638,7 @@
         score: null,
         numComments: null,
         createdUtc,
+        editedUtc: 0,
         deleted: isPlaceholderText(body),
         source: 'reddit-live'
       });
@@ -476,23 +649,50 @@
     return { items, nextUrl };
   }
 
+  function setStreamStatus(providerKey, statusKey, statusValue, detail = '') {
+    const entry = state.sourceStatus[providerKey];
+    if (!entry) return;
+    entry[statusKey] = statusValue;
+    const detailKey = statusKey === 'posts' ? 'postDetail' : 'commentDetail';
+    entry[detailKey] = detail;
+    updateHeaderAndSources();
+  }
+
+  function bumpStreamCount(providerKey, statusKey, delta) {
+    const entry = state.sourceStatus[providerKey];
+    if (!entry || delta <= 0) return;
+    const countKey = statusKey === 'posts' ? 'postCount' : 'commentCount';
+    entry[countKey] += delta;
+  }
+
+  function refreshActiveToast(username) {
+    if (!state.running) return;
+    const activeLabels = [];
+    for (const key of PROVIDER_ORDER) {
+      const st = state.sourceStatus[key];
+      if (st.posts === 'active' || st.comments === 'active') {
+        activeLabels.push(PROVIDERS[key].label);
+      }
+    }
+    const label = activeLabels.length > 0 ? activeLabels.join(' + ') : 'starting';
+    updateToast(`Reddit history: u/${username} | ${label} | ${countsLabel()}`, 'active');
+  }
+
   async function runRedditLiveProvider(kind, username, signal, runId) {
     const targetLower = username.toLowerCase();
     const statusKey = kind === 'post' ? 'posts' : 'comments';
-    state.sourceStatus['reddit-live'][statusKey] = 'active';
-    updateHeaderAndSources();
+    setStreamStatus('reddit-live', statusKey, 'active', '');
+    refreshActiveToast(username);
 
     let page = 0;
 
     if (kind === 'post') {
-      // First try structured JSON search (works when user session permits)
       let after = '';
       let useHtmlFallback = false;
 
       while (true) {
         if (signal.aborted || runId !== state.runId) return false;
         page += 1;
-        updateToast(`Reddit history: u/${username} | Live posts (p.${page}) | ${countsLabel()}`, 'active');
 
         const url = new URL('/search.json', location.origin);
         url.searchParams.set('q', `author:${username}`);
@@ -505,19 +705,16 @@
           'reddit-live',
           () => sameOriginFetch(url.toString(), 'application/json', signal),
           signal,
-          (attempt, err, waitMs) => {
-            updateToast(`Live posts retry ${attempt}/${MAX_RETRIES} (${err}, wait ${(waitMs / 1000).toFixed(1)}s)`, 'warn');
-          }
+          runId
         );
+        if (signal.aborted || runId !== state.runId) return false;
 
         if (!res.ok) {
           if (page === 1) {
             useHtmlFallback = true;
             break;
           }
-          state.sourceStatus['reddit-live'][statusKey] = 'error';
-          state.sourceStatus['reddit-live'].detail = res.error;
-          updateHeaderAndSources();
+          setStreamStatus('reddit-live', statusKey, 'error', res.error);
           return false;
         }
 
@@ -529,26 +726,28 @@
             useHtmlFallback = true;
             break;
           }
-          state.sourceStatus['reddit-live'][statusKey] = 'error';
-          state.sourceStatus['reddit-live'].detail = 'Non-JSON response';
-          updateHeaderAndSources();
+          setStreamStatus('reddit-live', statusKey, 'error', 'Non-JSON');
           return false;
         }
 
         const children = Array.isArray(payload?.data?.children) ? payload.data.children : [];
-        let newCount = 0;
+        let matched = 0;
         for (const child of children) {
           if (child?.kind !== 't3' || !child.data) continue;
           if (String(child.data.author || '').toLowerCase() !== targetLower) continue;
           const normalized = normalizeArchivePost(child.data, 'reddit-live');
-          if (normalized && mergeRecord(normalized)) newCount += 1;
+          if (normalized) {
+            recordHydratedItem(normalized, runId);
+            matched += 1;
+          }
         }
+        bumpStreamCount('reddit-live', statusKey, matched);
         scheduleRender();
+        refreshActiveToast(username);
 
         const nextAfter = typeof payload?.data?.after === 'string' ? payload.data.after : '';
-        if (!nextAfter || nextAfter === after || children.length === 0 || (newCount === 0 && !nextAfter)) {
-          state.sourceStatus['reddit-live'][statusKey] = 'ok';
-          updateHeaderAndSources();
+        if (!nextAfter || nextAfter === after || children.length === 0) {
+          setStreamStatus('reddit-live', statusKey, 'ok', '');
           return true;
         }
         after = nextAfter;
@@ -557,35 +756,28 @@
       if (!useHtmlFallback) return true;
     }
 
-    // Shreddit HTML partial search (used for comments and post fallback)
     const searchType = kind === 'post' ? 'posts' : 'comments';
-    let nextUrl = new URL('/svc/shreddit/search/', location.origin);
-    nextUrl.searchParams.set('q', `author:${username}`);
-    nextUrl.searchParams.set('type', searchType);
-    nextUrl.searchParams.set('sort', 'new');
-    let currentUrl = nextUrl.toString();
+    const nextUrlObj = new URL('/svc/shreddit/search/', location.origin);
+    nextUrlObj.searchParams.set('q', `author:${username}`);
+    nextUrlObj.searchParams.set('type', searchType);
+    nextUrlObj.searchParams.set('sort', 'new');
+    let currentUrl = nextUrlObj.toString();
     const visitedUrls = new Set();
-    page = 0;
 
     while (currentUrl && !visitedUrls.has(currentUrl)) {
       if (signal.aborted || runId !== state.runId) return false;
       visitedUrls.add(currentUrl);
-      page += 1;
-      updateToast(`Reddit history: u/${username} | Live ${searchType} (p.${page}) | ${countsLabel()}`, 'active');
 
       const res = await fetchWithRetry(
         'reddit-live',
         () => sameOriginFetch(currentUrl, 'text/html,application/xhtml+xml', signal),
         signal,
-        (attempt, err, waitMs) => {
-          updateToast(`Live ${searchType} retry ${attempt}/${MAX_RETRIES} (${err}, wait ${(waitMs / 1000).toFixed(1)}s)`, 'warn');
-        }
+        runId
       );
+      if (signal.aborted || runId !== state.runId) return false;
 
       if (!res.ok) {
-        state.sourceStatus['reddit-live'][statusKey] = 'error';
-        state.sourceStatus['reddit-live'].detail = res.error;
-        updateHeaderAndSources();
+        setStreamStatus('reddit-live', statusKey, 'error', res.error);
         return false;
       }
 
@@ -594,9 +786,11 @@
         : parseShredditCommentsHtml(res.text, targetLower);
 
       for (const item of parsed.items) {
-        mergeRecord(item);
+        recordHydratedItem(item, runId);
       }
+      bumpStreamCount('reddit-live', statusKey, parsed.items.length);
       scheduleRender();
+      refreshActiveToast(username);
 
       if (!parsed.nextUrl || !parsed.nextUrl.startsWith(location.origin)) {
         break;
@@ -604,8 +798,7 @@
       currentUrl = parsed.nextUrl;
     }
 
-    state.sourceStatus['reddit-live'][statusKey] = 'ok';
-    updateHeaderAndSources();
+    setStreamStatus('reddit-live', statusKey, 'ok', '');
     return true;
   }
 
@@ -615,17 +808,14 @@
       ? 'https://arctic-shift.photon-reddit.com/api/posts/search'
       : 'https://arctic-shift.photon-reddit.com/api/comments/search';
 
-    state.sourceStatus['arctic-shift'][statusKey] = 'active';
-    updateHeaderAndSources();
+    setStreamStatus('arctic-shift', statusKey, 'active', '');
+    refreshActiveToast(username);
 
     let before = null;
     const seenIds = new Set();
-    let page = 0;
 
     while (true) {
       if (signal.aborted || runId !== state.runId) return false;
-      page += 1;
-      updateToast(`Reddit history: u/${username} | Arctic Shift ${statusKey} (p.${page}) | ${countsLabel()}`, 'active');
 
       const url = new URL(endpoint);
       url.searchParams.set('author', username);
@@ -636,26 +826,23 @@
       const res = await fetchWithRetry(
         'arctic-shift',
         async () => {
-          const proxyRes = await proxyArchiveFetch(url.toString());
-          if (!proxyRes.ok) return proxyRes;
+          const proxyRes = await proxyArchiveFetch(url.toString(), runId, signal);
+          if (!proxyRes.ok || proxyRes.aborted) return proxyRes;
           if (proxyRes.cfCacheStatus === 'STALE') {
-            return { ok: false, status: proxyRes.status, retryAfterMs: 0, error: 'CF STALE cache' };
+            return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, error: 'CF STALE cache' };
           }
           if (!Array.isArray(proxyRes.json?.data)) {
-            return { ok: false, status: proxyRes.status, retryAfterMs: 0, error: 'Malformed archive payload' };
+            return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, error: 'Malformed payload' };
           }
           return proxyRes;
         },
         signal,
-        (attempt, err, waitMs) => {
-          updateToast(`Arctic Shift retry ${attempt}/${MAX_RETRIES} (${err}, wait ${(waitMs / 1000).toFixed(1)}s)`, 'warn');
-        }
+        runId
       );
+      if (signal.aborted || runId !== state.runId) return false;
 
       if (!res.ok) {
-        state.sourceStatus['arctic-shift'][statusKey] = 'error';
-        state.sourceStatus['arctic-shift'].detail = res.error;
-        updateHeaderAndSources();
+        setStreamStatus('arctic-shift', statusKey, 'error', res.error);
         return false;
       }
 
@@ -672,21 +859,22 @@
         if (!seenIds.has(normalized.fullname)) {
           seenIds.add(normalized.fullname);
           newInPage += 1;
-          mergeRecord(normalized);
+          recordHydratedItem(normalized, runId);
         }
         if (normalized.createdUtc > 0 && normalized.createdUtc < oldestUtc) {
           oldestUtc = normalized.createdUtc;
         }
       }
+      bumpStreamCount('arctic-shift', statusKey, newInPage);
       scheduleRender();
+      refreshActiveToast(username);
 
       if (newInPage === 0 || !Number.isFinite(oldestUtc)) break;
       if (before !== null && oldestUtc >= before) break;
       before = oldestUtc;
     }
 
-    state.sourceStatus['arctic-shift'][statusKey] = 'ok';
-    updateHeaderAndSources();
+    setStreamStatus('arctic-shift', statusKey, 'ok', '');
     return true;
   }
 
@@ -696,19 +884,16 @@
       ? 'https://api.pullpush.io/reddit/search/submission/'
       : 'https://api.pullpush.io/reddit/search/comment/';
 
-    state.sourceStatus['pullpush'][statusKey] = 'active';
-    updateHeaderAndSources();
+    setStreamStatus('pullpush', statusKey, 'active', '');
+    refreshActiveToast(username);
 
     // Tie-safe pagination per official pullpush.io docs (inclusive bounds + exclude_ids)
     let boundaryUtc = null;
     let boundaryExcludeIds = new Set();
     const seenIds = new Set();
-    let page = 0;
 
     while (true) {
       if (signal.aborted || runId !== state.runId) return false;
-      page += 1;
-      updateToast(`Reddit history: u/${username} | PullPush ${statusKey} (p.${page}) | ${countsLabel()}`, 'active');
 
       const url = new URL(endpoint);
       url.searchParams.set('author', username);
@@ -725,23 +910,20 @@
       const res = await fetchWithRetry(
         'pullpush',
         async () => {
-          const proxyRes = await proxyArchiveFetch(url.toString());
-          if (!proxyRes.ok) return proxyRes;
+          const proxyRes = await proxyArchiveFetch(url.toString(), runId, signal);
+          if (!proxyRes.ok || proxyRes.aborted) return proxyRes;
           if (!Array.isArray(proxyRes.json?.data)) {
-            return { ok: false, status: proxyRes.status, retryAfterMs: 0, error: 'Malformed PullPush payload' };
+            return { ok: false, aborted: false, status: proxyRes.status, retryAfterMs: 0, error: 'Malformed payload' };
           }
           return proxyRes;
         },
         signal,
-        (attempt, err, waitMs) => {
-          updateToast(`PullPush retry ${attempt}/${MAX_RETRIES} (${err}, wait ${(waitMs / 1000).toFixed(1)}s)`, 'warn');
-        }
+        runId
       );
+      if (signal.aborted || runId !== state.runId) return false;
 
       if (!res.ok) {
-        state.sourceStatus['pullpush'][statusKey] = 'error';
-        state.sourceStatus['pullpush'].detail = res.error;
-        updateHeaderAndSources();
+        setStreamStatus('pullpush', statusKey, 'error', res.error);
         return false;
       }
 
@@ -759,7 +941,7 @@
         if (!seenIds.has(normalized.fullname)) {
           seenIds.add(normalized.fullname);
           newInPage += 1;
-          mergeRecord(normalized);
+          recordHydratedItem(normalized, runId);
         }
 
         if (normalized.createdUtc > 0) {
@@ -771,14 +953,15 @@
           }
         }
       }
+      bumpStreamCount('pullpush', statusKey, newInPage);
       scheduleRender();
+      refreshActiveToast(username);
 
       if (newInPage === 0) break;
       boundaryUtc = nextBoundary;
     }
 
-    state.sourceStatus['pullpush'][statusKey] = 'ok';
-    updateHeaderAndSources();
+    setStreamStatus('pullpush', statusKey, 'ok', '');
     return true;
   }
 
@@ -797,13 +980,46 @@
     return `${posts} posts, ${comments} comments`;
   }
 
+  function createToastIconSvg(mode) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 12 12');
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    if (mode === 'stop') {
+      const rect = document.createElementNS(SVG_NS, 'rect');
+      rect.setAttribute('x', '2');
+      rect.setAttribute('y', '2');
+      rect.setAttribute('width', '8');
+      rect.setAttribute('height', '8');
+      rect.setAttribute('rx', '1.5');
+      svg.appendChild(rect);
+    } else {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', 'M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.6');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('fill', 'none');
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  function setToastButtonState(btn, running) {
+    if (!btn) return;
+    const mode = running ? 'stop' : 'dismiss';
+    if (btn.dataset.mode === mode) return;
+    btn.dataset.mode = mode;
+    const label = running ? 'Stop' : 'Dismiss';
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    btn.replaceChildren(createToastIconSvg(mode));
+  }
+
   function ensureToastElement() {
     if (state.toastEl && state.toastEl.isConnected) return state.toastEl;
     const existing = document.getElementById('toolkit-reddit-toast');
-    if (existing) {
-      state.toastEl = existing;
-      return existing;
-    }
+    if (existing) existing.remove();
 
     const toast = document.createElement('div');
     toast.id = 'toolkit-reddit-toast';
@@ -825,7 +1041,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'toolkit-rh-toast-btn';
-    btn.textContent = 'Stop';
+    setToastButtonState(btn, state.running);
     btn.addEventListener('click', () => {
       if (state.running) {
         stopFetch('Stopped');
@@ -844,7 +1060,7 @@
     });
     toast.addEventListener('focusout', () => {
       state.toastFocused = false;
-      if (!state.running && toast.classList.contains('visible')) {
+      if (!state.running && state.toastEl && state.toastEl.classList.contains('visible')) {
         scheduleToastDismiss(3000);
       }
     });
@@ -869,6 +1085,7 @@
       clearTimeout(state.toastDismissTimer);
       state.toastDismissTimer = null;
     }
+    state.toastFocused = false;
     const toast = state.toastEl;
     if (!toast) return;
     toast.classList.remove('visible');
@@ -877,6 +1094,8 @@
         if (toast.matches(':popover-open')) toast.hidePopover();
       } catch {}
     }
+    toast.remove();
+    state.toastEl = null;
   }
 
   function updateToast(message, tone = 'active', autoDismissMs = 0) {
@@ -887,7 +1106,7 @@
 
     if (dot) dot.className = `toolkit-rh-toast-dot${tone && tone !== 'active' ? ` ${tone}` : ''}`;
     if (text) text.textContent = message;
-    if (btn) btn.textContent = state.running ? 'Stop' : 'Dismiss';
+    setToastButtonState(btn, state.running);
 
     if (toast.hasAttribute('popover') && typeof toast.showPopover === 'function') {
       try {
@@ -895,7 +1114,9 @@
       } catch {}
     }
     requestAnimationFrame(() => {
-      toast.classList.add('visible');
+      if (state.toastEl === toast) {
+        toast.classList.add('visible');
+      }
     });
 
     if (typeof toast.ariaNotify === 'function' && (tone === 'done' || tone === 'error')) {
@@ -965,26 +1186,6 @@
       controls.appendChild(tabBtn);
     }
 
-    const stopBtn = document.createElement('button');
-    stopBtn.type = 'button';
-    stopBtn.className = 'toolkit-rh-action-btn';
-    stopBtn.dataset.action = 'stop';
-    stopBtn.textContent = 'Stop';
-    stopBtn.addEventListener('click', () => {
-      if (state.running) stopFetch('Stopped');
-    });
-    controls.appendChild(stopBtn);
-
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'toolkit-rh-action-btn';
-    closeBtn.dataset.action = 'close';
-    closeBtn.textContent = 'Clear';
-    closeBtn.addEventListener('click', () => {
-      teardown(true);
-    });
-    controls.appendChild(closeBtn);
-
     header.appendChild(titleWrap);
     header.appendChild(controls);
 
@@ -1019,16 +1220,21 @@
     return root;
   }
 
+  function formatStatusSegment(label, status, count, detail) {
+    if (status === 'error') return `${label}=error${detail ? ` (${detail})` : ''}`;
+    if (status === 'ok') return `${label}=ok (${count})`;
+    if (status === 'active') return `${label}=active (${count})`;
+    return `${label}=idle`;
+  }
+
   function updateHeaderAndSources() {
     if (!state.rootEl) return;
     const heading = state.rootEl.querySelector('.toolkit-rh-heading');
     const summary = state.rootEl.querySelector('.toolkit-rh-summary');
-    const stopBtn = state.rootEl.querySelector('[data-action="stop"]');
     const sourcesEl = state.rootEl.querySelector('.toolkit-rh-sources');
 
     if (heading) heading.textContent = `u/${state.username} history`;
     if (summary) summary.textContent = `${countsLabel()}${state.running ? ' (loading...)' : ''}`;
-    if (stopBtn) stopBtn.hidden = !state.running;
 
     for (const btn of state.rootEl.querySelectorAll('.toolkit-rh-tab-btn')) {
       btn.setAttribute('aria-pressed', String(btn.dataset.filter === state.activeFilter));
@@ -1045,8 +1251,9 @@
         else if (st.posts === 'ok' || st.comments === 'ok') cls += ' ok';
         pill.className = cls;
 
-        const detail = st.detail ? ` (${st.detail})` : '';
-        pill.textContent = `${PROVIDERS[key].label}: P=${st.posts}, C=${st.comments}${detail}`;
+        const pText = formatStatusSegment('P', st.posts, st.postCount, st.postDetail);
+        const cText = formatStatusSegment('C', st.comments, st.commentCount, st.commentDetail);
+        pill.textContent = `${PROVIDERS[key].label}: ${pText}, ${cText}`;
         pills.push(pill);
       }
       sourcesEl.replaceChildren(...pills);
@@ -1106,7 +1313,9 @@
     const iso = formatIsoTime(item.createdUtc);
     if (iso) {
       timeEl.dateTime = new Date(item.createdUtc * 1000).toISOString();
-      timeEl.title = iso;
+      timeEl.title = item.editedUtc > item.createdUtc
+        ? `${iso} (edited ${formatIsoTime(item.editedUtc)})`
+        : iso;
     }
     meta.appendChild(timeEl);
 
@@ -1211,23 +1420,37 @@
       if (state.activeFilter === 'comments' && item.kind !== 'comment') continue;
       out.push(item);
     }
-    out.sort((a, b) => (b.createdUtc || 0) - (a.createdUtc || 0));
+    out.sort((a, b) => {
+      const createdDiff = (b.createdUtc || 0) - (a.createdUtc || 0);
+      if (createdDiff !== 0) return createdDiff;
+      return getEffectiveTimestamp(b) - getEffectiveTimestamp(a);
+    });
     return out;
   }
 
+  function cancelPendingRafs() {
+    if (state.pendingRenderRafId !== null) {
+      cancelAnimationFrame(state.pendingRenderRafId);
+      state.pendingRenderRafId = null;
+    }
+    if (state.batchRenderRafId !== null) {
+      cancelAnimationFrame(state.batchRenderRafId);
+      state.batchRenderRafId = null;
+    }
+  }
+
   function scheduleRender() {
-    if (state.renderScheduled) return;
-    state.renderScheduled = true;
-    requestAnimationFrame(() => {
-      state.renderScheduled = false;
-      renderList();
+    if (state.pendingRenderRafId !== null || !state.rootEl) return;
+    state.pendingRenderRafId = requestAnimationFrame(() => {
+      state.pendingRenderRafId = null;
+      if (state.rootEl) renderList();
     });
   }
 
   async function renderList() {
-    const root = ensureRootElement();
-    const listEl = root.querySelector('.toolkit-rh-list');
-    const moreBtn = root.querySelector('.toolkit-rh-more-btn');
+    if (!state.rootEl || !state.rootEl.isConnected) return;
+    const listEl = state.rootEl.querySelector('.toolkit-rh-list');
+    const moreBtn = state.rootEl.querySelector('.toolkit-rh-more-btn');
     if (!listEl) return;
 
     updateHeaderAndSources();
@@ -1250,11 +1473,12 @@
     listEl.textContent = '';
 
     for (let i = 0; i < slice.length; i += RENDER_BATCH_SIZE) {
-      if (version !== state.renderVersion) return;
+      if (version !== state.renderVersion || !state.rootEl) return;
       const end = Math.min(i + RENDER_BATCH_SIZE, slice.length);
       await new Promise((resolve) => {
-        requestAnimationFrame(() => {
-          if (version === state.renderVersion) {
+        state.batchRenderRafId = requestAnimationFrame(() => {
+          state.batchRenderRafId = null;
+          if (version === state.renderVersion && state.rootEl) {
             for (let j = i; j < end; j++) {
               fragment.appendChild(buildCardElement(slice[j]));
             }
@@ -1268,6 +1492,7 @@
       }
     }
 
+    if (version !== state.renderVersion || !state.rootEl) return;
     if (moreBtn) {
       const remaining = allItems.length - slice.length;
       if (remaining > 0) {
@@ -1277,27 +1502,39 @@
         moreBtn.hidden = true;
       }
     }
-    state.dirtyRender = false;
   }
 
-  function stopFetch(reason = 'Stopped') {
+  function releaseActiveController() {
+    const runId = state.runId;
+    if (state.abortSignalCleanup) {
+      state.abortSignalCleanup();
+      state.abortSignalCleanup = null;
+    }
     if (state.abortController) {
       try { state.abortController.abort(); } catch {}
       state.abortController = null;
     }
+    sendAbortToBackground(runId);
+  }
+
+  function stopFetch(reason = 'Stopped') {
+    releaseActiveController();
     state.running = false;
     state.runId += 1;
+    state.rawRecords = null;
+    resetProviderQueues();
     updateHeaderAndSources();
     updateToast(`Reddit history ${reason.toLowerCase()}: ${countsLabel()}`, 'warn', 3500);
   }
 
-  function resetStateForUser(username, tab) {
-    state.username = username;
-    state.activeFilter = tab || 'all';
-    state.itemsById.clear();
-    state.displayLimit = 100;
-    for (const key of PROVIDER_ORDER) {
-      state.sourceStatus[key] = { posts: 'idle', comments: 'idle', detail: '' };
+  function disconnectSpaWatcher() {
+    if (state.observer) {
+      state.observer.disconnect();
+      state.observer = null;
+    }
+    if (state.popstateHandler) {
+      window.removeEventListener('popstate', state.popstateHandler);
+      state.popstateHandler = null;
     }
   }
 
@@ -1323,33 +1560,55 @@
       }
     });
     state.observer.observe(document.documentElement, { childList: true, subtree: true });
-    if (!state.popstateBound) {
-      state.popstateBound = true;
-      window.addEventListener('popstate', () => {
-        state.lastKnownPath = '';
-      });
-    }
+
+    state.popstateHandler = () => {
+      state.lastKnownPath = '';
+    };
+    window.addEventListener('popstate', state.popstateHandler);
   }
 
-  function teardown(showDismissToast) {
-    if (state.abortController) {
-      try { state.abortController.abort(); } catch {}
-      state.abortController = null;
-    }
+  function resetStateForUser(username, tab) {
+    state.username = username;
+    state.activeFilter = tab || 'all';
+    state.itemsById.clear();
+    state.rawRecords = [];
+    state.displayLimit = 100;
+    state.sourceStatus = createEmptySourceStatus();
+    resetProviderQueues();
+  }
+
+  function teardown(showDismissToast, isPageUnload = false) {
+    releaseActiveController();
+    cancelPendingRafs();
     state.running = false;
     state.runId += 1;
+    state.renderVersion += 1;
+    state.rawRecords = null;
+    state.itemsById.clear();
+    state.username = '';
+    state.sourceStatus = createEmptySourceStatus();
+    resetProviderQueues();
+    disconnectSpaWatcher();
+
     if (state.rootEl) {
       state.rootEl.remove();
       state.rootEl = null;
     }
-    if (state.observer) {
-      state.observer.disconnect();
-      state.observer = null;
-    }
-    if (showDismissToast) {
+
+    if (showDismissToast && !isPageUnload) {
       updateToast('Reddit history dismissed', 'done', 1500);
     } else {
       hideToast();
+    }
+
+    if (isPageUnload) {
+      try { chrome.runtime.onMessage.removeListener(onRuntimeMessage); } catch {}
+      if (state.pagehideHandler) {
+        window.removeEventListener('pagehide', state.pagehideHandler);
+        state.pagehideHandler = null;
+      }
+      delete window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__;
+      delete window.__TOOLKIT_REDDIT_HISTORY_LOADED__;
     }
   }
 
@@ -1360,11 +1619,19 @@
       return;
     }
 
+    releaseActiveController();
+    cancelPendingRafs();
+
     const targetUser = username || route.username;
-    resetStateForUser(targetUser, route.tab);
     const runId = ++state.runId;
+    resetStateForUser(targetUser, route.tab);
+
     const controller = new AbortController();
     state.abortController = controller;
+    const onAbort = () => sendAbortToBackground(runId);
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+    state.abortSignalCleanup = () => controller.signal.removeEventListener('abort', onAbort);
+
     state.running = true;
     state.lastKnownPath = location.pathname;
 
@@ -1377,30 +1644,43 @@
       renderList();
     } catch (err) {
       state.running = false;
-      state.abortController = null;
+      releaseActiveController();
+      state.rawRecords = null;
       updateToast(`Reddit history UI error: ${err?.message || 'mount failed'}`, 'error', 4000);
       return;
     }
 
     try {
-      // Synchronous per-provider sequence: complete or switch on failure after MAX_RETRIES
+      // Async parallel fetch across all 3 providers (each provider paces its own P/C streams internally)
+      const tasks = [];
       for (const providerKey of PROVIDER_ORDER) {
-        if (controller.signal.aborted || runId !== state.runId) return;
         for (const kind of ['post', 'comment']) {
-          if (controller.signal.aborted || runId !== state.runId) return;
           if (providerKey === 'reddit-live') {
-            await runRedditLiveProvider(kind, targetUser, controller.signal, runId);
+            tasks.push(runRedditLiveProvider(kind, targetUser, controller.signal, runId));
           } else if (providerKey === 'arctic-shift') {
-            await runArcticShiftProvider(kind, targetUser, controller.signal, runId);
+            tasks.push(runArcticShiftProvider(kind, targetUser, controller.signal, runId));
           } else if (providerKey === 'pullpush') {
-            await runPullPushProvider(kind, targetUser, controller.signal, runId);
+            tasks.push(runPullPushProvider(kind, targetUser, controller.signal, runId));
           }
         }
       }
 
+      await Promise.allSettled(tasks);
+
       if (controller.signal.aborted || runId !== state.runId) return;
+
+      // Post-hydration unification across all sources with latest available timestamp as tiebreaker
+      state.itemsById = unifyHydratedRecords(state.rawRecords);
+      state.rawRecords = null;
       state.running = false;
+
+      if (state.abortSignalCleanup) {
+        state.abortSignalCleanup();
+        state.abortSignalCleanup = null;
+      }
       state.abortController = null;
+      resetProviderQueues();
+
       await renderList();
 
       const { total } = getCounts();
@@ -1416,7 +1696,9 @@
     } catch (err) {
       if (err?.name === 'AbortError' || runId !== state.runId) return;
       state.running = false;
-      state.abortController = null;
+      state.rawRecords = null;
+      releaseActiveController();
+      resetProviderQueues();
       updateHeaderAndSources();
       updateToast(`Reddit history error: ${err?.message || 'Unknown error'}`, 'error', 4000);
     }
@@ -1435,7 +1717,7 @@
     }
 
     if (state.rootEl && state.rootEl.isConnected && state.username.toLowerCase() === route.username.toLowerCase()) {
-      teardown(true);
+      teardown(true, false);
       return { ok: true, handled: true, state: 'dismissed' };
     }
 
@@ -1443,11 +1725,17 @@
     return { ok: true, handled: true, state: 'started' };
   }
 
-  window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__ = toggleRedditHistory;
-
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  function onRuntimeMessage(msg, _sender, sendResponse) {
     if (msg?.action !== 'toggle_reddit_history') return false;
     sendResponse(toggleRedditHistory(msg.username));
     return false;
-  });
+  }
+
+  state.pagehideHandler = () => {
+    teardown(false, true);
+  };
+  window.addEventListener('pagehide', state.pagehideHandler);
+
+  window.__TOOLKIT_REDDIT_HISTORY_TOGGLE__ = toggleRedditHistory;
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
 })();

@@ -4590,24 +4590,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       return true;
     case 'reddit_history_fetch':
-      proxyRedditArchiveFetch(msg.url)
+      proxyRedditArchiveFetch(msg.url, {
+        requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+        runId: Number.isFinite(Number(msg.runId)) ? Number(msg.runId) : 0,
+        tabId: sender?.tab?.id ?? null
+      })
         .then((result) => {
           try { sendResponse(result); } catch {}
         })
         .catch((err) => {
+          const aborted = err?.name === 'AbortError';
           try {
             sendResponse({
               ok: false,
+              aborted,
               status: 0,
               retryAfterMs: 0,
               cfCacheStatus: '',
               contentType: '',
               json: null,
-              error: err?.message || 'Archive fetch failed'
+              error: aborted ? 'Aborted' : (err?.message || 'Archive fetch failed')
             });
           } catch {}
         });
       return true;
+    case 'reddit_history_abort':
+      abortRedditHistoryRequests(
+        sender?.tab?.id ?? null,
+        Number.isFinite(Number(msg.runId)) ? Number(msg.runId) : null
+      );
+      try { sendResponse({ ok: true }); } catch {}
+      return false;
   }
 });
 
@@ -4616,6 +4629,18 @@ const REDDIT_ARCHIVE_ALLOWLIST = [
   { origin: 'https://arctic-shift.photon-reddit.com', pathPrefix: '/api/' },
   { origin: 'https://api.pullpush.io', pathPrefix: '/reddit/search/' }
 ];
+const redditHistoryRequests = new Map();
+
+function abortRedditHistoryRequests(tabId, runId = null) {
+  for (const [reqId, entry] of redditHistoryRequests.entries()) {
+    const matchTab = tabId === null || entry.tabId === tabId;
+    const matchRun = runId === null || entry.runId === runId;
+    if (matchTab && matchRun) {
+      redditHistoryRequests.delete(reqId);
+      try { entry.controller.abort(); } catch {}
+    }
+  }
+}
 
 function parseModernRedditUserUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl) return null;
@@ -4715,10 +4740,11 @@ function isAllowedRedditArchiveUrl(rawUrl) {
   }
 }
 
-async function proxyRedditArchiveFetch(rawUrl) {
+async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
   if (!isAllowedRedditArchiveUrl(rawUrl)) {
     return {
       ok: false,
+      aborted: false,
       status: 0,
       retryAfterMs: 0,
       cfCacheStatus: '',
@@ -4728,50 +4754,82 @@ async function proxyRedditArchiveFetch(rawUrl) {
     };
   }
 
-  const res = await fetch(rawUrl, {
-    method: 'GET',
-    credentials: 'omit',
-    cache: 'no-store',
-    headers: { Accept: 'application/json' }
-  });
-  const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
-  const cfCacheStatus = String(res.headers.get('cf-cache-status') || '').toUpperCase();
-  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const controller = new AbortController();
+  const reqId = meta.requestId || '';
+  if (reqId) {
+    redditHistoryRequests.set(reqId, {
+      controller,
+      tabId: meta.tabId ?? null,
+      runId: Number.isFinite(Number(meta.runId)) ? Number(meta.runId) : 0
+    });
+  }
 
-  if (!res.ok) {
+  try {
+    const res = await fetch(rawUrl, {
+      method: 'GET',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal
+    });
+    const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
+    const cfCacheStatus = String(res.headers.get('cf-cache-status') || '').toUpperCase();
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        aborted: false,
+        status: res.status,
+        retryAfterMs,
+        cfCacheStatus,
+        contentType,
+        json: null,
+        error: `HTTP ${res.status}`
+      };
+    }
+
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        aborted: false,
+        status: res.status,
+        retryAfterMs,
+        cfCacheStatus,
+        contentType,
+        json: null,
+        error: `Unexpected content-type: ${contentType || 'unknown'}`
+      };
+    }
+
+    const json = await res.json();
     return {
-      ok: false,
+      ok: true,
+      aborted: false,
       status: res.status,
       retryAfterMs,
       cfCacheStatus,
       contentType,
-      json: null,
-      error: `HTTP ${res.status}`
+      json,
+      error: ''
     };
-  }
-
-  if (!contentType.includes('application/json')) {
+  } catch (err) {
+    const aborted = err?.name === 'AbortError' || controller.signal.aborted;
     return {
       ok: false,
-      status: res.status,
-      retryAfterMs,
-      cfCacheStatus,
-      contentType,
+      aborted,
+      status: 0,
+      retryAfterMs: 0,
+      cfCacheStatus: '',
+      contentType: '',
       json: null,
-      error: `Unexpected content-type: ${contentType || 'unknown'}`
+      error: aborted ? 'Aborted' : (err?.message || 'Archive fetch failed')
     };
+  } finally {
+    if (reqId) {
+      redditHistoryRequests.delete(reqId);
+    }
   }
-
-  const json = await res.json();
-  return {
-    ok: true,
-    status: res.status,
-    retryAfterMs,
-    cfCacheStatus,
-    contentType,
-    json,
-    error: ''
-  };
 }
 
 // Track newly created background tabs awaiting URL commit before immediate discard
@@ -4863,6 +4921,7 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   pendingSleepTabIds.delete(tabId);
+  abortRedditHistoryRequests(tabId, null);
 });
 
 const GATEWAY_PARAM_NAMES = ['q', 'url', 'dest', 'destination', 'target', 'u', 'redirect_uri', 'r', 'z', 'link'];
