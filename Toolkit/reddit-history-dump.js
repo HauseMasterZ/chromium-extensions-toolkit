@@ -505,6 +505,33 @@
     return { ok: false, aborted: false, error: lastError };
   }
 
+  const VERIFIED_AUTHOR_SOURCES = new Set(['reddit-live', 'pullpush', 'arctic-shift', 'postrewind']);
+
+  function extractPostIdFromPermalink(permalink) {
+    if (!permalink) return '';
+    const match = String(permalink).match(/\/comments\/([a-z0-9]+)/i);
+    return match ? normalizeBase36Id(match[1], 't3') : '';
+  }
+
+  function isCommentByOp(item) {
+    if (!item || item.kind !== 'comment') return false;
+    if (item.isOp === true) return true;
+    const postId = item.postId || extractPostIdFromPermalink(item.permalink);
+    if (!postId) return false;
+    const post = state.itemsById.get(`t3_${postId}`);
+    if (!post || post.kind !== 'post') return false;
+    const hasVerifiedSource = post.sources
+      ? Array.from(post.sources).some((src) => VERIFIED_AUTHOR_SOURCES.has(src))
+      : VERIFIED_AUTHOR_SOURCES.has(post.source);
+    if (!hasVerifiedSource) return false;
+    const commentAuthor = String(item.author || '').trim().replace(/^u\//i, '');
+    const postAuthor = String(post.author || '').trim().replace(/^u\//i, '');
+    if (!commentAuthor || !postAuthor || isPlaceholderText(commentAuthor) || isPlaceholderText(postAuthor)) {
+      return false;
+    }
+    return commentAuthor.toLowerCase() === postAuthor.toLowerCase();
+  }
+
   function mergeTwoRecords(existing, incoming) {
     const existingTs = getEffectiveTimestamp(existing);
     const incomingTs = getEffectiveTimestamp(incoming);
@@ -542,6 +569,7 @@
     return {
       kind: winner.kind || loser.kind,
       id: winner.id || loser.id,
+      postId: winner.postId || loser.postId || '',
       fullname: winner.fullname || loser.fullname,
       author: winner.author || loser.author,
       subreddit: winner.subreddit || loser.subreddit,
@@ -556,6 +584,7 @@
       editedUtc: Math.max(winner.editedUtc || 0, loser.editedUtc || 0),
       deleted,
       removalStatus,
+      isOp: Boolean(winner.isOp || loser.isOp),
       source: winner.source || loser.source,
       sources: mergedSources
     };
@@ -633,6 +662,7 @@
     return {
       kind: 'post',
       id,
+      postId: id,
       fullname: `t3_${id}`,
       author: String(item?.author || ''),
       subreddit: String(item?.subreddit || '').replace(/^r\//i, ''),
@@ -646,6 +676,7 @@
       createdUtc: Number.isFinite(createdUtc) ? createdUtc : 0,
       editedUtc: parseEditedUtc(item?.edited),
       deleted,
+      isOp: false,
       source
     };
   }
@@ -659,13 +690,22 @@
     const permalink = permalinkRaw
       ? sanitizeHttpUrl(permalinkRaw.startsWith('/') ? `https://www.reddit.com${permalinkRaw}` : permalinkRaw)
       : (linkId ? `https://www.reddit.com/comments/${linkId}/_/${id}/` : '');
+    const authorStr = String(item?.author || '').trim().replace(/^u\//i, '');
+    const postId = linkId || extractPostIdFromPermalink(permalink);
+    const linkAuthor = typeof item?.link_author === 'string' ? item.link_author.trim().replace(/^u\//i, '') : '';
+    const isOp = Boolean(
+      item?.is_submitter === true ||
+      (linkAuthor && authorStr && !isPlaceholderText(linkAuthor) && !isPlaceholderText(authorStr) &&
+        linkAuthor.toLowerCase() === authorStr.toLowerCase())
+    );
     const deleted = isPlaceholderText(body) || item?.collapsed_reason_code === 'DELETED';
     const createdUtc = Number(item?.created_utc || 0);
     return {
       kind: 'comment',
       id,
+      postId,
       fullname: `t1_${id}`,
-      author: String(item?.author || ''),
+      author: authorStr,
       subreddit: String(item?.subreddit || '').replace(/^r\//i, ''),
       title: '',
       body,
@@ -677,6 +717,7 @@
       createdUtc: Number.isFinite(createdUtc) ? createdUtc : 0,
       editedUtc: parseEditedUtc(item?.edited),
       deleted,
+      isOp,
       source
     };
   }
@@ -700,14 +741,23 @@
       ? (subreddit ? `https://www.reddit.com/r/${encodeURIComponent(subreddit)}/comments/${id}/` : `https://www.reddit.com/comments/${id}/`)
       : (postId ? `https://www.reddit.com/comments/${postId}/_/${id}/` : '');
     const permalink = rawUrl ? sanitizeHttpUrl(rawUrl) : fallbackUrl;
+    const effectiveAuthor = author || state.username;
+    const postAuthor = typeof item.postAuthor === 'string' ? item.postAuthor.trim().replace(/^u\//i, '') : '';
+    const isOp = !isPost && Boolean(
+      item.isOp === true ||
+      item.is_submitter === true ||
+      (postAuthor && effectiveAuthor && !isPlaceholderText(postAuthor) && !isPlaceholderText(effectiveAuthor) &&
+        postAuthor.toLowerCase() === effectiveAuthor.toLowerCase())
+    );
     const deleted = Boolean(removalStatus)
       || (isPost ? (isPlaceholderText(title) && isPlaceholderText(text)) : isPlaceholderText(text));
 
     return {
       kind: isPost ? 'post' : 'comment',
       id,
+      postId: isPost ? id : (postId || extractPostIdFromPermalink(permalink)),
       fullname: `${isPost ? 't3' : 't1'}_${id}`,
-      author: author || state.username,
+      author: effectiveAuthor,
       subreddit,
       title: isPost ? (title || '(untitled post)') : '',
       body: text,
@@ -720,6 +770,7 @@
       editedUtc: 0,
       deleted,
       removalStatus,
+      isOp,
       source: 'postrewind'
     };
   }
@@ -778,6 +829,7 @@
     return {
       kind: info.kind,
       id: info.id,
+      postId: info.postId || '',
       fullname: `${info.kind === 'post' ? 't3' : 't1'}_${info.id}`,
       author: state.username,
       subreddit: info.subreddit,
@@ -792,6 +844,7 @@
       editedUtc: 0,
       deleted: false,
       removalStatus: '',
+      isOp: false,
       source: src
     };
   }
@@ -809,6 +862,198 @@
     }
     return null;
   }
+
+  function findScopedElementByPriority(root, selectors, ownerSelector) {
+    for (let i = 0; i < selectors.length; i++) {
+      const hit = findScopedElement(root, selectors[i], ownerSelector);
+      if (hit) return { node: hit, selector: selectors[i] };
+    }
+    return null;
+  }
+
+  const ALWAYS_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'SVG', 'NOSCRIPT', 'TEMPLATE']);
+  const CHROME_SKIP_TAGS = new Set([
+    'FACEPLATE-TIMEAGO',
+    'FACEPLATE-NUMBER',
+    'BUTTON',
+    'SHREDDIT-COMMENT-ACTION-ROW',
+    'SHREDDIT-COMMENT-AUTHOR-MODIFIER-ICON'
+  ]);
+  const CHROME_SKIP_SEL = '[slot="credit-bar"], [slot="authorName"], [slot="commentMeta"], [data-testid="comment-top-meta"], [data-testid="search-comment-author"], [slot="actionRow"]';
+  const BLOCK_TAGS = new Set(['P', 'DIV', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'PRE', 'UL', 'OL']);
+  const LINE_BREAK_BLOCK_TAGS = new Set(['LI', 'TR']);
+
+  function isSkippedChromeElement(el) {
+    if (!el || !el.tagName) return false;
+    const tag = String(el.tagName).toUpperCase();
+    if (CHROME_SKIP_TAGS.has(tag)) return true;
+    if (tag === 'A') {
+      const href = typeof el.getAttribute === 'function' ? String(el.getAttribute('href') || '') : '';
+      if (/^\/(?:user|u)\//i.test(href)) return true;
+    }
+    if (typeof el.matches === 'function') {
+      try {
+        if (el.matches(CHROME_SKIP_SEL)) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function normalizeExtractedWhitespace(raw) {
+    const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
+    const cleaned = lines.map((line) => line.replace(/[ \t\u00a0]+/g, ' ').trim());
+    return cleaned.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function extractCleanBodyText(node, skipChrome = false, preserveNewlines = false) {
+    if (!node) return '';
+    const kids = node.childNodes || node.children;
+    if (!kids || typeof kids.length !== 'number') {
+      return normalizeExtractedWhitespace(node.textContent || '');
+    }
+
+    const segments = [];
+    const normalBuf = [];
+    const flushNormal = () => {
+      if (normalBuf.length === 0) return;
+      const norm = normalizeExtractedWhitespace(normalBuf.join(''));
+      if (norm) segments.push(norm);
+      normalBuf.length = 0;
+    };
+
+    const walk = (cur, targetBuf, inPre) => {
+      if (!cur) return;
+      const isText = cur.nodeType === 3 || cur.tagName === '#TEXT';
+      if (isText) {
+        const val = typeof cur.nodeValue === 'string' ? cur.nodeValue : (cur.textContent || '');
+        if (!val) return;
+        if (inPre) {
+          targetBuf.push(val);
+        } else if (preserveNewlines) {
+          targetBuf.push(val.replace(/\r\n?/g, '\n').replace(/[ \t\u00a0]+/g, ' '));
+        } else {
+          targetBuf.push(val.replace(/[ \t\r\n\u00a0]+/g, ' '));
+        }
+        return;
+      }
+      const isElem = cur.nodeType === 1 || (cur.tagName && cur.tagName !== '#TEXT');
+      if (!isElem) return;
+
+      const tag = String(cur.tagName || '').toUpperCase();
+      if (ALWAYS_SKIP_TAGS.has(tag)) return;
+      if (skipChrome && cur !== node && isSkippedChromeElement(cur)) return;
+
+      if (tag === 'BR') {
+        targetBuf.push('\n');
+        return;
+      }
+
+      if (!inPre && tag === 'PRE') {
+        flushNormal();
+        const preBuf = [];
+        const preKids = cur.childNodes || cur.children || [];
+        for (let i = 0; i < preKids.length; i++) {
+          walk(preKids[i], preBuf, true);
+        }
+        const preText = preBuf.join('').replace(/\r\n?/g, '\n').replace(/^\n+|\n+$/g, '');
+        if (preText) segments.push(preText);
+        return;
+      }
+
+      const isBlock = BLOCK_TAGS.has(tag);
+      const isLineBlock = LINE_BREAK_BLOCK_TAGS.has(tag);
+      if (!inPre) {
+        if (isBlock) targetBuf.push('\n\n');
+        else if (isLineBlock) targetBuf.push('\n');
+      }
+
+      const curKids = cur.childNodes || cur.children || [];
+      for (let i = 0; i < curKids.length; i++) {
+        walk(curKids[i], targetBuf, inPre);
+      }
+
+      if (!inPre) {
+        if (isBlock) targetBuf.push('\n\n');
+        else if (isLineBlock) targetBuf.push('\n');
+      }
+    };
+
+    walk(node, normalBuf, false);
+    flushNormal();
+    return segments.join('\n\n');
+  }
+
+  function stripWrapperChromeLines(text, authorAttr) {
+    const authorLower = String(authorAttr || '').trim().replace(/^u\//i, '').toLowerCase();
+    const lines = String(text || '').split('\n');
+    while (lines.length > 0) {
+      const top = lines[0].trim();
+      const topLower = top.replace(/^u\//i, '').toLowerCase();
+      if (
+        !top ||
+        top === '.' ||
+        top === '\u2022' ||
+        top === '\u00b7' ||
+        (authorLower && topLower === authorLower) ||
+        /^\d+\s*[smhdwy]o?\s+ago$/i.test(top)
+      ) {
+        lines.shift();
+      } else {
+        break;
+      }
+    }
+    while (lines.length > 0) {
+      const bot = lines[lines.length - 1].trim();
+      if (!bot || /^votes?$/i.test(bot) || /^reply$/i.test(bot) || /^share$/i.test(bot)) {
+        lines.pop();
+      } else {
+        break;
+      }
+    }
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function extractCommentBodyText(bodyHit, authorAttr) {
+    if (!bodyHit || !bodyHit.node) return '';
+    const { node, selector } = bodyHit;
+    const isBroadWrapper = selector === '[data-testid="search-comment-content"]' || selector === '[slot="comment"]';
+    if (isBroadWrapper && typeof node.querySelectorAll === 'function') {
+      const innerRtjson = node.querySelector('[id$="-rtjson-content"], [data-testid="comment-body"]');
+      if (innerRtjson && !innerRtjson.closest(SHREDDIT_SKIP_SEL)) {
+        return extractCleanBodyText(innerRtjson, false);
+      }
+      const paras = node.querySelectorAll('p');
+      const cleanParas = [];
+      for (let i = 0; i < paras.length; i++) {
+        const p = paras[i];
+        if (p.closest(SHREDDIT_SKIP_SEL)) continue;
+        if (p.closest(CHROME_SKIP_SEL) || p.closest('button, shreddit-comment-action-row')) continue;
+        const pText = extractCleanBodyText(p, false);
+        if (pText) cleanParas.push(pText);
+      }
+      if (cleanParas.length > 0) {
+        return cleanParas.join('\n\n');
+      }
+      return stripWrapperChromeLines(extractCleanBodyText(node, true, true), authorAttr);
+    }
+    return extractCleanBodyText(node, false);
+  }
+
+  const POST_BODY_SELECTORS = [
+    '[id$="-post-rtjson-content"]',
+    '[slot="text-body"]',
+    '[data-click-id="text"]',
+    '[data-testid="post-body"]'
+  ];
+  const COMMENT_BODY_SELECTORS = [
+    '[id^="search-comment-"][id$="-post-rtjson-content"]',
+    '[id$="-comment-rtjson-content"]',
+    '[id$="-post-rtjson-content"]',
+    '[data-testid="comment-body"]',
+    '[slot="comment"]',
+    '[data-testid="search-comment-content"]',
+    'p'
+  ];
 
   function extractNextPartialUrl(doc) {
     const partials = doc.querySelectorAll('faceplate-partial[src]');
@@ -878,8 +1123,8 @@
       const editedUtc = parseTimestampAttr(postEl.getAttribute('edited-timestamp'));
 
       const title = (postEl.getAttribute('post-title') || titleLink?.textContent || '').trim();
-      const bodyEl = findScopedElement(postEl, '[slot="text-body"], [data-click-id="text"], [data-testid="post-body"]', SHREDDIT_POST_OWNER_SEL);
-      const body = (bodyEl?.textContent || '').trim();
+      const bodyHit = findScopedElementByPriority(postEl, POST_BODY_SELECTORS, SHREDDIT_POST_OWNER_SEL);
+      const body = bodyHit ? extractCleanBodyText(bodyHit.node, false) : '';
 
       const rawContentHref = postEl.getAttribute('content-href') || postEl.getAttribute('url') || '';
       const contentUrl = sanitizeHttpUrl(rawContentHref, location.origin);
@@ -899,6 +1144,7 @@
       items.push({
         kind: 'post',
         id,
+        postId: id,
         fullname: `t3_${id}`,
         author: authorAttr || state.username,
         subreddit,
@@ -913,6 +1159,7 @@
         editedUtc,
         deleted,
         removalStatus: '',
+        isOp: false,
         source: 'reddit-live'
       });
     }
@@ -940,7 +1187,7 @@
       }
 
       let trackingCtx = null;
-      const tracker = el.matches('search-telemetry-tracker[data-faceplate-tracking-context]')
+      const tracker = el.hasAttribute('data-faceplate-tracking-context')
         ? el
         : findScopedElement(el, 'search-telemetry-tracker[data-faceplate-tracking-context]', SHREDDIT_COMMENT_OWNER_SEL);
       const rawCtx = tracker?.getAttribute('data-faceplate-tracking-context') || '';
@@ -950,6 +1197,7 @@
       const ctxCommentId = typeof trackingCtx?.comment?.id === 'string' ? trackingCtx.comment.id : '';
       const ctxPostId = typeof trackingCtx?.post?.id === 'string' ? trackingCtx.post.id : '';
       const ctxPostTitle = typeof trackingCtx?.post?.title === 'string' ? trackingCtx.post.title.trim() : '';
+      const ctxPostAuthor = typeof trackingCtx?.post?.author === 'string' ? trackingCtx.post.author.trim().replace(/^u\//i, '') : '';
       const ctxSubreddit = typeof trackingCtx?.subreddit?.name === 'string' ? trackingCtx.subreddit.name.trim() : '';
 
       const commentLink = findScopedElement(
@@ -972,12 +1220,8 @@
       const authorAttr = (el.getAttribute('author') || authorEl?.textContent || '').trim().replace(/^u\//i, '');
       if (authorAttr && authorAttr.toLowerCase() !== targetUserLower) continue;
 
-      const bodyNode = findScopedElement(
-        el,
-        '[data-testid="search-comment-content"], [id^="search-comment-"][id$="-post-rtjson-content"], [slot="comment"], [data-testid="comment-body"], [id$="-comment-rtjson-content"], p',
-        SHREDDIT_COMMENT_OWNER_SEL
-      );
-      const body = (bodyNode?.textContent || '').trim();
+      const bodyHit = findScopedElementByPriority(el, COMMENT_BODY_SELECTORS, SHREDDIT_COMMENT_OWNER_SEL);
+      const body = extractCommentBodyText(bodyHit, authorAttr);
       if (!body && !commentIdMatch && !ctxCommentId && !el.matches('shreddit-profile-comment')) continue;
 
       seenLocal.add(id);
@@ -1014,13 +1258,24 @@
       const permalink = href
         ? sanitizeHttpUrl(href.startsWith('/') ? `https://www.reddit.com${href}` : href)
         : (normPostId ? `https://www.reddit.com/comments/${normPostId}/_/${id}/` : '');
+      const effectiveAuthor = authorAttr || state.username;
+      const postAuthorAttr = (el.getAttribute('post-author') || ctxPostAuthor || '').trim().replace(/^u\//i, '');
+      const hasDomOpFlag = (el.hasAttribute('is-op') && el.getAttribute('is-op') !== 'false')
+        || el.getAttribute('author-is-op') === 'true'
+        || Boolean(findScopedElement(el, '[author-is-op]:not([author-is-op="false"]), shreddit-comment-author-modifier-icon[type="op"], [aria-label="OP"]', SHREDDIT_COMMENT_OWNER_SEL));
+      const isOp = Boolean(
+        hasDomOpFlag ||
+        (postAuthorAttr && effectiveAuthor && !isPlaceholderText(postAuthorAttr) && !isPlaceholderText(effectiveAuthor) &&
+          postAuthorAttr.toLowerCase() === effectiveAuthor.toLowerCase())
+      );
       const deleted = isPlaceholderText(body) || el.hasAttribute('is-removed') || el.hasAttribute('is-deleted');
 
       items.push({
         kind: 'comment',
         id,
+        postId: normPostId || extractPostIdFromPermalink(permalink),
         fullname: `t1_${id}`,
-        author: authorAttr || state.username,
+        author: effectiveAuthor,
         subreddit,
         title: '',
         body,
@@ -1033,6 +1288,7 @@
         editedUtc,
         deleted,
         removalStatus: '',
+        isOp,
         source: 'reddit-live'
       });
     }
@@ -2437,7 +2693,7 @@
     }
   }
 
-  function buildCardElement(item) {
+  function buildCardElement(item, isOp = false) {
     const card = document.createElement('article');
     card.className = 'toolkit-rh-card';
     card.dataset.fullname = item.fullname;
@@ -2449,6 +2705,14 @@
     kindBadge.className = `toolkit-rh-badge ${item.kind === 'post' ? 'kind-post' : 'kind-comment'}`;
     kindBadge.textContent = item.kind === 'post' ? 'Post' : 'Comment';
     meta.appendChild(kindBadge);
+
+    if (item.kind === 'comment' && isOp) {
+      const opBadge = document.createElement('span');
+      opBadge.className = 'toolkit-rh-badge op';
+      opBadge.textContent = 'OP';
+      opBadge.title = 'Original Poster of this thread';
+      meta.appendChild(opBadge);
+    }
 
     if (item.subreddit) {
       const sub = document.createElement('a');
@@ -2598,7 +2862,7 @@
     });
   }
 
-  function buildCardSignature(item) {
+  function buildCardSignature(item, isOp = false) {
     const sourcesKey = item.sources ? Array.from(item.sources).sort().join(',') : String(item.source || '');
     return [
       item.kind,
@@ -2614,6 +2878,7 @@
       String(item.editedUtc || 0),
       item.deleted ? '1' : '0',
       item.removalStatus || '',
+      isOp ? '1' : '0',
       sourcesKey
     ].join('\u001f');
   }
@@ -2703,12 +2968,13 @@
     let cursor = listEl.firstElementChild || null;
     for (let i = 0; i < slice.length; i++) {
       const item = slice[i];
-      const sig = buildCardSignature(item);
+      const isOp = isCommentByOp(item);
+      const sig = buildCardSignature(item, isOp);
       let entry = state.renderedCards.get(item.fullname);
 
       if (entry && entry.el && entry.el.parentNode === listEl) {
         if (entry.sig !== sig) {
-          const nextEl = buildCardElement(item);
+          const nextEl = buildCardElement(item, isOp);
           if (cursor === entry.el) cursor = nextEl;
           if (anchor && anchor.el === entry.el) anchor.el = nextEl;
           listEl.replaceChild(nextEl, entry.el);
@@ -2721,7 +2987,7 @@
           cursor = cursor.nextElementSibling || null;
         }
       } else {
-        const newEl = buildCardElement(item);
+        const newEl = buildCardElement(item, isOp);
         state.renderedCards.set(item.fullname, { el: newEl, sig });
         listEl.insertBefore(newEl, cursor);
       }
