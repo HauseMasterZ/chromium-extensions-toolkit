@@ -18,7 +18,6 @@
   const MAX_RETRIES = 2; // User-specified retry count before failing a stream
   const ARCHIVE_PAGE_SIZE = 100; // Documented max size/limit for Arctic Shift, PullPush, and r/<sub>/search.json
   const API_SEARCH_PAGE_SIZE = 25; // Standard Reddit API search listing page size
-  const RENDER_BATCH_SIZE = 20;
   const SHREDDIT_PARTIAL_ACCEPT = 'text/vnd.reddit.partial+html, text/html;q=0.9';
   const POST_SEARCH_SWEEPS = [
     ['new', null],
@@ -89,9 +88,9 @@
       'websearch': Promise.resolve()
     },
     sourceStatus: createEmptySourceStatus(),
+    renderedCards: new Map(), // key: fullname -> { el, sig }
     displayLimit: 100,
     pendingRenderRafId: null,
-    batchRenderRafId: null,
     renderVersion: 0,
     toastDismissTimer: null,
     toastFocused: false,
@@ -2349,47 +2348,65 @@
     const summary = state.rootEl.querySelector('.toolkit-rh-summary');
     const sourcesEl = state.rootEl.querySelector('.toolkit-rh-sources');
 
-    if (heading) heading.textContent = `u/${state.username} history`;
-    if (summary) summary.textContent = `${countsLabel()}${state.running ? ' (loading...)' : ''}`;
+    const nextHeading = `u/${state.username} history`;
+    if (heading && heading.textContent !== nextHeading) heading.textContent = nextHeading;
+    const nextSummary = `${countsLabel()}${state.running ? ' (loading...)' : ''}`;
+    if (summary && summary.textContent !== nextSummary) summary.textContent = nextSummary;
 
     for (const btn of state.rootEl.querySelectorAll('.toolkit-rh-tab-btn')) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.filter === state.activeFilter));
+      const nextPressed = String(btn.dataset.filter === state.activeFilter);
+      if (btn.getAttribute('aria-pressed') !== nextPressed) {
+        btn.setAttribute('aria-pressed', nextPressed);
+      }
     }
 
     if (sourcesEl) {
-      const pills = [];
-      for (const key of PROVIDER_ORDER) {
+      const canReuse = sourcesEl.children && sourcesEl.children.length === PROVIDER_ORDER.length;
+      const pills = canReuse ? null : [];
+      for (let i = 0; i < PROVIDER_ORDER.length; i++) {
+        const key = PROVIDER_ORDER[i];
         const st = state.sourceStatus[key];
         const isManual = MANUAL_PROVIDERS.has(key);
-        const pill = document.createElement('span');
         let cls = 'toolkit-rh-source-pill';
         const hasData = st.postCount > 0 || st.commentCount > 0;
         if (st.posts === 'active' || st.comments === 'active') cls += ' active';
         else if (st.posts === 'error' && st.comments === 'error') cls += ' error';
         else if (hasData && (st.posts === 'ok' || st.comments === 'ok')) cls += ' ok';
         else if (isManual && st.posts === 'idle' && st.comments === 'idle') cls += ' manual';
-        pill.className = cls;
 
+        let text = '';
         if (key === 'websearch') {
           const total = st.postCount + st.commentCount;
           if (st.posts === 'error' && st.comments === 'error') {
-            pill.textContent = `${PROVIDERS[key].label}: error${st.postDetail ? ` (${st.postDetail})` : ''}`;
+            text = `${PROVIDERS[key].label}: error${st.postDetail ? ` (${st.postDetail})` : ''}`;
           } else if (st.posts === 'active' || st.comments === 'active') {
-            pill.textContent = `${PROVIDERS[key].label}: active (${total})`;
+            text = `${PROVIDERS[key].label}: active (${total})`;
           } else if (st.posts === 'ok' || st.comments === 'ok') {
             const labelDetail = st.postDetail ? `, ${st.postDetail}` : '';
-            pill.textContent = `${PROVIDERS[key].label}: ${total > 0 ? 'ok' : 'empty'} (${total}${labelDetail})`;
+            text = `${PROVIDERS[key].label}: ${total > 0 ? 'ok' : 'empty'} (${total}${labelDetail})`;
           } else {
-            pill.textContent = `${PROVIDERS[key].label}: manual`;
+            text = `${PROVIDERS[key].label}: manual`;
           }
         } else {
           const pText = formatStatusSegment('P', st.posts, st.postCount, st.postDetail, isManual);
           const cText = formatStatusSegment('C', st.comments, st.commentCount, st.commentDetail, isManual);
-          pill.textContent = `${PROVIDERS[key].label}: ${pText}, ${cText}`;
+          text = `${PROVIDERS[key].label}: ${pText}, ${cText}`;
         }
-        pills.push(pill);
+
+        if (canReuse) {
+          const existingPill = sourcesEl.children[i];
+          if (existingPill.className !== cls) existingPill.className = cls;
+          if (existingPill.textContent !== text) existingPill.textContent = text;
+        } else {
+          const pill = document.createElement('span');
+          pill.className = cls;
+          pill.textContent = text;
+          pills.push(pill);
+        }
       }
-      sourcesEl.replaceChildren(...pills);
+      if (!canReuse) {
+        sourcesEl.replaceChildren(...pills);
+      }
     }
   }
 
@@ -2571,10 +2588,6 @@
       cancelAnimationFrame(state.pendingRenderRafId);
       state.pendingRenderRafId = null;
     }
-    if (state.batchRenderRafId !== null) {
-      cancelAnimationFrame(state.batchRenderRafId);
-      state.batchRenderRafId = null;
-    }
   }
 
   function scheduleRender() {
@@ -2585,61 +2598,147 @@
     });
   }
 
-  async function renderList() {
+  function buildCardSignature(item) {
+    const sourcesKey = item.sources ? Array.from(item.sources).sort().join(',') : String(item.source || '');
+    return [
+      item.kind,
+      item.subreddit || '',
+      item.title || '',
+      item.body || '',
+      item.linkTitle || '',
+      item.externalUrl || '',
+      item.permalink || '',
+      item.score === null || item.score === undefined ? '' : String(item.score),
+      item.numComments === null || item.numComments === undefined ? '' : String(item.numComments),
+      String(item.createdUtc || 0),
+      String(item.editedUtc || 0),
+      item.deleted ? '1' : '0',
+      item.removalStatus || '',
+      sourcesKey
+    ].join('\u001f');
+  }
+
+  function captureScrollAnchor(listEl) {
+    if (typeof window === 'undefined' || !((window.scrollY || 0) > 0)) return null;
+    const viewportH = Number(window.innerHeight) || Infinity;
+    const children = listEl.children || [];
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i];
+      if (!el || typeof el.getBoundingClientRect !== 'function') continue;
+      if (!el.classList || !el.classList.contains('toolkit-rh-card')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect && rect.bottom > 0 && rect.top < viewportH) {
+        return { el, edge: 'top', pos: rect.top };
+      }
+    }
+    if (state.rootEl && typeof state.rootEl.getBoundingClientRect === 'function') {
+      const rootRect = state.rootEl.getBoundingClientRect();
+      if (rootRect && rootRect.bottom <= 0) {
+        return { el: state.rootEl, edge: 'bottom', pos: rootRect.bottom };
+      }
+    }
+    return null;
+  }
+
+  function restoreScrollAnchor(anchor) {
+    if (!anchor || !anchor.el || !anchor.el.isConnected) return;
+    if (typeof anchor.el.getBoundingClientRect !== 'function' || typeof window.scrollBy !== 'function') return;
+    const rect = anchor.el.getBoundingClientRect();
+    const nextPos = anchor.edge === 'bottom' ? rect.bottom : rect.top;
+    const delta = nextPos - anchor.pos;
+    if (Number.isFinite(delta) && Math.abs(delta) >= 1) {
+      window.scrollBy({ top: delta, behavior: 'instant' });
+    }
+  }
+
+  function renderList() {
     if (!state.rootEl || !state.rootEl.isConnected) return;
     const listEl = state.rootEl.querySelector('.toolkit-rh-list');
     const moreBtn = state.rootEl.querySelector('.toolkit-rh-more-btn');
     if (!listEl) return;
 
     updateHeaderAndSources();
-    const version = ++state.renderVersion;
+    state.renderVersion += 1;
     const allItems = getFilteredSortedItems();
     const slice = allItems.slice(0, state.displayLimit);
 
     if (slice.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'toolkit-rh-empty';
-      empty.textContent = state.running
+      const emptyMsg = state.running
         ? `Fetching ${state.activeFilter === 'all' ? 'posts and comments' : state.activeFilter} for u/${state.username}...`
         : 'No matching items found across available providers.';
-      listEl.replaceChildren(empty);
-      if (moreBtn) moreBtn.hidden = true;
+      for (const entry of state.renderedCards.values()) {
+        if (entry.el && entry.el.parentNode === listEl) entry.el.remove();
+      }
+      state.renderedCards.clear();
+      let empty = listEl.querySelector('.toolkit-rh-empty');
+      if (!empty) {
+        empty = document.createElement('div');
+        empty.className = 'toolkit-rh-empty';
+        empty.textContent = emptyMsg;
+        listEl.replaceChildren(empty);
+      } else if (empty.textContent !== emptyMsg) {
+        empty.textContent = emptyMsg;
+      }
+      if (moreBtn && !moreBtn.hidden) moreBtn.hidden = true;
       return;
     }
 
-    const fragment = document.createDocumentFragment();
-    listEl.textContent = '';
+    const anchor = captureScrollAnchor(listEl);
 
-    for (let i = 0; i < slice.length; i += RENDER_BATCH_SIZE) {
-      if (version !== state.renderVersion || !state.rootEl) return;
-      const end = Math.min(i + RENDER_BATCH_SIZE, slice.length);
-      await new Promise((resolve) => {
-        state.batchRenderRafId = requestAnimationFrame(() => {
-          state.batchRenderRafId = null;
-          if (version === state.renderVersion && state.rootEl) {
-            for (let j = i; j < end; j++) {
-              fragment.appendChild(buildCardElement(slice[j]));
-            }
-            listEl.appendChild(fragment);
-          }
-          resolve();
-        });
-      });
-      if (globalThis.scheduler?.yield) {
-        try { await globalThis.scheduler.yield(); } catch {}
+    const emptyNode = listEl.querySelector('.toolkit-rh-empty');
+    if (emptyNode) emptyNode.remove();
+
+    const desiredIds = new Set();
+    for (let i = 0; i < slice.length; i++) {
+      desiredIds.add(slice[i].fullname);
+    }
+
+    for (const [key, entry] of state.renderedCards.entries()) {
+      if (!desiredIds.has(key) || !entry.el || entry.el.parentNode !== listEl) {
+        if (entry.el && entry.el.parentNode === listEl) entry.el.remove();
+        state.renderedCards.delete(key);
       }
     }
 
-    if (version !== state.renderVersion || !state.rootEl) return;
+    let cursor = listEl.firstElementChild || null;
+    for (let i = 0; i < slice.length; i++) {
+      const item = slice[i];
+      const sig = buildCardSignature(item);
+      let entry = state.renderedCards.get(item.fullname);
+
+      if (entry && entry.el && entry.el.parentNode === listEl) {
+        if (entry.sig !== sig) {
+          const nextEl = buildCardElement(item);
+          if (cursor === entry.el) cursor = nextEl;
+          if (anchor && anchor.el === entry.el) anchor.el = nextEl;
+          listEl.replaceChild(nextEl, entry.el);
+          entry = { el: nextEl, sig };
+          state.renderedCards.set(item.fullname, entry);
+        }
+        if (entry.el !== cursor) {
+          listEl.insertBefore(entry.el, cursor);
+        } else {
+          cursor = cursor.nextElementSibling || null;
+        }
+      } else {
+        const newEl = buildCardElement(item);
+        state.renderedCards.set(item.fullname, { el: newEl, sig });
+        listEl.insertBefore(newEl, cursor);
+      }
+    }
+
     if (moreBtn) {
       const remaining = allItems.length - slice.length;
       if (remaining > 0) {
-        moreBtn.hidden = false;
-        moreBtn.textContent = `Show ${Math.min(100, remaining)} more (${remaining} remaining)`;
-      } else {
+        const label = `Show ${Math.min(100, remaining)} more (${remaining} remaining)`;
+        if (moreBtn.hidden) moreBtn.hidden = false;
+        if (moreBtn.textContent !== label) moreBtn.textContent = label;
+      } else if (!moreBtn.hidden) {
         moreBtn.hidden = true;
       }
     }
+
+    restoreScrollAnchor(anchor);
   }
 
   function releaseActiveController() {
@@ -2697,6 +2796,7 @@
       state.activeFilter = route.tab;
       if (state.rootEl) {
         if (!state.rootEl.isConnected) {
+          state.renderedCards.clear();
           ensureRootElement();
         }
         updateHeaderAndSources();
@@ -2719,6 +2819,7 @@
     state.manualRunning['postrewind'] = false;
     state.manualRunning['websearch'] = false;
     state.itemsById.clear();
+    state.renderedCards.clear();
     state.discoveredSubreddits.clear();
     state.rawRecords = [];
     state.displayLimit = 100;
@@ -2873,6 +2974,7 @@
     state.renderVersion += 1;
     state.rawRecords = null;
     state.itemsById.clear();
+    state.renderedCards.clear();
     state.discoveredSubreddits.clear();
     state.username = '';
     state.sourceStatus = createEmptySourceStatus();

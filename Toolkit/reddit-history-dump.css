@@ -157,6 +157,7 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
   font-size: 14px !important;
   line-height: 1.45 !important;
+  overflow-anchor: auto !important;
 }
 
 #toolkit-reddit-history-root *,
@@ -174,6 +175,7 @@
   padding-bottom: 10px !important;
   margin-bottom: 10px !important;
   border-bottom: 1px solid var(--trh-border) !important;
+  overflow-anchor: none !important;
 }
 
 .toolkit-rh-title-wrap {
@@ -238,6 +240,7 @@
   flex-wrap: wrap !important;
   gap: 6px !important;
   margin-bottom: 10px !important;
+  overflow-anchor: none !important;
 }
 
 .toolkit-rh-source-pill {
@@ -274,6 +277,7 @@
   display: flex !important;
   flex-direction: column !important;
   gap: 2px !important;
+  overflow-anchor: auto !important;
 }
 
 .toolkit-rh-card {
@@ -283,6 +287,7 @@
   border-bottom: 1px solid var(--trh-border) !important;
   background: transparent !important;
   transition: background 0.1s ease !important;
+  overflow-anchor: auto !important;
 }
 
 .toolkit-rh-card:hover {
