@@ -52,6 +52,13 @@
     {
       "matches": ["<all_urls>"],
       "js": ["global-auto-copy.js", "link-unshortener.js"]
+    },
+    {
+      "matches": ["https://www.google.com/search*"],
+      "js": ["google-ai-threads-delete.js"],
+      "css": ["google-ai-threads-delete.css"],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ],
   "commands": {
