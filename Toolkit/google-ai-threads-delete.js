@@ -23,8 +23,6 @@
   const MENU_GUARD_SEL = 'button[aria-haspopup="menu"], [role="menu"], [role="menuitem"]';
   const SELECTED_CLASS = 'toolkit-gaim-selected';
   const SELECTED_ATTR = 'data-toolkit-gaim-selected';
-  const TOAST_ID = 'toolkit-gaim-toast';
-  const TOAST_DISMISS_MS = 3000;
   const DEFAULT_DELETE_ENDPOINT = '/httpservice/web/AimThreadsService/DeleteThreads';
   const DEFAULT_FMT = 'jspb';
   const DEFAULT_MSC = 'gwsclient';
@@ -54,8 +52,6 @@
 
   let lastAnchorThreadId = null;
   let isDeleting = false;
-  let toastEl = null;
-  let toastTimer = null;
 
   const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
   const origXhrOpen = window.XMLHttpRequest?.prototype?.open;
@@ -184,86 +180,6 @@
       }
       return promise;
     };
-  }
-
-  function ensureToast() {
-    if (toastEl && toastEl.isConnected) return toastEl;
-    const existing = document.getElementById(TOAST_ID);
-    if (existing) {
-      toastEl = existing;
-      return toastEl;
-    }
-    const toast = document.createElement('div');
-    toast.id = TOAST_ID;
-    toast.setAttribute('popover', 'manual');
-    toast.setAttribute('role', 'status');
-    toast.setAttribute('aria-live', 'polite');
-    toast.setAttribute('aria-atomic', 'true');
-
-    const dot = document.createElement('span');
-    dot.className = 'toolkit-gaim-toast-dot';
-    const text = document.createElement('span');
-    text.className = 'toolkit-gaim-toast-text';
-
-    toast.appendChild(dot);
-    toast.appendChild(text);
-    (document.body || document.documentElement).appendChild(toast);
-    toastEl = toast;
-    return toast;
-  }
-
-  function hideToast() {
-    if (toastTimer) {
-      clearTimeout(toastTimer);
-      toastTimer = null;
-    }
-    if (!toastEl) return;
-    toastEl.classList.remove('visible');
-    if (toastEl.hasAttribute('popover') && typeof toastEl.hidePopover === 'function') {
-      try {
-        if (toastEl.matches(':popover-open')) toastEl.hidePopover();
-      } catch {}
-    }
-  }
-
-  function showToast(message, tone = 'active', autoDismissMs = 0) {
-    if (toastTimer) {
-      clearTimeout(toastTimer);
-      toastTimer = null;
-    }
-    const toast = ensureToast();
-    const dot = toast.querySelector('.toolkit-gaim-toast-dot');
-    const text = toast.querySelector('.toolkit-gaim-toast-text');
-    if (dot) {
-      dot.className = `toolkit-gaim-toast-dot${tone && tone !== 'active' ? ` ${tone}` : ''}`;
-    }
-    if (text) text.textContent = String(message || '');
-    if (toast.hasAttribute('popover') && typeof toast.showPopover === 'function') {
-      try {
-        if (!toast.matches(':popover-open')) toast.showPopover();
-      } catch {}
-    }
-    toast.classList.add('visible');
-    if (autoDismissMs > 0) {
-      toastTimer = setTimeout(() => {
-        toastTimer = null;
-        if (selectedThreads.size === 0 && !isDeleting) {
-          hideToast();
-        } else if (selectedThreads.size > 0 && !isDeleting) {
-          showSelectionToast();
-        }
-      }, autoDismissMs);
-    }
-  }
-
-  function showSelectionToast() {
-    const count = selectedThreads.size;
-    if (count === 0) {
-      hideToast();
-      return;
-    }
-    const label = count === 1 ? '1 thread selected' : `${count} threads selected`;
-    showToast(`${label} - Delete to remove, Shift+Click range, Esc to cancel`, 'active', 0);
   }
 
   function isEditableTarget(target) {
@@ -568,10 +484,7 @@
 
   async function executeBatchDelete() {
     if (isDeleting || selectedThreads.size === 0) return;
-    if (!origFetch) {
-      showToast('Fetch unavailable on this page.', 'error', TOAST_DISMISS_MS);
-      return;
-    }
+    if (!origFetch) return;
 
     const ids = Array.from(selectedThreads.keys());
     let missingAny = false;
@@ -599,16 +512,10 @@
       }
     }
 
-    if (items.length === 0) {
-      showToast('Missing deletion token(s). Toggle sidebar or refresh and retry.', 'error', TOAST_DISMISS_MS);
-      return;
-    }
+    if (items.length === 0) return;
 
     const xsrfCandidates = collectXsrfCandidates();
-    if (xsrfCandidates.length === 0) {
-      showToast('Missing Google xsrf token. Refresh page and retry.', 'error', TOAST_DISMISS_MS);
-      return;
-    }
+    if (xsrfCandidates.length === 0) return;
 
     isDeleting = true;
     const headers = {
@@ -620,13 +527,11 @@
     let activeCandidate = xsrfCandidates[0];
     let deletedCount = 0;
     let failedCount = 0;
-    let rateLimited = false;
     let lastError = { ok: false, status: 0, detail: 'Network error' };
 
     try {
       for (let idx = 0; idx < items.length; idx++) {
         const entry = items[idx];
-        showToast(`Deleting ${idx + 1}/${items.length}...`, 'active', 0);
 
         let result = await sendSingleDelete(entry.pair, activeCandidate, headers);
         if (result.ok) {
@@ -662,7 +567,6 @@
           lastError = result;
           failedCount += 1;
           if (result.status === 429 || result.status === 413) {
-            rateLimited = result.status === 429;
             failedCount += items.length - idx - 1;
             break;
           }
@@ -673,18 +577,6 @@
         console.log(
           `[Toolkit GAIM] DeleteThreads finished with failures: deleted=${deletedCount}/${items.length}, failed=${failedCount}, missingTokens=${missingIds.length}, lastStatus=${lastError.status || 'ERR'}, authuser=${rpcMeta.authuser ?? 'default'}, detail=${lastError.detail}`
         );
-      }
-
-      if (failedCount === 0 && missingIds.length === 0) {
-        showToast(`Deleted ${deletedCount} thread${deletedCount === 1 ? '' : 's'}.`, 'done', TOAST_DISMISS_MS);
-      } else if (deletedCount > 0) {
-        const parts = [`Deleted ${deletedCount}/${items.length}`];
-        if (failedCount > 0) parts.push(`${failedCount} failed (HTTP ${lastError.status || 'ERR'})`);
-        if (missingIds.length > 0) parts.push(`${missingIds.length} missing token(s)`);
-        showToast(`${parts.join('; ')}.`, 'warn', TOAST_DISMISS_MS);
-      } else {
-        const reason = rateLimited ? 'HTTP 429' : `HTTP ${lastError.status || 'ERR'}`;
-        showToast(`Delete failed (${reason}). Check console.`, 'error', TOAST_DISMISS_MS);
       }
     } finally {
       isDeleting = false;
@@ -714,10 +606,7 @@
     e.stopPropagation();
     if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
 
-    if (isDeleting) {
-      showToast('Deletion in progress...', 'active', 0);
-      return;
-    }
+    if (isDeleting) return;
 
     if (e.shiftKey) {
       selectThreadRange(hit);
@@ -733,7 +622,6 @@
       }
       lastAnchorThreadId = hit.threadId;
     }
-    showSelectionToast();
   }
 
   function onKeyDownCapture(e) {
@@ -745,7 +633,6 @@
       e.stopPropagation();
       if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
       clearSelection();
-      showToast('Selection cleared.', 'active', TOAST_DISMISS_MS);
       return;
     }
 
@@ -761,13 +648,8 @@
 
   function onPageHide(e) {
     clearSelection();
-    hideToast();
     if (e && e.persisted) return;
     tokenMap.clear();
-    if (toastEl && toastEl.parentNode) {
-      toastEl.remove();
-      toastEl = null;
-    }
     document.removeEventListener('mousedown', onMouseDownCapture, true);
     document.removeEventListener('click', onClickCapture, true);
     document.removeEventListener('keydown', onKeyDownCapture, true);

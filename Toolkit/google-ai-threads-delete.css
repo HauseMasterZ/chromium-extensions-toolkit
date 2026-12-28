@@ -1,87 +1,9 @@
 /* google-ai-threads-delete.css */
-/* Selection highlight and status toast for Google Search AI Mode thread batch deletion */
+/* Selection highlight for Google Search AI Mode thread batch deletion */
 
 .toolkit-gaim-selected {
   outline: 1px solid rgba(242, 139, 130, 0.85) !important;
   outline-offset: -1px !important;
   background: rgba(242, 139, 130, 0.16) !important;
   border-radius: 8px !important;
-}
-
-#toolkit-gaim-toast {
-  position: fixed !important;
-  top: 16px !important;
-  right: auto !important;
-  bottom: auto !important;
-  left: 50% !important;
-  width: fit-content !important;
-  height: fit-content !important;
-  overflow: visible !important;
-  margin: 0 !important;
-  transform: translateX(-50%) translateY(-6px) !important;
-  background: rgba(18, 18, 22, 0.92) !important;
-  backdrop-filter: blur(10px) !important;
-  -webkit-backdrop-filter: blur(10px) !important;
-  color: #e2e8f0 !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
-  border-radius: 9999px !important;
-  padding: 6px 14px !important;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  line-height: 1.35 !important;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45) !important;
-  z-index: 2147483647 !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 8px !important;
-  max-width: min(92vw, 640px) !important;
-  box-sizing: border-box !important;
-  opacity: 0 !important;
-  pointer-events: none !important;
-  transition: opacity 0.18s ease-out, transform 0.18s ease-out, display 0.18s ease-out !important;
-  transition-behavior: allow-discrete;
-}
-
-#toolkit-gaim-toast[popover]:not(:popover-open) {
-  display: none !important;
-}
-
-#toolkit-gaim-toast.visible,
-#toolkit-gaim-toast[popover]:popover-open.visible {
-  opacity: 1 !important;
-  transform: translateX(-50%) translateY(0) !important;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  #toolkit-gaim-toast {
-    transition: none !important;
-  }
-}
-
-.toolkit-gaim-toast-dot {
-  width: 7px !important;
-  height: 7px !important;
-  border-radius: 50% !important;
-  background: #38bdf8 !important;
-  flex: 0 0 auto !important;
-}
-
-.toolkit-gaim-toast-dot.done {
-  background: #22c55e !important;
-}
-
-.toolkit-gaim-toast-dot.warn {
-  background: #f59e0b !important;
-}
-
-.toolkit-gaim-toast-dot.error {
-  background: #ef4444 !important;
-}
-
-.toolkit-gaim-toast-text {
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
-  color: #e2e8f0 !important;
 }
