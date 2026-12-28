@@ -85,8 +85,10 @@
   background: rgba(255, 255, 255, 0.08) !important;
   color: #f1f5f9 !important;
   border-radius: 9999px !important;
-  width: 22px !important;
-  height: 22px !important;
+  min-width: 24px !important;
+  min-height: 24px !important;
+  width: 24px !important;
+  height: 24px !important;
   padding: 0 !important;
   display: inline-flex !important;
   align-items: center !important;
@@ -97,8 +99,8 @@
 }
 
 .toolkit-rh-toast-btn svg {
-  width: 10px !important;
-  height: 10px !important;
+  width: 11px !important;
+  height: 11px !important;
   display: block !important;
   pointer-events: none !important;
 }
@@ -126,6 +128,10 @@
   border-color: rgba(56, 189, 248, 0.7) !important;
   background: rgba(56, 189, 248, 0.22) !important;
   color: #bae6fd !important;
+}
+
+.toolkit-rh-toast-websearch {
+  anchor-name: --trh-websearch-anchor;
 }
 
 /* Ephemeral Emulated Feed Container (modern Reddit tokens with dark fallbacks) */
@@ -324,6 +330,11 @@
   color: #fcd34d !important;
 }
 
+.toolkit-rh-badge.removal {
+  border-color: rgba(248, 113, 113, 0.5) !important;
+  color: #fca5a5 !important;
+}
+
 .toolkit-rh-badge.kind-post {
   border-color: rgba(255, 69, 0, 0.4) !important;
   color: #fdba74 !important;
@@ -438,4 +449,166 @@
 
 .toolkit-rh-more-btn:hover {
   background: var(--trh-pill-bg) !important;
+}
+
+/* Ephemeral Web Search API key management popover (native Popover API + Anchor Positioning) */
+#toolkit-reddit-websearch-popover {
+  box-sizing: border-box !important;
+  width: min(92vw, 290px) !important;
+  padding: 12px !important;
+  border-radius: 14px !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  background: rgba(18, 18, 22, 0.96) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  color: #e2e8f0 !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+  font-size: 12px !important;
+  line-height: 1.4 !important;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55) !important;
+  z-index: 2147483647 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 10px !important;
+  transition: opacity 0.14s ease-out !important;
+}
+
+#toolkit-reddit-websearch-popover[popover]:not(:popover-open),
+#toolkit-reddit-websearch-popover:not([popover]):not(.fallback-open) {
+  display: none !important;
+}
+
+#toolkit-reddit-websearch-popover *,
+#toolkit-reddit-websearch-popover *::before,
+#toolkit-reddit-websearch-popover *::after {
+  box-sizing: border-box !important;
+}
+
+@supports (position-area: block-end) {
+  #toolkit-reddit-websearch-popover[popover] {
+    position-anchor: --trh-websearch-anchor;
+    inset: auto !important;
+    margin: 8px 0 0 0 !important;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  #toolkit-reddit-websearch-popover {
+    position: fixed !important;
+    top: 56px !important;
+    right: auto !important;
+    bottom: auto !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    margin: 0 !important;
+  }
+}
+
+#toolkit-reddit-websearch-popover:not([popover]).fallback-open {
+  position: fixed !important;
+  top: 56px !important;
+  right: auto !important;
+  bottom: auto !important;
+  left: 50% !important;
+  transform: translateX(-50%) !important;
+  margin: 0 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #toolkit-reddit-websearch-popover {
+    transition: none !important;
+  }
+}
+
+.toolkit-rh-ws-title {
+  margin: 0 !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  color: #f8fafc !important;
+}
+
+.toolkit-rh-ws-field {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+}
+
+.toolkit-rh-ws-field label {
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  color: #cbd5e1 !important;
+}
+
+.toolkit-rh-ws-hint {
+  font-size: 11px !important;
+  color: #94a3b8 !important;
+}
+
+.toolkit-rh-ws-select,
+.toolkit-rh-ws-input {
+  width: 100% !important;
+  min-height: 28px !important;
+  padding: 4px 8px !important;
+  border-radius: 8px !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  background: rgba(15, 23, 42, 0.85) !important;
+  color: #f1f5f9 !important;
+  font-family: inherit !important;
+  font-size: 12px !important;
+}
+
+.toolkit-rh-ws-select:focus-visible,
+.toolkit-rh-ws-input:focus-visible,
+.toolkit-rh-ws-btn:focus-visible {
+  outline: 2px solid #38bdf8 !important;
+  outline-offset: 2px !important;
+}
+
+.toolkit-rh-ws-status {
+  margin: 0 !important;
+  font-size: 11px !important;
+  color: #bae6fd !important;
+  min-height: 15px !important;
+}
+
+.toolkit-rh-ws-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+.toolkit-rh-ws-btn {
+  appearance: none !important;
+  flex: 1 1 auto !important;
+  min-height: 28px !important;
+  padding: 4px 10px !important;
+  border-radius: 8px !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #f1f5f9 !important;
+  font-family: inherit !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  cursor: pointer !important;
+}
+
+.toolkit-rh-ws-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16) !important;
+}
+
+.toolkit-rh-ws-btn.toolkit-rh-ws-run {
+  border-color: rgba(56, 189, 248, 0.55) !important;
+  background: rgba(56, 189, 248, 0.2) !important;
+  color: #e0f2fe !important;
+}
+
+.toolkit-rh-ws-btn.toolkit-rh-ws-run:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.32) !important;
+}
+
+.toolkit-rh-ws-btn:disabled {
+  opacity: 0.45 !important;
+  cursor: not-allowed !important;
 }

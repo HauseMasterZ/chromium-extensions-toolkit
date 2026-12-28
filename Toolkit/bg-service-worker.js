@@ -4621,6 +4621,92 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       );
       try { sendResponse({ ok: true }); } catch {}
       return false;
+    case 'reddit_postrewind_fetch':
+      proxyPostRewindFetch(msg.username, msg.mode, {
+        requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+        runId: Number.isFinite(Number(msg.runId)) ? Number(msg.runId) : 0,
+        tabId: sender?.tab?.id ?? null
+      })
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          const aborted = err?.name === 'AbortError';
+          try {
+            sendResponse({
+              ok: false,
+              aborted,
+              status: 0,
+              retryAfterMs: 0,
+              contentType: '',
+              json: null,
+              error: aborted ? 'Aborted' : (err?.message || 'PostRewind fetch failed')
+            });
+          } catch {}
+        });
+      return true;
+    case 'get_reddit_websearch_config':
+      getRedditWebSearchConfig()
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try {
+            sendResponse({
+              ok: false,
+              configured: false,
+              provider: 'exa',
+              exaConfigured: false,
+              exaSuffix: '',
+              tavilyConfigured: false,
+              tavilySuffix: '',
+              error: err?.message || 'Failed to read search config'
+            });
+          } catch {}
+        });
+      return true;
+    case 'save_reddit_websearch_key':
+      saveRedditWebSearchKey(msg.provider, msg.apiKey)
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to save key' }); } catch {}
+        });
+      return true;
+    case 'clear_reddit_websearch_key':
+      clearRedditWebSearchKey(msg.provider)
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to clear key' }); } catch {}
+        });
+      return true;
+    case 'reddit_websearch_fetch':
+      proxyRedditWebSearchFetch(msg.username, msg.provider, {
+        requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+        runId: Number.isFinite(Number(msg.runId)) ? Number(msg.runId) : 0,
+        tabId: sender?.tab?.id ?? null
+      })
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          const aborted = err?.name === 'AbortError';
+          try {
+            sendResponse({
+              ok: false,
+              aborted,
+              status: 0,
+              retryAfterMs: 0,
+              provider: msg.provider === 'tavily' ? 'tavily' : 'exa',
+              json: null,
+              error: aborted ? 'Aborted' : (err?.message || 'Web search failed')
+            });
+          } catch {}
+        });
+      return true;
   }
 });
 
@@ -4628,8 +4714,13 @@ const REDDIT_MODERN_HOSTS = new Set(['www.reddit.com', 'reddit.com', 'sh.reddit.
 const REDDIT_ARCHIVE_ALLOWLIST = [
   { origin: 'https://arctic-shift.photon-reddit.com', pathPrefix: '/api/' },
   { origin: 'https://api.pullpush.io', pathPrefix: '/reddit/search/' },
-  { origin: 'https://think-pol.com', pathPrefix: '/api/tp/user/' }
+  { origin: 'https://api.reddit.com', pathPrefix: '/search' },
+  { origin: 'https://api.reddit.com', pathPrefix: '/r/' }
 ];
+const REDDIT_WEBSEARCH_KEYS_STORAGE = 'redditWebSearchKeys';
+const POSTREWIND_API_URL = 'https://postrewind.com/api/search/reddit';
+const EXA_SEARCH_API_URL = 'https://api.exa.ai/search';
+const TAVILY_SEARCH_API_URL = 'https://api.tavily.com/search';
 const redditHistoryRequests = new Map();
 
 function abortRedditHistoryRequests(tabId, runId = null) {
@@ -4776,7 +4867,6 @@ async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
     const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
     const cfCacheStatus = String(res.headers.get('cf-cache-status') || '').toUpperCase();
     const contentType = String(res.headers.get('content-type') || '').toLowerCase();
-    const tpRemaining = String(res.headers.get('x-tp-remaining') || '').trim();
 
     if (!res.ok) {
       return {
@@ -4786,7 +4876,6 @@ async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
         retryAfterMs,
         cfCacheStatus,
         contentType,
-        tpRemaining,
         json: null,
         error: `HTTP ${res.status}`
       };
@@ -4800,7 +4889,6 @@ async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
         retryAfterMs,
         cfCacheStatus,
         contentType,
-        tpRemaining,
         json: null,
         error: `Unexpected content-type: ${contentType || 'unknown'}`
       };
@@ -4814,7 +4902,6 @@ async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
       retryAfterMs,
       cfCacheStatus,
       contentType,
-      tpRemaining,
       json,
       error: ''
     };
@@ -4827,9 +4914,317 @@ async function proxyRedditArchiveFetch(rawUrl, meta = {}) {
       retryAfterMs: 0,
       cfCacheStatus: '',
       contentType: '',
-      tpRemaining: '',
       json: null,
       error: aborted ? 'Aborted' : (err?.message || 'Archive fetch failed')
+    };
+  } finally {
+    if (reqId) {
+      redditHistoryRequests.delete(reqId);
+    }
+  }
+}
+
+async function proxyPostRewindFetch(rawUsername, rawMode, meta = {}) {
+  const username = typeof rawUsername === 'string' ? rawUsername.trim() : '';
+  const mode = rawMode === 'posts' || rawMode === 'comments' ? rawMode : '';
+  if (!username || !/^[A-Za-z0-9_-]+$/.test(username) || !mode) {
+    return {
+      ok: false,
+      aborted: false,
+      status: 0,
+      retryAfterMs: 0,
+      contentType: '',
+      json: null,
+      error: 'Invalid PostRewind parameters'
+    };
+  }
+
+  const controller = new AbortController();
+  const reqId = meta.requestId || '';
+  if (reqId) {
+    redditHistoryRequests.set(reqId, {
+      controller,
+      tabId: meta.tabId ?? null,
+      runId: Number.isFinite(Number(meta.runId)) ? Number(meta.runId) : 0
+    });
+  }
+
+  try {
+    const res = await fetch(POSTREWIND_API_URL, {
+      method: 'POST',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Origin: 'https://postrewind.com',
+        Referer: 'https://postrewind.com/reddit'
+      },
+      body: JSON.stringify({
+        query: {
+          platform: 'reddit',
+          target: { kind: 'author', name: username },
+          mode,
+          display: { removedOnly: false }
+        },
+        cursor: null
+      }),
+      signal: controller.signal
+    });
+    const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        aborted: false,
+        status: res.status,
+        retryAfterMs,
+        contentType,
+        json: null,
+        error: `HTTP ${res.status}`
+      };
+    }
+
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        aborted: false,
+        status: res.status,
+        retryAfterMs,
+        contentType,
+        json: null,
+        error: `Unexpected content-type: ${contentType || 'unknown'}`
+      };
+    }
+
+    const json = await res.json();
+    return {
+      ok: true,
+      aborted: false,
+      status: res.status,
+      retryAfterMs,
+      contentType,
+      json,
+      error: ''
+    };
+  } catch (err) {
+    const aborted = err?.name === 'AbortError' || controller.signal.aborted;
+    return {
+      ok: false,
+      aborted,
+      status: 0,
+      retryAfterMs: 0,
+      contentType: '',
+      json: null,
+      error: aborted ? 'Aborted' : (err?.message || 'PostRewind fetch failed')
+    };
+  } finally {
+    if (reqId) {
+      redditHistoryRequests.delete(reqId);
+    }
+  }
+}
+
+function normalizeWebSearchProvider(raw) {
+  return raw === 'tavily' ? 'tavily' : 'exa';
+}
+
+function maskApiKeySuffix(key) {
+  if (typeof key !== 'string') return '';
+  const trimmed = key.trim();
+  return trimmed ? trimmed.slice(-4) : '';
+}
+
+async function readRedditWebSearchStore() {
+  const res = await chrome.storage.local.get({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: null });
+  const raw = res?.[REDDIT_WEBSEARCH_KEYS_STORAGE];
+  return {
+    provider: normalizeWebSearchProvider(raw?.provider),
+    exaKey: typeof raw?.exaKey === 'string' ? raw.exaKey.trim() : '',
+    tavilyKey: typeof raw?.tavilyKey === 'string' ? raw.tavilyKey.trim() : ''
+  };
+}
+
+function formatWebSearchConfig(store) {
+  const activeKey = store.provider === 'tavily' ? store.tavilyKey : store.exaKey;
+  return {
+    ok: true,
+    configured: Boolean(activeKey),
+    provider: store.provider,
+    exaConfigured: Boolean(store.exaKey),
+    exaSuffix: maskApiKeySuffix(store.exaKey),
+    tavilyConfigured: Boolean(store.tavilyKey),
+    tavilySuffix: maskApiKeySuffix(store.tavilyKey)
+  };
+}
+
+async function getRedditWebSearchConfig() {
+  const store = await readRedditWebSearchStore();
+  return formatWebSearchConfig(store);
+}
+
+async function saveRedditWebSearchKey(rawProvider, rawKey) {
+  if (rawProvider !== 'exa' && rawProvider !== 'tavily') {
+    return { ok: false, error: 'Unsupported search provider' };
+  }
+  const store = await readRedditWebSearchStore();
+  const next = {
+    provider: rawProvider,
+    exaKey: store.exaKey,
+    tavilyKey: store.tavilyKey
+  };
+  if (typeof rawKey === 'string') {
+    const trimmed = rawKey.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'Enter an API key' };
+    }
+    if (rawProvider === 'tavily') next.tavilyKey = trimmed;
+    else next.exaKey = trimmed;
+  }
+  await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: next });
+  return formatWebSearchConfig(next);
+}
+
+async function clearRedditWebSearchKey(rawProvider) {
+  const store = await readRedditWebSearchStore();
+  const next = {
+    provider: store.provider,
+    exaKey: store.exaKey,
+    tavilyKey: store.tavilyKey
+  };
+  if (rawProvider === 'exa') {
+    next.exaKey = '';
+  } else if (rawProvider === 'tavily') {
+    next.tavilyKey = '';
+  } else {
+    next.exaKey = '';
+    next.tavilyKey = '';
+  }
+  await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: next });
+  return formatWebSearchConfig(next);
+}
+
+async function proxyRedditWebSearchFetch(rawUsername, rawProvider, meta = {}) {
+  const username = typeof rawUsername === 'string' ? rawUsername.trim() : '';
+  if (!username || !/^[A-Za-z0-9_-]+$/.test(username)) {
+    return {
+      ok: false,
+      aborted: false,
+      status: 0,
+      retryAfterMs: 0,
+      provider: normalizeWebSearchProvider(rawProvider),
+      json: null,
+      error: 'Invalid username'
+    };
+  }
+
+  const store = await readRedditWebSearchStore();
+  const provider = rawProvider === 'exa' || rawProvider === 'tavily' ? rawProvider : store.provider;
+  const apiKey = provider === 'tavily' ? store.tavilyKey : store.exaKey;
+  if (!apiKey) {
+    return {
+      ok: false,
+      aborted: false,
+      status: 0,
+      retryAfterMs: 0,
+      provider,
+      json: null,
+      error: `No ${provider === 'tavily' ? 'Tavily' : 'Exa'} API key configured`
+    };
+  }
+
+  const controller = new AbortController();
+  const reqId = meta.requestId || '';
+  if (reqId) {
+    redditHistoryRequests.set(reqId, {
+      controller,
+      tabId: meta.tabId ?? null,
+      runId: Number.isFinite(Number(meta.runId)) ? Number(meta.runId) : 0
+    });
+  }
+
+  try {
+    const endpoint = provider === 'tavily' ? TAVILY_SEARCH_API_URL : EXA_SEARCH_API_URL;
+    const headers = provider === 'tavily'
+      ? {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${apiKey}`
+        }
+      : {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-api-key': apiKey
+        };
+    // Exa rejects includeDomains on type "lite"; omit type to use default "auto".
+    const body = provider === 'tavily'
+      ? JSON.stringify({
+          query: `"${username}"`,
+          include_domains: ['reddit.com'],
+          search_depth: 'basic'
+        })
+      : JSON.stringify({
+          query: `site:reddit.com "${username}"`,
+          includeDomains: ['reddit.com'],
+          contents: { highlights: true }
+        });
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers,
+      body,
+      signal: controller.signal
+    });
+    const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        aborted: false,
+        status: res.status,
+        retryAfterMs,
+        provider,
+        json: null,
+        error: `HTTP ${res.status}`
+      };
+    }
+
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        aborted: false,
+        status: res.status,
+        retryAfterMs,
+        provider,
+        json: null,
+        error: `Unexpected content-type: ${contentType || 'unknown'}`
+      };
+    }
+
+    const json = await res.json();
+    return {
+      ok: true,
+      aborted: false,
+      status: res.status,
+      retryAfterMs,
+      provider,
+      json,
+      error: ''
+    };
+  } catch (err) {
+    const aborted = err?.name === 'AbortError' || controller.signal.aborted;
+    return {
+      ok: false,
+      aborted,
+      status: 0,
+      retryAfterMs: 0,
+      provider,
+      json: null,
+      error: aborted ? 'Aborted' : (err?.message || 'Web search failed')
     };
   } finally {
     if (reqId) {
