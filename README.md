@@ -4,15 +4,51 @@
 </p>
 
 Features
-- [YT Float](https://github.com/HauseMasterZ/youtube_floating_search)
-- [NewTab](https://github.com/HauseMasterZ/chromium-newtab-extension)
-- [CopyOnSelect](https://github.com/HauseMasterZ/copy-on-select)
-- [YTMusicAudio](https://github.com/HauseMasterZ/yt-music-audio)
-- [PasteGo](https://github.com/HauseMasterZ/paste-go) Note: Change default shortcuts by going to ```chrome://extensions/shortcuts```
-- [Whatsapp Wide Layout](https://github.com/HauseMasterZ/WhatsApp-Web-Style-Tweaks)
-- [Whatsapp Virtual Cam](https://github.com/HauseMasterZ/whatsapp-spoof-video)
-- [AutoDarkMode](https://github.com/HauseMasterZ/auto-dark-mode) Note: Change default shortcuts by going to ```chrome://extensions/shortcuts```
-- Per tab volume control
+- Custom new tab page
+- Tab group launchers
+- Word clock display
+- Local weather display
+- Hardware telemetry panel
+- Monitor hardware controls
+- Wireless mouse controls
+- Per monitor default zoom
+- Per monitor incognito zoom
+- Tab volume control
+- Custom video seek step
+- On demand dark mode
+- Auto copy selected text
+- Alt select clipboard paste
+- Force copy override
+- Force paste override
+- Floating video search bar
+- Automatic theater mode toggle
+- Audio only music mode
+- Wide chat web layout
+- Virtual webcam stream spoofing
+- Paste and go shortcut
+- Clipboard video search shortcut
+- Clipboard incognito search shortcut
+- Clipboard reverse image search
+- Reverse phone number lookup
+- Product price history lookup
+- Temporary email inbox client
+- Signup credential generator
+- Signup form autofill
+- Verification email inbox watcher
+- URL shortener resolver
+- URL tracking parameter stripper
+- Copy clean URL shortcut
+- Copy raw link address
+- Link security scanning
+- Duplicate active tab shortcut
+- Close other tabs shortcut
+- Close all windows shortcut
+- Clear browsing data shortcut
+- Sleep background tabs shortcut
+- Restore closed window shortcut
+- Snap tab across monitors
+- Bulk AI thread deletion
+- Forum user history viewer
 
 # INSTALLATION
 - Download zip by using [this link](https://github.com/HauseMasterZ/chromium-extensions-toolkit/releases/latest/download/Toolkit.zip)
