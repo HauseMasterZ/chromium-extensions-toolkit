@@ -99,10 +99,16 @@
     if (!rawUrl || !THREAD_RPC_RE.test(rawUrl)) return;
     try {
       const parsed = new URL(rawUrl, window.location.origin);
-      if (/\/DeleteThreads\/?$/i.test(parsed.pathname)) {
+      const isDeleteRpc = /\/DeleteThreads\/?$/i.test(parsed.pathname);
+      if (isDeleteRpc) {
         rpcMeta.endpointPath = parsed.pathname;
+        const deleteXsrf = parsed.searchParams.get('xsrf');
+        if (deleteXsrf) {
+          rpcMeta.xsrf = deleteXsrf;
+          rpcMeta.xsrfKey = null;
+        }
       }
-      const keys = ['authuser', 'fmt', 'xsrf', 'msc', 'opi', 'aep', 'source', 'udm'];
+      const keys = ['authuser', 'fmt', 'msc', 'opi', 'aep', 'source', 'udm'];
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const v = parsed.searchParams.get(k);
