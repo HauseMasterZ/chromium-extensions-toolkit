@@ -31,6 +31,7 @@
   const DEFAULT_OPI = '89978449';
   const DEFAULT_XSGE = '2,isrpe=1,hcs=1';
   const XSRF_PRIORITY_KEYS = ['ahxKmf', 'sYMMbb'];
+  const XSRF_KEY_CACHE_NAME = 'toolkit_gaim_xsrf_key';
   const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
   const THREAD_RPC_RE = /AimThreadsService\/|ListThreads|UpdateThreads|DeleteThreads/i;
   const TOKEN_CAPTURE_RE = /ListThreads|UpdateThreads|AimThreadsService\//i;
@@ -42,6 +43,7 @@
     authuser: null,
     fmt: null,
     xsrf: null,
+    xsrfKey: null,
     msc: null,
     opi: null,
     aep: null,
@@ -50,6 +52,7 @@
     xSgE: null
   };
 
+  let lastAnchorThreadId = null;
   let isDeleting = false;
   let toastEl = null;
   let toastTimer = null;
@@ -254,7 +257,7 @@
       return;
     }
     const label = count === 1 ? '1 thread selected' : `${count} threads selected`;
-    showToast(`${label} - press Delete to remove, Esc to cancel`, 'active', 0);
+    showToast(`${label} - Delete to remove, Shift+Click range, Esc to cancel`, 'active', 0);
   }
 
   function isEditableTarget(target) {
@@ -354,27 +357,61 @@
       markRowSelected(rowEl, false);
     }
     selectedThreads.clear();
+    lastAnchorThreadId = null;
+  }
+
+  function readCachedXsrfKey() {
+    if (rpcMeta.xsrfKey) return rpcMeta.xsrfKey;
+    try {
+      const fromLocal = window.localStorage?.getItem(XSRF_KEY_CACHE_NAME);
+      if (fromLocal) {
+        rpcMeta.xsrfKey = fromLocal;
+        return fromLocal;
+      }
+    } catch {}
+    try {
+      const fromSession = window.sessionStorage?.getItem(XSRF_KEY_CACHE_NAME);
+      if (fromSession) {
+        rpcMeta.xsrfKey = fromSession;
+        return fromSession;
+      }
+    } catch {}
+    return '';
+  }
+
+  function writeCachedXsrfKey(key) {
+    if (!key || typeof key !== 'string') return;
+    rpcMeta.xsrfKey = key;
+    try {
+      window.localStorage?.setItem(XSRF_KEY_CACHE_NAME, key);
+    } catch {}
+    try {
+      window.sessionStorage?.setItem(XSRF_KEY_CACHE_NAME, key);
+    } catch {}
   }
 
   function collectXsrfCandidates() {
     const list = [];
     const seen = new Set();
-    const push = (val) => {
+    const push = (key, val) => {
       if (typeof val !== 'string') return;
       const trimmed = val.trim();
       if (!trimmed || seen.has(trimmed)) return;
       seen.add(trimmed);
-      list.push(trimmed);
+      list.push({ key: key || null, token: trimmed });
     };
-    push(rpcMeta.xsrf);
+    push(rpcMeta.xsrfKey, rpcMeta.xsrf);
     const xsrfObj = window.google?.xsrf;
     if (xsrfObj && typeof xsrfObj === 'object') {
+      const cachedKey = readCachedXsrfKey();
+      if (cachedKey) push(cachedKey, xsrfObj[cachedKey]);
       for (let i = 0; i < XSRF_PRIORITY_KEYS.length; i++) {
-        push(xsrfObj[XSRF_PRIORITY_KEYS[i]]);
+        const pk = XSRF_PRIORITY_KEYS[i];
+        push(pk, xsrfObj[pk]);
       }
-      const vals = Object.values(xsrfObj);
-      for (let i = 0; i < vals.length; i++) {
-        push(vals[i]);
+      const entries = Object.entries(xsrfObj);
+      for (let i = 0; i < entries.length; i++) {
+        push(entries[i][0], entries[i][1]);
       }
     }
     return list;
@@ -429,6 +466,63 @@
       }
     }
     return found;
+  }
+
+  function getOrderedThreadRows(container) {
+    if (!container) return [];
+    const results = [];
+    const seen = new Set();
+    const pushRow = (threadId, rowEl) => {
+      if (!threadId || !rowEl || seen.has(threadId)) return;
+      seen.add(threadId);
+      results.push({ threadId, rowEl });
+    };
+
+    const rowNodes = container.querySelectorAll(ROW_CONTAINER_SEL);
+    for (let i = 0; i < rowNodes.length; i++) {
+      const row = rowNodes[i];
+      if (!container.contains(row)) continue;
+      pushRow(extractThreadIdFromElement(row), row);
+    }
+    if (results.length > 0) return results;
+
+    const fallbackNodes = container.querySelectorAll('[data-thread-id], [data-mtid], a[href*="mtid="]');
+    for (let i = 0; i < fallbackNodes.length; i++) {
+      const node = fallbackNodes[i];
+      if (!container.contains(node)) continue;
+      if (node.closest(MENU_GUARD_SEL)) continue;
+      pushRow(extractThreadIdFromElement(node), node);
+    }
+    return results;
+  }
+
+  function selectThreadRange(hit) {
+    if (!lastAnchorThreadId) {
+      selectedThreads.set(hit.threadId, hit.rowEl);
+      markRowSelected(hit.rowEl, true);
+      lastAnchorThreadId = hit.threadId;
+      return;
+    }
+    const ordered = getOrderedThreadRows(hit.container);
+    let anchorIdx = -1;
+    let targetIdx = -1;
+    for (let i = 0; i < ordered.length; i++) {
+      if (ordered[i].threadId === lastAnchorThreadId) anchorIdx = i;
+      if (ordered[i].threadId === hit.threadId) targetIdx = i;
+    }
+    if (anchorIdx === -1 || targetIdx === -1) {
+      selectedThreads.set(hit.threadId, hit.rowEl);
+      markRowSelected(hit.rowEl, true);
+      lastAnchorThreadId = hit.threadId;
+      return;
+    }
+    const lo = Math.min(anchorIdx, targetIdx);
+    const hi = Math.max(anchorIdx, targetIdx);
+    for (let i = lo; i <= hi; i++) {
+      const entry = ordered[i];
+      selectedThreads.set(entry.threadId, entry.rowEl);
+      markRowSelected(entry.rowEl, true);
+    }
   }
 
   async function executeBatchDelete() {
@@ -490,8 +584,8 @@
     let lastResult = { ok: false, status: 0, detail: 'Network error' };
     try {
       for (let i = 0; i < xsrfCandidates.length; i++) {
-        const xsrf = xsrfCandidates[i];
-        const url = buildDeleteUrl(xsrf);
+        const candidate = xsrfCandidates[i];
+        const url = buildDeleteUrl(candidate.token);
         try {
           const res = await origFetch(url, {
             method: 'POST',
@@ -503,27 +597,27 @@
           const text = await res.text().catch(() => '');
           lastResult = parseDeleteResponse(res.status, res.ok, text);
           if (lastResult.ok) {
-            rpcMeta.xsrf = xsrf;
+            rpcMeta.xsrf = candidate.token;
+            if (candidate.key) writeCachedXsrfKey(candidate.key);
             break;
           }
-          console.warn('[Toolkit GAIM] Multi-pair DeleteThreads attempt failed:', {
-            status: lastResult.status,
-            pairCount: pairs.length,
-            candidateIndex: i,
-            authuser: rpcMeta.authuser,
-            detail: lastResult.detail
-          });
+          if (typeof console.debug === 'function') {
+            console.debug(
+              `[Toolkit GAIM] DeleteThreads xsrf candidate #${i} (${candidate.key || 'live'}) failed: HTTP ${lastResult.status} (pairs=${pairs.length})`
+            );
+          }
         } catch (err) {
           lastResult = { ok: false, status: 0, detail: redactSecrets(err?.message || String(err)) };
-          console.warn('[Toolkit GAIM] Multi-pair DeleteThreads fetch error:', {
-            pairCount: pairs.length,
-            candidateIndex: i,
-            detail: lastResult.detail
-          });
+          if (typeof console.debug === 'function') {
+            console.debug(
+              `[Toolkit GAIM] DeleteThreads xsrf candidate #${i} (${candidate.key || 'live'}) network error: ${lastResult.detail}`
+            );
+          }
         }
       }
 
       if (lastResult.ok) {
+        const matchedSet = new Set(matchedIds);
         for (let i = 0; i < matchedIds.length; i++) {
           const id = matchedIds[i];
           const rows = findLiveRowsByThreadId(id);
@@ -534,12 +628,18 @@
           selectedThreads.delete(id);
           tokenMap.delete(id);
         }
+        if (lastAnchorThreadId && matchedSet.has(lastAnchorThreadId)) {
+          lastAnchorThreadId = null;
+        }
         if (missingIds.length > 0) {
           showToast(`Deleted ${matchedIds.length}; ${missingIds.length} missing token(s).`, 'warn', TOAST_DISMISS_MS);
         } else {
           showToast(`Deleted ${matchedIds.length} thread${matchedIds.length === 1 ? '' : 's'}.`, 'done', TOAST_DISMISS_MS);
         }
       } else {
+        console.log(
+          `[Toolkit GAIM] Multi-pair DeleteThreads failed after ${xsrfCandidates.length} candidate(s): HTTP ${lastResult.status || 'ERR'}, pairs=${pairs.length}, authuser=${rpcMeta.authuser ?? 'default'}, detail=${lastResult.detail}`
+        );
         showToast(
           `Multi-pair delete failed (HTTP ${lastResult.status || 'ERR'}). Check console.`,
           'error',
@@ -560,13 +660,13 @@
   }
 
   function onMouseDownCapture(e) {
-    if (e.button !== 0 || !e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.button !== 0 || (!e.ctrlKey && !e.shiftKey) || e.metaKey || e.altKey) return;
     if (!findThreadTarget(getEventTargetNode(e))) return;
     e.preventDefault();
   }
 
   function onClickCapture(e) {
-    if (e.button !== 0 || !e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.button !== 0 || (!e.ctrlKey && !e.shiftKey) || e.metaKey || e.altKey) return;
     const hit = findThreadTarget(getEventTargetNode(e));
     if (!hit) return;
 
@@ -579,14 +679,19 @@
       return;
     }
 
-    const existingRow = selectedThreads.get(hit.threadId);
-    if (existingRow) {
-      markRowSelected(existingRow, false);
-      markRowSelected(hit.rowEl, false);
-      selectedThreads.delete(hit.threadId);
+    if (e.shiftKey) {
+      selectThreadRange(hit);
     } else {
-      selectedThreads.set(hit.threadId, hit.rowEl);
-      markRowSelected(hit.rowEl, true);
+      const existingRow = selectedThreads.get(hit.threadId);
+      if (existingRow) {
+        markRowSelected(existingRow, false);
+        markRowSelected(hit.rowEl, false);
+        selectedThreads.delete(hit.threadId);
+      } else {
+        selectedThreads.set(hit.threadId, hit.rowEl);
+        markRowSelected(hit.rowEl, true);
+      }
+      lastAnchorThreadId = hit.threadId;
     }
     showSelectionToast();
   }
