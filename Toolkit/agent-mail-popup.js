@@ -885,6 +885,15 @@
       background: transparent;
       padding-left: 3px;
     }
+    .domain-input-wrap.is-full-email {
+      padding-left: 0;
+    }
+    .domain-input-wrap.is-full-email .domain-prefix {
+      display: none;
+    }
+    .domain-input-wrap.is-full-email .field.domain-field {
+      padding-left: 9px;
+    }
     .combos-box {
       padding: 12px;
       display: flex;
@@ -1060,11 +1069,11 @@
                 <span style="font-weight: 700;">Signup Alias Domain</span>
                 <span class="badge" id="signupDomainBadge">Default</span>
               </div>
-              <div class="muted">Catch-all domain used by the Generate Signup Credentials shortcut. Blank resets to default.</div>
+              <div class="muted">Domain, full email, or regex alias for Generate Signup Credentials. Blank unsets.</div>
               <div class="row">
                 <div class="domain-input-wrap">
                   <span class="domain-prefix">@</span>
-                  <input type="text" class="field domain-field" id="inputSignupDomain" placeholder="work.example.com" autocomplete="off" spellcheck="false">
+                  <input type="text" class="field domain-field" id="inputSignupDomain" placeholder="work.example.com or user+.*@example.com" autocomplete="off" spellcheck="false">
                 </div>
                 <button type="button" class="btn primary" id="btnSaveDomain">Save</button>
               </div>
@@ -2887,25 +2896,39 @@
       }
     });
 
+    const syncSignupDomainPrefix = () => {
+      const wrap = el.inputSignupDomain?.closest('.domain-input-wrap');
+      if (!wrap || !el.inputSignupDomain) return;
+      const val = el.inputSignupDomain.value.trim();
+      const isFullEmail = val.includes('@') && !/^@+[^@]*$/.test(val);
+      wrap.classList.toggle('is-full-email', isFullEmail);
+    };
+
     const applySignupDomain = (res) => {
       if (!res || !res.ok) return;
       const domain = typeof res.domain === 'string' ? res.domain : '';
       const defaultDomain = typeof res.defaultDomain === 'string' ? res.defaultDomain : '';
       const isDefault = Boolean(res.isDefault || !domain || (defaultDomain && domain === defaultDomain));
       if (el.inputSignupDomain) {
-        el.inputSignupDomain.placeholder = defaultDomain || 'work.example.com';
+        el.inputSignupDomain.placeholder = defaultDomain || 'work.example.com or user+.*@example.com';
         el.inputSignupDomain.value = isDefault && !defaultDomain ? '' : (isDefault ? '' : domain);
+        syncSignupDomainPrefix();
       }
       if (el.signupDomainBadge) {
         if (!domain) {
           el.signupDomainBadge.textContent = 'Unset';
           el.signupDomainBadge.className = 'badge';
+        } else if (res.mode === 'pattern' || res.hasWildcard) {
+          el.signupDomainBadge.textContent = 'Pattern';
+          el.signupDomainBadge.className = 'badge ok';
         } else {
           el.signupDomainBadge.textContent = isDefault ? 'Default' : 'Custom';
           el.signupDomainBadge.className = `badge${isDefault ? '' : ' ok'}`;
         }
       }
     };
+
+    el.inputSignupDomain?.addEventListener('input', syncSignupDomainPrefix);
 
     const loadSignupDomain = async () => {
       const res = await sendMessage({ action: 'signup_email_domain_get' });

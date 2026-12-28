@@ -2277,6 +2277,13 @@ const SIGNUP_PASSWORD_LOWER = 'abcdefghijklmnopqrstuvwxyz';
 const SIGNUP_PASSWORD_DIGITS = '0123456789';
 const SIGNUP_PASSWORD_SPECIALS = '!@#$%';
 const SIGNUP_EMAIL_CHARSET = SIGNUP_PASSWORD_LOWER + SIGNUP_PASSWORD_DIGITS;
+const SIGNUP_WILDCARD_ESCAPE_CHARSETS = {
+  d: SIGNUP_PASSWORD_DIGITS,
+  D: SIGNUP_PASSWORD_LOWER + SIGNUP_PASSWORD_UPPER,
+  w: SIGNUP_PASSWORD_LOWER + SIGNUP_PASSWORD_DIGITS + '_',
+  W: '._-'
+};
+const SIGNUP_EMAIL_LOCAL_SPECIAL_OK = new Set("!#$%&'*+-/=?^_`{|}~.".split(''));
 const SIGNUP_PASSWORD_ALL = SIGNUP_PASSWORD_UPPER + SIGNUP_PASSWORD_LOWER + SIGNUP_PASSWORD_DIGITS + SIGNUP_PASSWORD_SPECIALS;
 const SIGNUP_MAIL_WATCH_TIMEOUT_MS = 25000;
 
@@ -2456,16 +2463,272 @@ async function deleteSignupCombo(id) {
   return res;
 }
 
-function normalizeSignupEmailDomain(raw) {
-  const cleaned = String(raw || '')
-    .trim()
-    .replace(/^@+/, '')
-    .replace(/\.+$/, '')
-    .toLowerCase();
-  if (!cleaned || !SIGNUP_EMAIL_DOMAIN_RE.test(cleaned)) {
-    return DEFAULT_SIGNUP_EMAIL_DOMAIN;
+function isValidSignupLocalLiteralChar(ch) {
+  if (!ch || /\s/.test(ch) || ch === '@') return false;
+  return /[a-zA-Z0-9]/.test(ch) || SIGNUP_EMAIL_LOCAL_SPECIAL_OK.has(ch);
+}
+
+function dedupeCharset(chars) {
+  return [...new Set(chars)].join('');
+}
+
+function parseSignupCharClass(str, startIdx) {
+  let i = startIdx + 1;
+  if (i >= str.length) return { error: 'Unclosed character class.' };
+  const negated = str[i] === '^';
+  if (negated) i++;
+
+  const collected = [];
+  const readClassUnit = () => {
+    if (i >= str.length) return { error: 'Unclosed character class.' };
+    if (str[i] === '\\') {
+      i++;
+      if (i >= str.length) return { error: 'Trailing backslash in character class.' };
+      const esc = str[i++];
+      if (SIGNUP_WILDCARD_ESCAPE_CHARSETS[esc]) {
+        return { chars: SIGNUP_WILDCARD_ESCAPE_CHARSETS[esc], isRangeEndpoint: false };
+      }
+      return { chars: esc, isRangeEndpoint: true };
+    }
+    const ch = str[i++];
+    return { chars: ch, isRangeEndpoint: true };
+  };
+
+  while (i < str.length && str[i] !== ']') {
+    const unit = readClassUnit();
+    if (unit.error) return unit;
+
+    if (unit.isRangeEndpoint && i + 1 < str.length && str[i] === '-' && str[i + 1] !== ']') {
+      i++; // consume '-'
+      const endUnit = readClassUnit();
+      if (endUnit.error) return endUnit;
+      if (!endUnit.isRangeEndpoint) {
+        return { error: 'Invalid character range.' };
+      }
+      const startCode = unit.chars.charCodeAt(0);
+      const endCode = endUnit.chars.charCodeAt(0);
+      if (endCode < startCode) {
+        return { error: 'Character range out of order.' };
+      }
+      for (let code = startCode; code <= endCode; code++) {
+        const ch = String.fromCharCode(code);
+        if (isValidSignupLocalLiteralChar(ch)) collected.push(ch);
+      }
+    } else {
+      for (const ch of unit.chars) {
+        if (isValidSignupLocalLiteralChar(ch)) collected.push(ch);
+      }
+    }
   }
-  return cleaned;
+
+  if (i >= str.length || str[i] !== ']') {
+    return { error: 'Unclosed character class.' };
+  }
+  i++; // consume ']'
+
+  let charset = '';
+  if (negated) {
+    const excluded = new Set(collected);
+    charset = [...SIGNUP_EMAIL_CHARSET].filter((c) => !excluded.has(c)).join('');
+  } else {
+    charset = dedupeCharset(collected);
+  }
+  if (!charset) {
+    return { error: 'Character class matches no valid email characters.' };
+  }
+
+  return { token: { kind: 'charset', charset }, nextIdx: i };
+}
+
+function parseSignupQuantifier(str, startIdx, allowSimpleQuantifiers) {
+  if (startIdx >= str.length) return null;
+  const ch = str[startIdx];
+  if (allowSimpleQuantifiers && (ch === '*' || ch === '+')) {
+    return { min: SIGNUP_EMAIL_LOCAL_LENGTH, max: SIGNUP_EMAIL_LOCAL_LENGTH, nextIdx: startIdx + 1 };
+  }
+  if (allowSimpleQuantifiers && ch === '?') {
+    return { min: 0, max: 1, nextIdx: startIdx + 1 };
+  }
+  if (ch === '{') {
+    const match = /^\{(\d+)(?:,(\d*))?\}/.exec(str.slice(startIdx));
+    if (!match) return { error: 'Invalid quantifier syntax.' };
+    const min = Number(match[1]);
+    if (!Number.isInteger(min) || min < 0) return { error: 'Invalid quantifier value.' };
+    let max = min;
+    if (match[2] !== undefined) {
+      if (match[2] === '') {
+        max = min + SIGNUP_EMAIL_LOCAL_LENGTH;
+      } else {
+        max = Number(match[2]);
+        if (!Number.isInteger(max) || max < min) return { error: 'Invalid quantifier range.' };
+      }
+    }
+    return { min, max, nextIdx: startIdx + match[0].length };
+  }
+  return null;
+}
+
+function parseSignupLocalSequence(str, startIdx, stopAtParen, depth = 0) {
+  if (depth > 8) return { error: 'Pattern nesting too deep.' };
+  const tokens = [];
+  let hasWildcard = false;
+  let i = startIdx;
+
+  while (i < str.length) {
+    const ch = str[i];
+    if (stopAtParen && (ch === '|' || ch === ')')) {
+      break;
+    }
+
+    let token = null;
+    let isRegexAtom = false;
+
+    if (ch === '\\') {
+      if (i + 1 >= str.length) return { error: 'Trailing backslash in pattern.' };
+      const esc = str[i + 1];
+      i += 2;
+      if (SIGNUP_WILDCARD_ESCAPE_CHARSETS[esc]) {
+        token = { kind: 'charset', charset: SIGNUP_WILDCARD_ESCAPE_CHARSETS[esc] };
+        isRegexAtom = true;
+        hasWildcard = true;
+      } else if (isValidSignupLocalLiteralChar(esc)) {
+        token = { kind: 'literal', value: esc };
+      } else {
+        return { error: `Invalid escaped character: \\${esc}` };
+      }
+    } else if (ch === '[') {
+      const cls = parseSignupCharClass(str, i);
+      if (cls.error) return cls;
+      token = cls.token;
+      i = cls.nextIdx;
+      isRegexAtom = true;
+      hasWildcard = true;
+    } else if (ch === '(') {
+      i++;
+      if (str.slice(i, i + 2) === '?:') i += 2;
+      const branches = [];
+      while (true) {
+        const branch = parseSignupLocalSequence(str, i, true, depth + 1);
+        if (branch.error) return branch;
+        branches.push(branch.tokens);
+        i = branch.nextIdx;
+        if (i >= str.length) return { error: 'Unclosed group in pattern.' };
+        if (str[i] === '|') {
+          i++;
+          continue;
+        }
+        if (str[i] === ')') {
+          i++;
+          break;
+        }
+      }
+      token = { kind: 'group', branches };
+      isRegexAtom = true;
+      hasWildcard = true;
+    } else if (ch === ')') {
+      return { error: 'Unmatched closing parenthesis.' };
+    } else if (ch === '}') {
+      return { error: 'Unmatched closing brace.' };
+    } else if (ch === '{') {
+      return { error: 'Quantifier has no preceding character.' };
+    } else if (ch === '*') {
+      token = { kind: 'charset', charset: SIGNUP_EMAIL_CHARSET, min: SIGNUP_EMAIL_LOCAL_LENGTH, max: SIGNUP_EMAIL_LOCAL_LENGTH };
+      i++;
+      hasWildcard = true;
+      tokens.push(token);
+      continue;
+    } else if (ch === '.' && i + 1 < str.length && '*+?{'.includes(str[i + 1])) {
+      token = { kind: 'charset', charset: SIGNUP_EMAIL_CHARSET };
+      i++;
+      isRegexAtom = true;
+      hasWildcard = true;
+    } else if (isValidSignupLocalLiteralChar(ch)) {
+      token = { kind: 'literal', value: ch };
+      i++;
+    } else {
+      return { error: `Invalid character in email local part: ${ch}` };
+    }
+
+    const quant = parseSignupQuantifier(str, i, isRegexAtom);
+    if (quant && quant.error) return quant;
+    if (quant) {
+      token.min = quant.min;
+      token.max = quant.max;
+      i = quant.nextIdx;
+      hasWildcard = true;
+    } else {
+      token.min = 1;
+      token.max = 1;
+    }
+
+    tokens.push(token);
+  }
+
+  return { tokens, nextIdx: i, hasWildcard };
+}
+
+function expandSignupLocalTokens(tokens) {
+  let out = '';
+  for (const token of tokens) {
+    const min = token.min ?? 1;
+    const max = token.max ?? 1;
+    const count = max > min ? (min + cryptoRandomInt(max - min + 1)) : min;
+    for (let n = 0; n < count; n++) {
+      if (token.kind === 'literal') {
+        out += token.value;
+      } else if (token.kind === 'charset') {
+        out += cryptoPickChar(token.charset);
+      } else if (token.kind === 'group') {
+        const branch = token.branches[cryptoRandomInt(token.branches.length)];
+        out += expandSignupLocalTokens(branch);
+      }
+    }
+  }
+  return out;
+}
+
+function parseSignupEmailDomainInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return { valid: true, mode: 'empty', value: '' };
+  }
+
+  // Bare domain (with optional leading @, e.g. work.example.com or @work.example.com)
+  const atIdx = trimmed.lastIndexOf('@');
+  if (atIdx === -1 || /^@+[^@]+$/.test(trimmed)) {
+    const domain = trimmed.replace(/^@+/, '').replace(/\.+$/, '').toLowerCase();
+    if (!domain || !SIGNUP_EMAIL_DOMAIN_RE.test(domain)) {
+      return { valid: false, error: 'Enter a valid domain, email, or regex pattern (e.g. example.com, user@example.com, or user+\\d{4}@example.com).' };
+    }
+    return { valid: true, mode: 'domain', value: domain, domain, hasWildcard: false };
+  }
+
+  // Full email or wildcard pattern (local@domain)
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1).replace(/\.+$/, '').toLowerCase();
+  if (!local || !domain || !SIGNUP_EMAIL_DOMAIN_RE.test(domain)) {
+    return { valid: false, error: 'Enter a valid domain, email, or regex pattern (e.g. example.com, user@example.com, or user+\\d{4}@example.com).' };
+  }
+
+  const parsedLocal = parseSignupLocalSequence(local, 0, false, 0);
+  if (parsedLocal.error) {
+    return { valid: false, error: parsedLocal.error };
+  }
+
+  return {
+    valid: true,
+    mode: parsedLocal.hasWildcard ? 'pattern' : 'email',
+    value: `${local}@${domain}`,
+    local,
+    domain,
+    hasWildcard: parsedLocal.hasWildcard,
+    tokens: parsedLocal.tokens
+  };
+}
+
+function normalizeSignupEmailDomain(raw) {
+  const parsed = parseSignupEmailDomainInput(raw);
+  return parsed.valid ? parsed.value : DEFAULT_SIGNUP_EMAIL_DOMAIN;
 }
 
 async function getSignupEmailDomain() {
@@ -2496,12 +2759,27 @@ function cryptoPickChar(charset) {
 }
 
 function generateRandomSignupEmail(domain = DEFAULT_SIGNUP_EMAIL_DOMAIN) {
-  const resolvedDomain = normalizeSignupEmailDomain(domain);
+  const parsed = parseSignupEmailDomainInput(domain);
+  if (!parsed.valid || parsed.mode === 'empty') {
+    return '';
+  }
+  if (parsed.mode === 'email') {
+    return `${parsed.local}@${parsed.domain}`;
+  }
+  if (parsed.mode === 'pattern') {
+    let expanded = expandSignupLocalTokens(parsed.tokens);
+    if (!expanded) {
+      for (let i = 0; i < SIGNUP_EMAIL_LOCAL_LENGTH; i++) {
+        expanded += cryptoPickChar(SIGNUP_EMAIL_CHARSET);
+      }
+    }
+    return `${expanded}@${parsed.domain}`;
+  }
   let local = '';
   for (let i = 0; i < SIGNUP_EMAIL_LOCAL_LENGTH; i++) {
     local += cryptoPickChar(SIGNUP_EMAIL_CHARSET);
   }
-  return `${local}@${resolvedDomain}`;
+  return `${local}@${parsed.domain}`;
 }
 
 function generateSignupPassword() {
@@ -4298,9 +4576,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       getSignupEmailDomain()
         .then((domain) => {
           try {
+            const parsed = parseSignupEmailDomainInput(domain);
             sendResponse({
               ok: true,
               domain,
+              mode: parsed.mode || 'empty',
+              hasWildcard: Boolean(parsed.hasWildcard),
               defaultDomain: DEFAULT_SIGNUP_EMAIL_DOMAIN,
               isDefault: domain === DEFAULT_SIGNUP_EMAIL_DOMAIN
             });
@@ -4313,15 +4594,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'signup_email_domain_set':
       (async () => {
         const raw = typeof msg.domain === 'string' ? msg.domain : '';
-        const cleaned = raw.trim().replace(/^@+/, '').replace(/\.+$/, '').toLowerCase();
-        if (cleaned && !SIGNUP_EMAIL_DOMAIN_RE.test(cleaned)) {
-          return { ok: false, error: 'Enter a valid domain (for example, work.example.com).' };
+        const parsed = parseSignupEmailDomainInput(raw);
+        if (!parsed.valid) {
+          return { ok: false, error: parsed.error || 'Enter a valid domain, email, or regex pattern.' };
         }
-        const nextDomain = cleaned || DEFAULT_SIGNUP_EMAIL_DOMAIN;
+        const nextDomain = parsed.value || DEFAULT_SIGNUP_EMAIL_DOMAIN;
         await chrome.storage.local.set({ [SIGNUP_EMAIL_DOMAIN_STORAGE_KEY]: nextDomain });
         return {
           ok: true,
           domain: nextDomain,
+          mode: parsed.mode,
+          hasWildcard: Boolean(parsed.hasWildcard),
           defaultDomain: DEFAULT_SIGNUP_EMAIL_DOMAIN,
           isDefault: nextDomain === DEFAULT_SIGNUP_EMAIL_DOMAIN
         };
