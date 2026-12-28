@@ -3,7 +3,7 @@
   <img width="307" height="472" alt="image" src="https://github.com/user-attachments/assets/2caabf39-e401-491c-aaa0-f59275514db6" />
 </p>
 
-Bundles
+Features
 - [YT Float](https://github.com/HauseMasterZ/youtube_floating_search)
 - [NewTab](https://github.com/HauseMasterZ/chromium-newtab-extension)
 - [CopyOnSelect](https://github.com/HauseMasterZ/copy-on-select)
@@ -12,10 +12,7 @@ Bundles
 - [Whatsapp Wide Layout](https://github.com/HauseMasterZ/WhatsApp-Web-Style-Tweaks)
 - [Whatsapp Virtual Cam](https://github.com/HauseMasterZ/whatsapp-spoof-video)
 - [AutoDarkMode](https://github.com/HauseMasterZ/auto-dark-mode) Note: Change default shortcuts by going to ```chrome://extensions/shortcuts```
-- Bonus: Add per tab volume controls
-
-Into single bundle
-
+- Per tab volume control
 
 # INSTALLATION
 - Download zip by using [this link](https://github.com/HauseMasterZ/chromium-extensions-toolkit/releases/latest/download/Toolkit.zip)
