@@ -513,6 +513,86 @@
     return match ? normalizeBase36Id(match[1], 't3') : '';
   }
 
+  function extractCommentIdFromPermalink(permalink) {
+    if (!permalink) return '';
+    try {
+      const parsed = new URL(String(permalink), 'https://www.reddit.com');
+      const p = parsed.pathname || '';
+      const fullMatch = p.match(/\/comments\/[a-z0-9]+\/[^/]+\/([a-z0-9]+)(?:\/|$)/i);
+      if (fullMatch) return normalizeBase36Id(fullMatch[1], 't1');
+      const shortMatch = p.match(/\/comment\/([a-z0-9]+)(?:\/|$)/i);
+      if (shortMatch) return normalizeBase36Id(shortMatch[1], 't1');
+      return '';
+    } catch {
+      return '';
+    }
+  }
+
+  function isExactCommentPermalink(permalink, expectedCommentId = '') {
+    const cid = extractCommentIdFromPermalink(permalink);
+    if (!cid) return false;
+    if (!expectedCommentId) return true;
+    return cid === String(expectedCommentId).toLowerCase();
+  }
+
+  function ensureExactCommentPermalink(rawUrl, postId, commentId, subreddit = '') {
+    const normCommentId = normalizeBase36Id(commentId, 't1');
+    const cleanInput = rawUrl
+      ? sanitizeHttpUrl(String(rawUrl).startsWith('/') ? `https://www.reddit.com${rawUrl}` : String(rawUrl))
+      : '';
+    if (cleanInput && isExactCommentPermalink(cleanInput, normCommentId)) {
+      return cleanInput;
+    }
+    if (cleanInput && normCommentId) {
+      try {
+        const parsed = new URL(cleanInput);
+        if (REDDIT_URL_HOSTS.has(parsed.hostname.toLowerCase())) {
+          const p = parsed.pathname || '';
+          const withSlug = p.match(/^(\/(?:(?:r|user|u)\/[^/]+\/)?comments\/([a-z0-9]+)\/([^/]+))\/?$/i);
+          if (withSlug) {
+            parsed.pathname = `${withSlug[1]}/${normCommentId}/`;
+            parsed.hash = '';
+            return sanitizeHttpUrl(parsed.toString());
+          }
+          const noSlug = p.match(/^(\/(?:(?:r|user|u)\/[^/]+\/)?comments\/([a-z0-9]+))\/?$/i);
+          if (noSlug) {
+            parsed.pathname = `${noSlug[1]}/_/${normCommentId}/`;
+            parsed.hash = '';
+            return sanitizeHttpUrl(parsed.toString());
+          }
+        }
+      } catch {}
+    }
+    const normPostId = normalizeBase36Id(postId, 't3') || extractPostIdFromPermalink(cleanInput);
+    const subClean = String(subreddit || '').trim().replace(/^r\//i, '');
+    if (normPostId && normCommentId) {
+      if (subClean && /^[A-Za-z0-9_]+$/.test(subClean)) {
+        return `https://www.reddit.com/r/${encodeURIComponent(subClean)}/comments/${normPostId}/_/${normCommentId}/`;
+      }
+      return `https://www.reddit.com/comments/${normPostId}/_/${normCommentId}/`;
+    }
+    if (normCommentId) {
+      return `https://www.reddit.com/comment/${normCommentId}/`;
+    }
+    return cleanInput;
+  }
+
+  function rankCommentPermalink(permalink, commentId) {
+    if (!permalink) return 0;
+    if (isExactCommentPermalink(permalink, commentId)) {
+      return /\/comments\/[a-z0-9]+/i.test(permalink) ? 3 : 2;
+    }
+    if (/\/comments\/[a-z0-9]+/i.test(permalink)) return 1;
+    return 0;
+  }
+
+  function chooseBestCommentPermalink(winnerUrl, loserUrl, postId, commentId, subreddit) {
+    const winRank = rankCommentPermalink(winnerUrl, commentId);
+    const loseRank = rankCommentPermalink(loserUrl, commentId);
+    const chosen = loseRank > winRank ? loserUrl : (winnerUrl || loserUrl || '');
+    return ensureExactCommentPermalink(chosen, postId, commentId, subreddit);
+  }
+
   function isCommentByOp(item) {
     if (!item || item.kind !== 'comment') return false;
     if (item.isOp === true) return true;
@@ -566,18 +646,26 @@
       ? winner.numComments
       : (Number.isFinite(loser.numComments) ? loser.numComments : null);
 
+    const kind = winner.kind || loser.kind;
+    const id = winner.id || loser.id;
+    const postId = winner.postId || loser.postId || '';
+    const subreddit = winner.subreddit || loser.subreddit;
+    const permalink = kind === 'comment'
+      ? chooseBestCommentPermalink(winner.permalink, loser.permalink, postId, id, subreddit)
+      : (winner.permalink || loser.permalink);
+
     return {
-      kind: winner.kind || loser.kind,
-      id: winner.id || loser.id,
-      postId: winner.postId || loser.postId || '',
+      kind,
+      id,
+      postId,
       fullname: winner.fullname || loser.fullname,
       author: winner.author || loser.author,
-      subreddit: winner.subreddit || loser.subreddit,
+      subreddit,
       title,
       body,
       linkTitle: winner.linkTitle || loser.linkTitle,
       externalUrl: winner.externalUrl || loser.externalUrl,
-      permalink: winner.permalink || loser.permalink,
+      permalink,
       score,
       numComments,
       createdUtc: Math.max(winner.createdUtc || 0, loser.createdUtc || 0),
@@ -687,11 +775,10 @@
     const body = typeof item?.body === 'string' ? item.body : '';
     const linkId = normalizeBase36Id(item?.link_id, 't3');
     const permalinkRaw = typeof item?.permalink === 'string' ? item.permalink : '';
-    const permalink = permalinkRaw
-      ? sanitizeHttpUrl(permalinkRaw.startsWith('/') ? `https://www.reddit.com${permalinkRaw}` : permalinkRaw)
-      : (linkId ? `https://www.reddit.com/comments/${linkId}/_/${id}/` : '');
+    const subreddit = String(item?.subreddit || '').replace(/^r\//i, '');
+    const postId = linkId || extractPostIdFromPermalink(permalinkRaw);
+    const permalink = ensureExactCommentPermalink(permalinkRaw, postId, id, subreddit);
     const authorStr = String(item?.author || '').trim().replace(/^u\//i, '');
-    const postId = linkId || extractPostIdFromPermalink(permalink);
     const linkAuthor = typeof item?.link_author === 'string' ? item.link_author.trim().replace(/^u\//i, '') : '';
     const isOp = Boolean(
       item?.is_submitter === true ||
@@ -706,7 +793,7 @@
       postId,
       fullname: `t1_${id}`,
       author: authorStr,
-      subreddit: String(item?.subreddit || '').replace(/^r\//i, ''),
+      subreddit,
       title: '',
       body,
       linkTitle: typeof item?.link_title === 'string' ? item.link_title : '',
@@ -737,10 +824,13 @@
     const statusStr = typeof item.status === 'string' ? item.status.trim() : '';
     const removalStatus = statusStr && statusStr.toLowerCase() !== 'live' ? statusStr : '';
     const rawUrl = typeof item.url === 'string' ? item.url : '';
-    const fallbackUrl = isPost
-      ? (subreddit ? `https://www.reddit.com/r/${encodeURIComponent(subreddit)}/comments/${id}/` : `https://www.reddit.com/comments/${id}/`)
-      : (postId ? `https://www.reddit.com/comments/${postId}/_/${id}/` : '');
-    const permalink = rawUrl ? sanitizeHttpUrl(rawUrl) : fallbackUrl;
+    const resolvedPostId = isPost ? id : (postId || extractPostIdFromPermalink(rawUrl));
+    const fallbackPostUrl = subreddit
+      ? `https://www.reddit.com/r/${encodeURIComponent(subreddit)}/comments/${id}/`
+      : `https://www.reddit.com/comments/${id}/`;
+    const permalink = isPost
+      ? (rawUrl ? sanitizeHttpUrl(rawUrl) : fallbackPostUrl)
+      : ensureExactCommentPermalink(rawUrl, resolvedPostId, id, subreddit);
     const effectiveAuthor = author || state.username;
     const postAuthor = typeof item.postAuthor === 'string' ? item.postAuthor.trim().replace(/^u\//i, '') : '';
     const isOp = !isPost && Boolean(
@@ -755,7 +845,7 @@
     return {
       kind: isPost ? 'post' : 'comment',
       id,
-      postId: isPost ? id : (postId || extractPostIdFromPermalink(permalink)),
+      postId: resolvedPostId,
       fullname: `${isPost ? 't3' : 't1'}_${id}`,
       author: effectiveAuthor,
       subreddit,
@@ -824,6 +914,9 @@
           : '')
       : (typeof item.content === 'string' ? item.content.trim() : '');
     const createdUtc = parseTimestampAttr(item.publishedDate || item.published_date);
+    const permalink = info.kind === 'comment'
+      ? ensureExactCommentPermalink(info.permalink, info.postId, info.id, info.subreddit)
+      : info.permalink;
 
     // Do not filter on item.author because search index author fields on Reddit threads may name the OP.
     return {
@@ -837,7 +930,7 @@
       body,
       linkTitle: info.kind === 'comment' ? rawTitle : '',
       externalUrl: '',
-      permalink: info.permalink,
+      permalink,
       score: null,
       numComments: null,
       createdUtc,
@@ -1200,20 +1293,48 @@
       const ctxPostAuthor = typeof trackingCtx?.post?.author === 'string' ? trackingCtx.post.author.trim().replace(/^u\//i, '') : '';
       const ctxSubreddit = typeof trackingCtx?.subreddit?.name === 'string' ? trackingCtx.subreddit.name.trim() : '';
 
-      const commentLink = findScopedElement(
-        el,
-        'a[aria-labelledby^="comment-content-"], a[href*="/comment/"], a[href*="/comments/"]',
-        SHREDDIT_COMMENT_OWNER_SEL
-      );
-      const href = el.getAttribute('permalink') || el.getAttribute('href') || commentLink?.getAttribute('href') || '';
-      const commentIdMatch = href.match(/\/comment\/([a-z0-9]+)/i) || href.match(/\/comments\/[a-z0-9]+\/[^/]+\/([a-z0-9]+)/i);
+      const COMMENT_LINK_SELECTORS = [
+        'a[aria-labelledby^="comment-content-"]',
+        'a[data-testid="comment-permalink"]',
+        'a[href*="/comment/"]',
+        'a[href*="/comments/"]'
+      ];
+      const findBestCommentLink = (expectedCommentId) => {
+        const attrUrls = [el.getAttribute('permalink') || '', el.getAttribute('href') || ''].filter(Boolean);
+        for (const attrUrl of attrUrls) {
+          if (isExactCommentPermalink(attrUrl, expectedCommentId)) {
+            return { exactHref: attrUrl, fallbackHref: attrUrl };
+          }
+        }
+        let fallbackHref = attrUrls[0] || '';
+        for (const sel of COMMENT_LINK_SELECTORS) {
+          const candidates = el.querySelectorAll(sel);
+          for (const cand of candidates) {
+            if (cand.closest(SHREDDIT_SKIP_SEL)) continue;
+            if (cand.closest('[id$="-rtjson-content"], [data-testid="comment-body"]')) continue;
+            const owner = cand.closest(SHREDDIT_COMMENT_OWNER_SEL);
+            if (owner && owner !== el) continue;
+            const candHref = cand.getAttribute('href') || '';
+            if (!candHref) continue;
+            if (isExactCommentPermalink(candHref, expectedCommentId)) {
+              return { exactHref: candHref, fallbackHref: candHref };
+            }
+            if (!fallbackHref) fallbackHref = candHref;
+          }
+        }
+        return { exactHref: '', fallbackHref };
+      };
+
       const elIdSuffix = el.id && el.id.startsWith('comment-') ? el.id.slice(8) : '';
-      const rawId = el.getAttribute('thingid')
+      const rawAttrId = el.getAttribute('thingid')
         || el.getAttribute('comment-id')
         || ctxCommentId
-        || (commentIdMatch ? commentIdMatch[1] : '')
         || elIdSuffix;
-      const id = normalizeBase36Id(rawId, 't1');
+      const knownId = normalizeBase36Id(rawAttrId, 't1');
+      const { exactHref, fallbackHref } = findBestCommentLink(knownId);
+      const href = exactHref || fallbackHref;
+      const commentIdFromHref = extractCommentIdFromPermalink(exactHref);
+      const id = knownId || commentIdFromHref;
       if (!id || seenLocal.has(id)) continue;
 
       const authorEl = findScopedElement(el, 'a[href^="/user/"], a[href^="/u/"]', SHREDDIT_COMMENT_OWNER_SEL);
@@ -1222,7 +1343,7 @@
 
       const bodyHit = findScopedElementByPriority(el, COMMENT_BODY_SELECTORS, SHREDDIT_COMMENT_OWNER_SEL);
       const body = extractCommentBodyText(bodyHit, authorAttr);
-      if (!body && !commentIdMatch && !ctxCommentId && !el.matches('shreddit-profile-comment')) continue;
+      if (!body && !commentIdFromHref && !ctxCommentId && !el.matches('shreddit-profile-comment')) continue;
 
       seenLocal.add(id);
       const subMatch = href.match(/\/r\/([^/]+)/i);
@@ -1254,10 +1375,10 @@
         if (scoreEl) score = parseOptionalNumber(scoreEl.getAttribute('number'));
       }
 
-      const normPostId = normalizeBase36Id(ctxPostId, 't3');
-      const permalink = href
-        ? sanitizeHttpUrl(href.startsWith('/') ? `https://www.reddit.com${href}` : href)
-        : (normPostId ? `https://www.reddit.com/comments/${normPostId}/_/${id}/` : '');
+      const normPostId = normalizeBase36Id(ctxPostId, 't3')
+        || extractPostIdFromPermalink(href)
+        || extractPostIdFromPermalink(threadLink?.getAttribute('href') || '');
+      const permalink = ensureExactCommentPermalink(href, normPostId, id, subreddit);
       const effectiveAuthor = authorAttr || state.username;
       const postAuthorAttr = (el.getAttribute('post-author') || ctxPostAuthor || '').trim().replace(/^u\//i, '');
       const hasDomOpFlag = (el.hasAttribute('is-op') && el.getAttribute('is-op') !== 'false')
@@ -1273,7 +1394,7 @@
       items.push({
         kind: 'comment',
         id,
-        postId: normPostId || extractPostIdFromPermalink(permalink),
+        postId: normPostId,
         fullname: `t1_${id}`,
         author: effectiveAuthor,
         subreddit,
@@ -2754,10 +2875,14 @@
 
     card.appendChild(meta);
 
+    const itemHref = item.kind === 'comment'
+      ? ensureExactCommentPermalink(item.permalink, item.postId, item.id, item.subreddit)
+      : (item.permalink || '');
+
     if (item.kind === 'post') {
       const titleEl = document.createElement('a');
       titleEl.className = 'toolkit-rh-post-title';
-      if (item.permalink) titleEl.href = item.permalink;
+      if (itemHref) titleEl.href = itemHref;
       titleEl.target = '_blank';
       titleEl.rel = 'noopener noreferrer';
       titleEl.textContent = item.title || '(untitled post)';
@@ -2786,7 +2911,7 @@
         ctx.appendChild(document.createTextNode('On: '));
         const ctxLink = document.createElement('a');
         ctxLink.className = 'toolkit-rh-context-title';
-        if (item.permalink) ctxLink.href = item.permalink;
+        if (itemHref) ctxLink.href = itemHref;
         ctxLink.target = '_blank';
         ctxLink.rel = 'noopener noreferrer';
         ctxLink.textContent = item.linkTitle;
@@ -2818,10 +2943,10 @@
       footer.appendChild(countEl);
     }
 
-    if (item.permalink) {
+    if (itemHref) {
       const openLink = document.createElement('a');
       openLink.className = 'toolkit-rh-link';
-      openLink.href = item.permalink;
+      openLink.href = itemHref;
       openLink.target = '_blank';
       openLink.rel = 'noopener noreferrer';
       openLink.textContent = item.kind === 'post' ? 'Open thread' : 'Context';
