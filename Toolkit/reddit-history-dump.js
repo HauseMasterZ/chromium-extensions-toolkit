@@ -107,8 +107,18 @@
     webSearchDocClickHandler: null,
     webSearchEscHandler: null,
     lastKnownPath: location.pathname,
+    awaitingHydration: false,
+    pendingRenderAfterHydration: false,
+    routeTransitionGen: 0,
+    routeTransitionRafId: null,
+    routeTransition: null,
+    domMutationSeq: 0,
     observer: null,
     popstateHandler: null,
+    navClickHandler: null,
+    navigationHandler: null,
+    navigationSuccessHandler: null,
+    navigationErrorHandler: null,
     pagehideHandler: null,
     rootEl: null,
     toastEl: null
@@ -137,6 +147,24 @@
   function parseModernUserRoute(pathname = location.pathname, hostname = location.hostname) {
     if (!MODERN_REDDIT_HOSTS.has(String(hostname).toLowerCase())) return null;
     const match = String(pathname).match(/^\/(?:user|u)\/([^/]+)(?:\/([^/]+))?/i);
+    if (!match) return null;
+    let username = '';
+    try {
+      username = decodeURIComponent(match[1]).trim();
+    } catch {
+      return null;
+    }
+    if (!username || !/^[A-Za-z0-9_-]+$/.test(username)) return null;
+    const sub = String(match[2] || '').toLowerCase();
+    let tab = 'all';
+    if (sub === 'submitted' || sub === 'posts') tab = 'posts';
+    else if (sub === 'comments') tab = 'comments';
+    return { username, tab };
+  }
+
+  function parseProfileTabRoute(pathname = location.pathname, hostname = location.hostname) {
+    if (!MODERN_REDDIT_HOSTS.has(String(hostname).toLowerCase())) return null;
+    const match = String(pathname).match(/^\/(?:user|u)\/([^/]+)(?:\/(overview|submitted|posts|comments))?\/?$/i);
     if (!match) return null;
     let username = '';
     try {
@@ -2624,6 +2652,22 @@
     }
   }
 
+  function getProfileScope() {
+    return document.querySelector('[data-testid="profile-main"], #main-content, main') || null;
+  }
+
+  function hasNonToolkitChildren(container) {
+    if (!container || !container.children) return false;
+    for (let i = 0; i < container.children.length; i++) {
+      const child = container.children[i];
+      if (!child || child === state.rootEl || child === state.toastEl || child === state.webSearchPopoverEl) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
   function findFeedMountTarget() {
     const selectors = [
       'shreddit-feed',
@@ -2637,6 +2681,54 @@
       if (node && node.parentNode) return node;
     }
     return document.body || document.documentElement;
+  }
+
+  function findHydratedFeedMountTarget() {
+    const feed = document.querySelector('shreddit-feed');
+    if (feed && feed.isConnected && feed.parentNode) return feed;
+
+    const profileMain = document.querySelector('[data-testid="profile-main"]');
+    if (profileMain && profileMain.isConnected && profileMain.parentNode && hasNonToolkitChildren(profileMain)) {
+      return profileMain;
+    }
+
+    const fallbackSelectors = ['main [role="main"]', '#main-content', 'main'];
+    for (const sel of fallbackSelectors) {
+      const node = document.querySelector(sel);
+      if (node && node.isConnected && node.parentNode && hasNonToolkitChildren(node)) {
+        return node;
+      }
+    }
+    return null;
+  }
+
+  function mountRootBeforeTarget(root, target) {
+    if (!root || !target) return false;
+    if (target === root || root.contains(target)) return false;
+
+    if (target === document.body || target === document.documentElement) {
+      if (root.parentNode === target && target.firstElementChild === root) return true;
+      if (root.isConnected && 'moveBefore' in Element.prototype && typeof target.moveBefore === 'function') {
+        try {
+          target.moveBefore(root, target.firstChild || null);
+          return true;
+        } catch {}
+      }
+      target.prepend(root);
+      return true;
+    }
+
+    const parent = target.parentNode;
+    if (!parent) return false;
+    if (root.parentNode === parent && root.nextElementSibling === target) return true;
+    if (root.isConnected && 'moveBefore' in Element.prototype && typeof parent.moveBefore === 'function') {
+      try {
+        parent.moveBefore(root, target);
+        return true;
+      } catch {}
+    }
+    parent.insertBefore(root, target);
+    return true;
   }
 
   function ensureRootElement() {
@@ -2702,11 +2794,7 @@
     root.appendChild(moreBtn);
 
     const target = findFeedMountTarget();
-    if (target === document.body || target === document.documentElement) {
-      target.prepend(root);
-    } else {
-      target.parentNode.insertBefore(root, target);
-    }
+    mountRootBeforeTarget(root, target);
     state.rootEl = root;
     updateHeaderAndSources();
     return root;
@@ -2721,6 +2809,10 @@
 
   function updateHeaderAndSources() {
     if (!state.rootEl) return;
+    if (state.awaitingHydration) {
+      state.pendingRenderAfterHydration = true;
+      return;
+    }
     const heading = state.rootEl.querySelector('.toolkit-rh-heading');
     const summary = state.rootEl.querySelector('.toolkit-rh-summary');
     const sourcesEl = state.rootEl.querySelector('.toolkit-rh-sources');
@@ -2980,9 +3072,17 @@
   }
 
   function scheduleRender() {
+    if (state.awaitingHydration) {
+      state.pendingRenderAfterHydration = true;
+      return;
+    }
     if (state.pendingRenderRafId !== null || !state.rootEl) return;
     state.pendingRenderRafId = requestAnimationFrame(() => {
       state.pendingRenderRafId = null;
+      if (state.awaitingHydration) {
+        state.pendingRenderAfterHydration = true;
+        return;
+      }
       if (state.rootEl) renderList();
     });
   }
@@ -3041,12 +3141,17 @@
     }
   }
 
-  function renderList() {
+  function renderList(options = {}) {
+    if (state.awaitingHydration) {
+      state.pendingRenderAfterHydration = true;
+      return;
+    }
     if (!state.rootEl || !state.rootEl.isConnected) return;
     const listEl = state.rootEl.querySelector('.toolkit-rh-list');
     const moreBtn = state.rootEl.querySelector('.toolkit-rh-more-btn');
     if (!listEl) return;
 
+    const preserveScroll = options?.preserveScroll !== false;
     updateHeaderAndSources();
     state.renderVersion += 1;
     const allItems = getFilteredSortedItems();
@@ -3073,7 +3178,7 @@
       return;
     }
 
-    const anchor = captureScrollAnchor(listEl);
+    const anchor = preserveScroll ? captureScrollAnchor(listEl) : null;
 
     const emptyNode = listEl.querySelector('.toolkit-rh-empty');
     if (emptyNode) emptyNode.remove();
@@ -3129,7 +3234,7 @@
       }
     }
 
-    restoreScrollAnchor(anchor);
+    if (anchor) restoreScrollAnchor(anchor);
   }
 
   function releaseActiveController() {
@@ -3161,6 +3266,301 @@
     updateToast(`Reddit history ${reason.toLowerCase()}: ${countsLabel()}`, 'warn', keepOpen ? 0 : 3500);
   }
 
+  function isToolkitNode(node) {
+    return Boolean(node) && (node === state.rootEl || node === state.toastEl || node === state.webSearchPopoverEl);
+  }
+
+  function hasActivePartialAncestor(node) {
+    let cur = node?.parentElement || null;
+    while (cur) {
+      if (cur.getAttribute('aria-busy') === 'true') return true;
+      if (String(cur.tagName || '').toLowerCase() === 'faceplate-partial' && cur.hasAttribute('loading')) {
+        const mode = String(cur.getAttribute('loading') || '').toLowerCase();
+        if (mode !== 'lazy' && mode !== 'action') return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isProfileHydrationPending(target) {
+    if (document.readyState === 'loading') return true;
+    const profileScope = getProfileScope();
+    if (!profileScope) return true;
+    if (profileScope.getAttribute('aria-busy') === 'true' || profileScope.hasAttribute('loading')) return true;
+    if (hasActivePartialAncestor(profileScope)) return true;
+
+    const feed = document.querySelector('shreddit-feed');
+    if (feed && feed.isConnected) {
+      if (feed.getAttribute('aria-busy') === 'true' || feed.hasAttribute('loading')) return true;
+      return hasActivePartialAncestor(feed);
+    }
+
+    const loaderSelectors = [
+      'faceplate-partial[loading]:not([loading="lazy"]):not([loading="action"])',
+      'shreddit-loading:not([hidden])',
+      'faceplate-loader:not([hidden])'
+    ];
+    for (let i = 0; i < loaderSelectors.length; i++) {
+      const loaders = profileScope.querySelectorAll(loaderSelectors[i]);
+      for (let j = 0; j < loaders.length; j++) {
+        const el = loaders[j];
+        if (state.rootEl && state.rootEl.contains(el)) continue;
+        if (el.closest('aside')) continue;
+        return true;
+      }
+    }
+    return !target;
+  }
+
+  function isStructuralProfileMutation(record) {
+    const t = record?.target;
+    if (!t) return false;
+    if ((state.rootEl && state.rootEl.contains(t))
+      || (state.toastEl && state.toastEl.contains(t))
+      || (state.webSearchPopoverEl && state.webSearchPopoverEl.contains(t))) {
+      return false;
+    }
+
+    const profileScope = getProfileScope();
+    const feed = document.querySelector('shreddit-feed');
+
+    if (record.type === 'attributes') {
+      if (t === profileScope || t === feed) return true;
+      if (String(t.tagName || '').toLowerCase() === 'faceplate-partial') {
+        if (profileScope && (t.contains(profileScope) || profileScope.contains(t))) {
+          return !(feed && feed.contains(t));
+        }
+        if (feed && t.contains(feed)) return true;
+      }
+      return false;
+    }
+
+    if (record.type !== 'childList') return false;
+    const added = record.addedNodes;
+    const removed = record.removedNodes;
+    if (added.length === 0 && removed.length === 0) return false;
+
+    let allToolkit = true;
+    for (let i = 0; i < added.length; i++) {
+      if (!isToolkitNode(added[i])) { allToolkit = false; break; }
+    }
+    if (allToolkit) {
+      for (let i = 0; i < removed.length; i++) {
+        if (!isToolkitNode(removed[i])) { allToolkit = false; break; }
+      }
+    }
+    if (allToolkit) return false;
+
+    if (t === profileScope || t === feed || (feed && t === feed.parentNode)) {
+      return true;
+    }
+    if (profileScope && profileScope.contains(t) && !(feed && feed.contains(t))) {
+      if (t.nodeType === 1 && typeof t.closest === 'function' && t.closest('aside')) return false;
+      return true;
+    }
+    if (t === document.body || t === document.documentElement) {
+      const touchesProfileNode = (nodes) => {
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          if (!n || n.nodeType !== 1) continue;
+          const tag = String(n.tagName || '').toLowerCase();
+          if (tag === 'main' || tag === 'shreddit-feed') return true;
+          if (n.id === 'main-content') return true;
+          if (typeof n.matches === 'function' && n.matches('[data-testid="profile-main"]')) return true;
+          if (typeof n.querySelector === 'function' && n.querySelector('shreddit-feed, [data-testid="profile-main"], #main-content, main')) {
+            return true;
+          }
+        }
+        return false;
+      };
+      return touchesProfileNode(added) || touchesProfileNode(removed);
+    }
+    return false;
+  }
+
+  function cancelRouteTransition() {
+    state.routeTransitionGen += 1;
+    if (state.routeTransitionRafId !== null) {
+      cancelAnimationFrame(state.routeTransitionRafId);
+      state.routeTransitionRafId = null;
+    }
+    state.routeTransition = null;
+    state.awaitingHydration = false;
+    state.pendingRenderAfterHydration = false;
+  }
+
+  function flushDeferredRender(preserveScroll) {
+    state.pendingRenderAfterHydration = false;
+    if (!state.rootEl) {
+      ensureRootElement();
+    }
+    updateHeaderAndSources();
+    renderList({ preserveScroll });
+  }
+
+  function finishRouteTransitionWithoutSwitch(gen) {
+    if (gen !== state.routeTransitionGen) return;
+    const shouldRender = state.pendingRenderAfterHydration;
+    state.routeTransition = null;
+    state.routeTransitionRafId = null;
+    state.awaitingHydration = false;
+    state.pendingRenderAfterHydration = false;
+    if (shouldRender && state.rootEl && state.rootEl.isConnected) {
+      updateHeaderAndSources();
+      renderList({ preserveScroll: true });
+    }
+  }
+
+  function commitPostHydration(gen, target, preserveScroll) {
+    if (gen !== state.routeTransitionGen) return;
+    const route = parseModernUserRoute(location.pathname, location.hostname);
+    if (!route || route.username.toLowerCase() !== state.username.toLowerCase()) {
+      teardown(false);
+      return;
+    }
+    state.lastKnownPath = location.pathname;
+    state.activeFilter = route.tab;
+    state.routeTransition = null;
+    state.routeTransitionRafId = null;
+    state.awaitingHydration = false;
+
+    if (state.rootEl) {
+      mountRootBeforeTarget(state.rootEl, target);
+    } else {
+      ensureRootElement();
+    }
+    flushDeferredRender(preserveScroll);
+  }
+
+  function scheduleHydrationCheck(gen) {
+    if (gen !== state.routeTransitionGen || !state.routeTransition) return;
+    if (state.routeTransitionRafId !== null) return;
+
+    state.routeTransitionRafId = requestAnimationFrame(() => {
+      state.routeTransitionRafId = null;
+      if (gen !== state.routeTransitionGen || !state.routeTransition) return;
+
+      const transition = state.routeTransition;
+      const currentRoute = parseModernUserRoute(location.pathname, location.hostname);
+      if (!currentRoute || currentRoute.username.toLowerCase() !== state.username.toLowerCase()) {
+        teardown(false);
+        return;
+      }
+
+      if (!transition.navigationConfirmed && location.pathname !== state.lastKnownPath) {
+        transition.navigationConfirmed = true;
+        transition.targetPath = location.pathname;
+        transition.targetTab = currentRoute.tab;
+        transition.idleFrames = 0;
+        transition.lastStableTarget = null;
+        state.lastKnownPath = location.pathname;
+        state.activeFilter = currentRoute.tab;
+      }
+
+      const target = findHydratedFeedMountTarget();
+      const pending = isProfileHydrationPending(target);
+
+      if (!pending && target) {
+        if (transition.lastStableTarget === target && transition.lastDomMutationSeq === state.domMutationSeq) {
+          transition.idleFrames += 1;
+        } else {
+          transition.lastStableTarget = target;
+          transition.lastDomMutationSeq = state.domMutationSeq;
+          transition.idleFrames = 1;
+        }
+
+        // Wait for one full painted frame plus a confirming frame with zero structural churn
+        if (transition.idleFrames >= 2) {
+          if (!transition.navigationConfirmed && location.pathname === state.lastKnownPath) {
+            finishRouteTransitionWithoutSwitch(gen);
+            return;
+          }
+          commitPostHydration(gen, target, Boolean(transition.waitForStableOnly));
+          return;
+        }
+      } else {
+        transition.idleFrames = 0;
+        transition.lastStableTarget = null;
+        transition.lastDomMutationSeq = state.domMutationSeq;
+      }
+
+      scheduleHydrationCheck(gen);
+    });
+  }
+
+  function beginRouteTransition(targetPath, targetTab, options = {}) {
+    const navigationConfirmed = Boolean(options.navigationConfirmed);
+    const waitForStableOnly = Boolean(options.waitForStableOnly);
+    const gen = ++state.routeTransitionGen;
+
+    if (state.pendingRenderRafId !== null) {
+      cancelAnimationFrame(state.pendingRenderRafId);
+      state.pendingRenderRafId = null;
+      state.pendingRenderAfterHydration = true;
+    }
+    if (state.routeTransitionRafId !== null) {
+      cancelAnimationFrame(state.routeTransitionRafId);
+      state.routeTransitionRafId = null;
+    }
+
+    if (navigationConfirmed && !waitForStableOnly) {
+      state.lastKnownPath = location.pathname;
+      state.activeFilter = targetTab;
+      state.pendingRenderAfterHydration = true;
+    }
+
+    state.awaitingHydration = true;
+    state.routeTransition = {
+      gen,
+      targetPath,
+      targetTab,
+      navigationConfirmed,
+      waitForStableOnly,
+      idleFrames: 0,
+      lastStableTarget: null,
+      lastDomMutationSeq: state.domMutationSeq
+    };
+    scheduleHydrationCheck(gen);
+  }
+
+  function handleRouteEvaluation(source = 'mutation') {
+    const route = parseModernUserRoute(location.pathname, location.hostname);
+    if (!route || route.username.toLowerCase() !== state.username.toLowerCase()) {
+      if (state.rootEl || state.running) {
+        teardown(false);
+      }
+      return;
+    }
+
+    if (source === 'navigateerror') {
+      if (state.awaitingHydration && state.routeTransition && !state.routeTransition.waitForStableOnly && location.pathname === state.lastKnownPath) {
+        finishRouteTransitionWithoutSwitch(state.routeTransitionGen);
+      }
+      return;
+    }
+
+    if (location.pathname !== state.lastKnownPath) {
+      beginRouteTransition(location.pathname, route.tab, {
+        navigationConfirmed: true,
+        waitForStableOnly: false
+      });
+      return;
+    }
+
+    if (state.awaitingHydration) {
+      scheduleHydrationCheck(state.routeTransitionGen);
+      return;
+    }
+
+    if (state.rootEl && !state.rootEl.isConnected) {
+      beginRouteTransition(location.pathname, route.tab, {
+        navigationConfirmed: true,
+        waitForStableOnly: true
+      });
+    }
+  }
+
   function disconnectSpaWatcher() {
     if (state.observer) {
       state.observer.disconnect();
@@ -3170,36 +3570,139 @@
       window.removeEventListener('popstate', state.popstateHandler);
       state.popstateHandler = null;
     }
+    if (state.navClickHandler) {
+      document.removeEventListener('click', state.navClickHandler, true);
+      state.navClickHandler = null;
+    }
+    const nav = window.navigation;
+    if (nav && typeof nav.removeEventListener === 'function') {
+      if (state.navigationHandler) {
+        nav.removeEventListener('navigate', state.navigationHandler);
+        state.navigationHandler = null;
+      }
+      if (state.navigationSuccessHandler) {
+        nav.removeEventListener('navigatesuccess', state.navigationSuccessHandler);
+        state.navigationSuccessHandler = null;
+      }
+      if (state.navigationErrorHandler) {
+        nav.removeEventListener('navigateerror', state.navigationErrorHandler);
+        state.navigationErrorHandler = null;
+      }
+    }
   }
 
   function ensureSpaWatcher() {
     if (state.observer) return;
-    state.observer = new MutationObserver(() => {
-      if (location.pathname === state.lastKnownPath) return;
-      state.lastKnownPath = location.pathname;
-      const route = parseModernUserRoute(location.pathname, location.hostname);
-      if (!route || route.username.toLowerCase() !== state.username.toLowerCase()) {
-        if (state.rootEl || state.running) {
-          teardown(false);
+
+    state.observer = new MutationObserver((mutations) => {
+      let sawStructural = false;
+      for (let i = 0; i < mutations.length; i++) {
+        if (isStructuralProfileMutation(mutations[i])) {
+          sawStructural = true;
+          break;
         }
-        return;
       }
-      state.activeFilter = route.tab;
-      if (state.rootEl) {
-        if (!state.rootEl.isConnected) {
-          state.renderedCards.clear();
-          ensureRootElement();
-        }
-        updateHeaderAndSources();
-        renderList();
+      if (sawStructural) {
+        state.domMutationSeq += 1;
+      }
+      if (location.pathname !== state.lastKnownPath) {
+        handleRouteEvaluation('mutation');
+      } else if (sawStructural && (state.awaitingHydration || (state.rootEl && !state.rootEl.isConnected))) {
+        handleRouteEvaluation('mutation');
       }
     });
-    state.observer.observe(document.documentElement, { childList: true, subtree: true });
+    state.observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-busy', 'loading']
+    });
+
+    state.navClickHandler = (event) => {
+      if (!state.rootEl && !state.running) return;
+      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      let anchor = null;
+      for (let i = 0; i < path.length; i++) {
+        const node = path[i];
+        if (!node || node.nodeType !== 1) continue;
+        if (isToolkitNode(node)) return;
+        if (!anchor && String(node.tagName || '').toUpperCase() === 'A' && node.hasAttribute('href')) {
+          anchor = node;
+        }
+      }
+      if (!anchor && event.target && typeof event.target.closest === 'function') {
+        if (event.target.closest('#toolkit-reddit-history-root, #toolkit-reddit-toast, #toolkit-rh-websearch-popover')) {
+          return;
+        }
+        anchor = event.target.closest('a[href]');
+      }
+      if (!anchor) return;
+      const targetAttr = String(anchor.getAttribute('target') || '').toLowerCase();
+      if (targetAttr && targetAttr !== '_self') return;
+      if (anchor.hasAttribute('download')) return;
+
+      let parsed;
+      try {
+        parsed = new URL(anchor.getAttribute('href') || '', location.origin);
+      } catch {
+        return;
+      }
+      if (parsed.origin !== location.origin) return;
+
+      const tabRoute = parseProfileTabRoute(parsed.pathname, parsed.hostname);
+      if (!tabRoute || tabRoute.username.toLowerCase() !== state.username.toLowerCase()) return;
+
+      if (parsed.pathname !== location.pathname) {
+        beginRouteTransition(parsed.pathname, tabRoute.tab, {
+          navigationConfirmed: false,
+          waitForStableOnly: false
+        });
+      } else if (!state.awaitingHydration && tabRoute.tab !== state.activeFilter) {
+        state.activeFilter = tabRoute.tab;
+        updateHeaderAndSources();
+        renderList({ preserveScroll: false });
+      }
+    };
+    document.addEventListener('click', state.navClickHandler, true);
 
     state.popstateHandler = () => {
-      state.lastKnownPath = '';
+      handleRouteEvaluation('popstate');
     };
     window.addEventListener('popstate', state.popstateHandler);
+
+    const nav = window.navigation;
+    if (nav && typeof nav.addEventListener === 'function') {
+      state.navigationHandler = (event) => {
+        const destUrl = event?.destination?.url;
+        if (!destUrl) return;
+        let parsed;
+        try {
+          parsed = new URL(destUrl);
+        } catch {
+          return;
+        }
+        if (parsed.origin !== location.origin) return;
+        const route = parseModernUserRoute(parsed.pathname, parsed.hostname);
+        if (!route || route.username.toLowerCase() !== state.username.toLowerCase()) return;
+        if (parsed.pathname === state.lastKnownPath) return;
+
+        beginRouteTransition(parsed.pathname, route.tab, {
+          navigationConfirmed: false,
+          waitForStableOnly: false
+        });
+      };
+      state.navigationSuccessHandler = () => {
+        handleRouteEvaluation('navigatesuccess');
+      };
+      state.navigationErrorHandler = () => {
+        handleRouteEvaluation('navigateerror');
+      };
+      nav.addEventListener('navigate', state.navigationHandler);
+      nav.addEventListener('navigatesuccess', state.navigationSuccessHandler);
+      nav.addEventListener('navigateerror', state.navigationErrorHandler);
+    }
   }
 
   function resetStateForUser(username, tab) {
@@ -3355,6 +3858,7 @@
   function teardown(showDismissToast, isPageUnload = false) {
     releaseActiveController();
     cancelPendingRafs();
+    cancelRouteTransition();
     state.running = false;
     state.activeStreams = 0;
     state.hasHydratedRun = false;
@@ -3404,6 +3908,7 @@
 
     releaseActiveController();
     cancelPendingRafs();
+    cancelRouteTransition();
 
     const targetUser = username || route.username;
     const runId = ++state.runId;
