@@ -525,6 +525,41 @@
     }
   }
 
+  function isRetryableXsrfStatus(status) {
+    return status === 400 || status === 401 || status === 403;
+  }
+
+  function removeDeletedThreadFromDom(id) {
+    const rows = findLiveRowsByThreadId(id);
+    for (const row of rows) {
+      markRowSelected(row, false);
+      row.remove();
+    }
+    selectedThreads.delete(id);
+    tokenMap.delete(id);
+    if (lastAnchorThreadId === id) {
+      lastAnchorThreadId = null;
+    }
+  }
+
+  async function sendSingleDelete(pair, candidate, headers) {
+    const url = buildDeleteUrl(candidate.token);
+    const body = JSON.stringify([null, [pair]]);
+    try {
+      const res = await origFetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        mode: 'cors',
+        headers,
+        body
+      });
+      const text = await res.text().catch(() => '');
+      return parseDeleteResponse(res.status, res.ok, text);
+    } catch (err) {
+      return { ok: false, status: 0, detail: redactSecrets(err?.message || String(err)) };
+    }
+  }
+
   async function executeBatchDelete() {
     if (isDeleting || selectedThreads.size === 0) return;
     if (!origFetch) {
@@ -546,21 +581,19 @@
       } catch {}
     }
 
-    const pairs = [];
-    const matchedIds = [];
+    const items = [];
     const missingIds = [];
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
       const signedToken = tokenMap.get(id);
       if (signedToken) {
-        pairs.push([signedToken, id]);
-        matchedIds.push(id);
+        items.push({ id, pair: [signedToken, id] });
       } else {
         missingIds.push(id);
       }
     }
 
-    if (pairs.length === 0) {
+    if (items.length === 0) {
       showToast('Missing deletion token(s). Toggle sidebar or refresh and retry.', 'error', TOAST_DISMISS_MS);
       return;
     }
@@ -572,79 +605,80 @@
     }
 
     isDeleting = true;
-    showToast(`Deleting ${pairs.length} thread${pairs.length === 1 ? '' : 's'}...`, 'active', 0);
-
-    const body = JSON.stringify([null, pairs]);
     const headers = {
       Accept: '*/*',
       'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
       'x-sg-e': rpcMeta.xSgE || DEFAULT_XSGE
     };
 
-    let lastResult = { ok: false, status: 0, detail: 'Network error' };
+    let activeCandidate = xsrfCandidates[0];
+    let deletedCount = 0;
+    let failedCount = 0;
+    let rateLimited = false;
+    let lastError = { ok: false, status: 0, detail: 'Network error' };
+
     try {
-      for (let i = 0; i < xsrfCandidates.length; i++) {
-        const candidate = xsrfCandidates[i];
-        const url = buildDeleteUrl(candidate.token);
-        try {
-          const res = await origFetch(url, {
-            method: 'POST',
-            credentials: 'include',
-            mode: 'cors',
-            headers,
-            body
-          });
-          const text = await res.text().catch(() => '');
-          lastResult = parseDeleteResponse(res.status, res.ok, text);
-          if (lastResult.ok) {
-            rpcMeta.xsrf = candidate.token;
-            if (candidate.key) writeCachedXsrfKey(candidate.key);
+      for (let idx = 0; idx < items.length; idx++) {
+        const entry = items[idx];
+        showToast(`Deleting ${idx + 1}/${items.length}...`, 'active', 0);
+
+        let result = await sendSingleDelete(entry.pair, activeCandidate, headers);
+        if (result.ok) {
+          rpcMeta.xsrf = activeCandidate.token;
+          if (activeCandidate.key) writeCachedXsrfKey(activeCandidate.key);
+        } else if (isRetryableXsrfStatus(result.status)) {
+          for (let c = 0; c < xsrfCandidates.length; c++) {
+            const candidate = xsrfCandidates[c];
+            if (candidate.token === activeCandidate.token) continue;
+            if (typeof console.debug === 'function') {
+              console.debug(
+                `[Toolkit GAIM] DeleteThreads xsrf retry #${c} (${candidate.key || 'live'}) after HTTP ${result.status}`
+              );
+            }
+            const retryRes = await sendSingleDelete(entry.pair, candidate, headers);
+            result = retryRes;
+            if (retryRes.ok) {
+              activeCandidate = candidate;
+              rpcMeta.xsrf = candidate.token;
+              if (candidate.key) writeCachedXsrfKey(candidate.key);
+              break;
+            }
+            if (!isRetryableXsrfStatus(retryRes.status)) {
+              break;
+            }
+          }
+        }
+
+        if (result.ok) {
+          removeDeletedThreadFromDom(entry.id);
+          deletedCount += 1;
+        } else {
+          lastError = result;
+          failedCount += 1;
+          if (result.status === 429 || result.status === 413) {
+            rateLimited = result.status === 429;
+            failedCount += items.length - idx - 1;
             break;
-          }
-          if (typeof console.debug === 'function') {
-            console.debug(
-              `[Toolkit GAIM] DeleteThreads xsrf candidate #${i} (${candidate.key || 'live'}) failed: HTTP ${lastResult.status} (pairs=${pairs.length})`
-            );
-          }
-        } catch (err) {
-          lastResult = { ok: false, status: 0, detail: redactSecrets(err?.message || String(err)) };
-          if (typeof console.debug === 'function') {
-            console.debug(
-              `[Toolkit GAIM] DeleteThreads xsrf candidate #${i} (${candidate.key || 'live'}) network error: ${lastResult.detail}`
-            );
           }
         }
       }
 
-      if (lastResult.ok) {
-        const matchedSet = new Set(matchedIds);
-        for (let i = 0; i < matchedIds.length; i++) {
-          const id = matchedIds[i];
-          const rows = findLiveRowsByThreadId(id);
-          for (const row of rows) {
-            markRowSelected(row, false);
-            row.remove();
-          }
-          selectedThreads.delete(id);
-          tokenMap.delete(id);
-        }
-        if (lastAnchorThreadId && matchedSet.has(lastAnchorThreadId)) {
-          lastAnchorThreadId = null;
-        }
-        if (missingIds.length > 0) {
-          showToast(`Deleted ${matchedIds.length}; ${missingIds.length} missing token(s).`, 'warn', TOAST_DISMISS_MS);
-        } else {
-          showToast(`Deleted ${matchedIds.length} thread${matchedIds.length === 1 ? '' : 's'}.`, 'done', TOAST_DISMISS_MS);
-        }
-      } else {
+      if (failedCount > 0) {
         console.log(
-          `[Toolkit GAIM] Multi-pair DeleteThreads failed after ${xsrfCandidates.length} candidate(s): HTTP ${lastResult.status || 'ERR'}, pairs=${pairs.length}, authuser=${rpcMeta.authuser ?? 'default'}, detail=${lastResult.detail}`
+          `[Toolkit GAIM] DeleteThreads finished with failures: deleted=${deletedCount}/${items.length}, failed=${failedCount}, missingTokens=${missingIds.length}, lastStatus=${lastError.status || 'ERR'}, authuser=${rpcMeta.authuser ?? 'default'}, detail=${lastError.detail}`
         );
-        showToast(
-          `Multi-pair delete failed (HTTP ${lastResult.status || 'ERR'}). Check console.`,
-          'error',
-          TOAST_DISMISS_MS
-        );
+      }
+
+      if (failedCount === 0 && missingIds.length === 0) {
+        showToast(`Deleted ${deletedCount} thread${deletedCount === 1 ? '' : 's'}.`, 'done', TOAST_DISMISS_MS);
+      } else if (deletedCount > 0) {
+        const parts = [`Deleted ${deletedCount}/${items.length}`];
+        if (failedCount > 0) parts.push(`${failedCount} failed (HTTP ${lastError.status || 'ERR'})`);
+        if (missingIds.length > 0) parts.push(`${missingIds.length} missing token(s)`);
+        showToast(`${parts.join('; ')}.`, 'warn', TOAST_DISMISS_MS);
+      } else {
+        const reason = rateLimited ? 'HTTP 429' : `HTTP ${lastError.status || 'ERR'}`;
+        showToast(`Delete failed (${reason}). Check console.`, 'error', TOAST_DISMISS_MS);
       }
     } finally {
       isDeleting = false;
