@@ -32,7 +32,7 @@
     "newtab": "newtab-page.html"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+    "extension_pages": "script-src 'self'; object-src 'self'"
   },
   "icons": {
     "16": "Images/icon16.png",
@@ -94,9 +94,6 @@
     },
     "restore_last_closed_window": {
       "description": "Reopen last closed window"
-    },
-    "ocr_dom": {
-      "description": "Toggle DOM Image OCR"
     },
     "snap_tab_left": {
       "description": "Snap tab to left monitor"

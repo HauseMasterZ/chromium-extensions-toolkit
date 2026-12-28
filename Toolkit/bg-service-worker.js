@@ -398,9 +398,9 @@ async function ensureOffscreenDocument() {
   }
 
   offscreenCreationPromise = chrome.offscreen.createDocument({
-    url: 'ocr-offscreen.html',
-    reasons: ['WORKERS', 'BLOBS', 'CLIPBOARD'],
-    justification: 'Run offline Tesseract.js WASM OCR engine and clipboard operations'
+    url: 'offscreen.html',
+    reasons: ['CLIPBOARD'],
+    justification: 'Perform clipboard read and write operations'
   }).catch((err) => {
     if (!err?.message?.includes('Only a single offscreen document')) {
       console.error('Failed to create offscreen document:', err);
@@ -3858,23 +3858,6 @@ chrome.commands.onCommand.addListener(async (c, commandTab) => {
     return;
   }
 
-  if (c === 'ocr_dom') {
-    if (tab?.id && tab.url && /^https?:\/\//i.test(tab.url)) {
-      try {
-        await chrome.tabs.sendMessage(tab.id, { action: 'toggle_ocr' });
-      } catch {
-        try {
-          await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ['ocr-dom-overlay.css'] });
-          await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['ocr-dom-overlay.js'] });
-          setTimeout(() => {
-            chrome.tabs.sendMessage(tab.id, { action: 'toggle_ocr' }).catch(() => {});
-          }, 100);
-        } catch {}
-      }
-    }
-    return;
-  }
-
   if (c === 'reddit_history') {
     await handleRedditHistoryCommand(tab);
     return;
@@ -4172,58 +4155,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ success: true });
       }
       return false;
-    case 'ocrProcessImage':
-      (async () => {
-        try {
-          await ensureOffscreenDocument();
-          let dataUrl = msg.dataUrl;
-
-          // If content script couldn't read cross-origin image pixels, fetch via background
-          if (!dataUrl && msg.imgUrl && /^https?:\/\//i.test(msg.imgUrl)) {
-            try {
-              const res = await fetch(msg.imgUrl, { credentials: 'include' });
-              if (res.ok) {
-                const arrayBuffer = await res.arrayBuffer();
-                const bytes = new Uint8Array(arrayBuffer);
-                const len = bytes.byteLength;
-                const chunkSize = 16384;
-                const chunks = [];
-                for (let i = 0; i < len; i += chunkSize) {
-                  chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunkSize, len))));
-                }
-                const base64 = btoa(chunks.join(''));
-                const contentType = res.headers.get('content-type') || 'image/png';
-                dataUrl = `data:${contentType};base64,${base64}`;
-              }
-            } catch (fetchErr) {
-              console.warn('Background image fetch failed for OCR:', fetchErr);
-            }
-          }
-
-          if (!dataUrl) {
-            sendResponse({ success: false, imageId: msg.imageId, error: 'No image data available' });
-            return;
-          }
-
-          chrome.runtime.sendMessage({
-            target: 'offscreen',
-            action: 'OCR_RECOGNIZE',
-            imageId: msg.imageId,
-            dataUrl: dataUrl
-          }, (ocrRes) => {
-            refreshOffscreenIdleTimer();
-            if (chrome.runtime.lastError) {
-              sendResponse({ success: false, imageId: msg.imageId, error: chrome.runtime.lastError.message });
-            } else {
-              sendResponse(ocrRes || { success: false, imageId: msg.imageId, error: 'No OCR response' });
-            }
-          });
-        } catch (err) {
-          refreshOffscreenIdleTimer();
-          sendResponse({ success: false, imageId: msg.imageId, error: err?.message || String(err) });
-        }
-      })();
-      return true;
     case 'fetchCSS':
       if (!msg.url || !/^https?:\/\//i.test(msg.url)) {
         sendResponse({ text: '' });
