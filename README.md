@@ -4,7 +4,15 @@
 </p>
 
 Features
-- Custom new tab page
+- [YT Float](https://github.com/HauseMasterZ/youtube_floating_search)
+- [NewTab](https://github.com/HauseMasterZ/chromium-newtab-extension)
+- [CopyOnSelect](https://github.com/HauseMasterZ/copy-on-select)
+- [YTMusicAudio](https://github.com/HauseMasterZ/yt-music-audio)
+- [PasteGo](https://github.com/HauseMasterZ/paste-go)
+- [Whatsapp Wide Layout](https://github.com/HauseMasterZ/WhatsApp-Web-Style-Tweaks)
+- [Whatsapp Virtual Cam](https://github.com/HauseMasterZ/whatsapp-spoof-video)
+- [AutoDarkMode](https://github.com/HauseMasterZ/auto-dark-mode)
+- Tab volume control
 - Tab group launchers
 - Word clock display
 - Local weather display
@@ -13,21 +21,10 @@ Features
 - Wireless mouse controls
 - Per monitor default zoom
 - Per monitor incognito zoom
-- Tab volume control
 - Custom video seek step
-- On demand dark mode
-- Auto copy selected text
 - Alt select clipboard paste
 - Force copy override
 - Force paste override
-- Floating video search bar
-- Automatic theater mode toggle
-- Audio only music mode
-- Wide chat web layout
-- Virtual webcam stream spoofing
-- Paste and go shortcut
-- Clipboard video search shortcut
-- Clipboard incognito search shortcut
 - Clipboard reverse image search
 - Reverse phone number lookup
 - Product price history lookup
