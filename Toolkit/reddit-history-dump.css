@@ -244,13 +244,28 @@
 }
 
 .toolkit-rh-source-pill {
+  appearance: none !important;
+  font-family: inherit !important;
   font-size: 11px !important;
   font-weight: 500 !important;
+  line-height: 1.35 !important;
   padding: 2px 8px !important;
   border-radius: 9999px !important;
   border: 1px solid var(--trh-border) !important;
   background: var(--trh-bg-elevated) !important;
   color: var(--trh-text-weak) !important;
+  cursor: pointer !important;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease !important;
+}
+
+.toolkit-rh-source-pill:hover {
+  filter: brightness(1.18) !important;
+  border-color: var(--trh-text-weak) !important;
+}
+
+.toolkit-rh-source-pill:focus-visible {
+  outline: 2px solid #38bdf8 !important;
+  outline-offset: 2px !important;
 }
 
 .toolkit-rh-source-pill.ok {
@@ -271,6 +286,19 @@
 .toolkit-rh-source-pill.manual {
   border-style: dashed !important;
   opacity: 0.85 !important;
+}
+
+.toolkit-rh-sources.has-source-filter .toolkit-rh-source-pill[aria-pressed="false"] {
+  opacity: 0.48 !important;
+}
+
+.toolkit-rh-source-pill[aria-pressed="true"] {
+  opacity: 1 !important;
+  border-style: solid !important;
+  border-color: var(--trh-text) !important;
+  background: rgba(56, 189, 248, 0.16) !important;
+  color: var(--trh-text) !important;
+  font-weight: 600 !important;
 }
 
 .toolkit-rh-list {

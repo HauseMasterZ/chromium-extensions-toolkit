@@ -73,6 +73,7 @@
     abortController: null,
     abortSignalCleanup: null,
     activeFilter: 'all', // 'all' | 'posts' | 'comments'
+    activeSourceFilter: null, // null | provider key in PROVIDER_ORDER
     itemsById: new Map(), // key: 't3_<id>' | 't1_<id>'
     discoveredSubreddits: new Set(),
     rawRecords: null, // populated during active hydration, nulled after unification
@@ -3092,6 +3093,21 @@
     return isManual ? `${label}=manual` : `${label}=idle`;
   }
 
+  const WEBSEARCH_SOURCE_KEYS = new Set(['websearch', 'exa', 'tavily']);
+
+  function itemMatchesSourceFilter(item, providerKey) {
+    if (!providerKey) return true;
+    if (item?.sources instanceof Set) {
+      if (providerKey !== 'websearch') return item.sources.has(providerKey);
+      for (const s of WEBSEARCH_SOURCE_KEYS) {
+        if (item.sources.has(s)) return true;
+      }
+      return false;
+    }
+    const single = String(item?.source || '');
+    return providerKey === 'websearch' ? WEBSEARCH_SOURCE_KEYS.has(single) : single === providerKey;
+  }
+
   function updateHeaderAndSources() {
     if (!state.rootEl) return;
     if (state.awaitingHydration) {
@@ -3104,7 +3120,17 @@
 
     const nextHeading = `u/${state.username} history`;
     if (heading && heading.textContent !== nextHeading) heading.textContent = nextHeading;
-    const nextSummary = `${countsLabel()}${state.running ? ' (loading...)' : ''}`;
+    let nextSummary = `${countsLabel()}${state.running ? ' (loading...)' : ''}`;
+    if (state.activeSourceFilter) {
+      let matched = 0;
+      for (const item of state.itemsById.values()) {
+        if (state.activeFilter === 'posts' && item.kind !== 'post') continue;
+        if (state.activeFilter === 'comments' && item.kind !== 'comment') continue;
+        if (itemMatchesSourceFilter(item, state.activeSourceFilter)) matched += 1;
+      }
+      const filterLabel = PROVIDERS[state.activeSourceFilter]?.label || state.activeSourceFilter;
+      nextSummary = `${matched} shown (${countsLabel()}, ${filterLabel})${state.running ? ' (loading...)' : ''}`;
+    }
     if (summary && summary.textContent !== nextSummary) summary.textContent = nextSummary;
 
     for (const btn of state.rootEl.querySelectorAll('.toolkit-rh-tab-btn')) {
@@ -3115,12 +3141,17 @@
     }
 
     if (sourcesEl) {
-      const canReuse = sourcesEl.children && sourcesEl.children.length === PROVIDER_ORDER.length;
+      sourcesEl.classList.toggle('has-source-filter', Boolean(state.activeSourceFilter));
+      const canReuse = sourcesEl.children
+        && sourcesEl.children.length === PROVIDER_ORDER.length
+        && sourcesEl.children[0]?.tagName === 'BUTTON';
       const pills = canReuse ? null : [];
       for (let i = 0; i < PROVIDER_ORDER.length; i++) {
         const key = PROVIDER_ORDER[i];
         const st = state.sourceStatus[key];
         const isManual = MANUAL_PROVIDERS.has(key);
+        const isSelected = state.activeSourceFilter === key;
+        const providerLabel = PROVIDERS[key]?.label || key;
         let cls = 'toolkit-rh-source-pill';
         const hasData = st.postCount > 0 || st.commentCount > 0;
         if (st.posts === 'active' || st.comments === 'active') cls += ' active';
@@ -3132,29 +3163,47 @@
         if (key === 'websearch' || key === 'treg') {
           const total = st.postCount + st.commentCount;
           if (st.posts === 'error' && st.comments === 'error') {
-            text = `${PROVIDERS[key].label}: error${st.postDetail ? ` (${st.postDetail})` : ''}`;
+            text = `${providerLabel}: error${st.postDetail ? ` (${st.postDetail})` : ''}`;
           } else if (st.posts === 'active' || st.comments === 'active') {
-            text = `${PROVIDERS[key].label}: active (${total})`;
+            text = `${providerLabel}: active (${total})`;
           } else if (st.posts === 'ok' || st.comments === 'ok') {
             const labelDetail = st.postDetail ? `, ${st.postDetail}` : '';
-            text = `${PROVIDERS[key].label}: ${total > 0 ? 'ok' : 'empty'} (${total}${labelDetail})`;
+            text = `${providerLabel}: ${total > 0 ? 'ok' : 'empty'} (${total}${labelDetail})`;
           } else {
-            text = `${PROVIDERS[key].label}: manual`;
+            text = `${providerLabel}: manual`;
           }
         } else {
           const pText = formatStatusSegment('P', st.posts, st.postCount, st.postDetail, isManual);
           const cText = formatStatusSegment('C', st.comments, st.commentCount, st.commentDetail, isManual);
-          text = `${PROVIDERS[key].label}: ${pText}, ${cText}`;
+          text = `${providerLabel}: ${pText}, ${cText}`;
         }
+
+        const nextPressed = String(isSelected);
+        const nextTitle = isSelected
+          ? `Showing ${providerLabel} only (click to show all)`
+          : `Filter results to ${providerLabel}`;
 
         if (canReuse) {
           const existingPill = sourcesEl.children[i];
           if (existingPill.className !== cls) existingPill.className = cls;
           if (existingPill.textContent !== text) existingPill.textContent = text;
+          if (existingPill.getAttribute('aria-pressed') !== nextPressed) {
+            existingPill.setAttribute('aria-pressed', nextPressed);
+          }
+          if (existingPill.title !== nextTitle) existingPill.title = nextTitle;
         } else {
-          const pill = document.createElement('span');
+          const pill = document.createElement('button');
+          pill.type = 'button';
           pill.className = cls;
+          pill.dataset.source = key;
+          pill.setAttribute('aria-pressed', nextPressed);
+          pill.title = nextTitle;
           pill.textContent = text;
+          pill.addEventListener('click', () => {
+            state.activeSourceFilter = state.activeSourceFilter === key ? null : key;
+            updateHeaderAndSources();
+            renderList({ preserveScroll: false });
+          });
           pills.push(pill);
         }
       }
@@ -3339,6 +3388,7 @@
     for (const item of state.itemsById.values()) {
       if (state.activeFilter === 'posts' && item.kind !== 'post') continue;
       if (state.activeFilter === 'comments' && item.kind !== 'comment') continue;
+      if (!itemMatchesSourceFilter(item, state.activeSourceFilter)) continue;
       out.push(item);
     }
     out.sort((a, b) => {
@@ -3443,9 +3493,14 @@
     const slice = allItems.slice(0, state.displayLimit);
 
     if (slice.length === 0) {
+      const filterLabel = state.activeSourceFilter
+        ? (PROVIDERS[state.activeSourceFilter]?.label || state.activeSourceFilter)
+        : '';
       const emptyMsg = state.running
         ? `Fetching ${state.activeFilter === 'all' ? 'posts and comments' : state.activeFilter} for u/${state.username}...`
-        : 'No matching items found across available providers.';
+        : (filterLabel
+            ? `No matching items from ${filterLabel}. Click the pill again to show all.`
+            : 'No matching items found across available providers.');
       for (const entry of state.renderedCards.values()) {
         if (entry.el && entry.el.parentNode === listEl) entry.el.remove();
       }
@@ -3994,6 +4049,7 @@
   function resetStateForUser(username, tab) {
     state.username = username;
     state.activeFilter = tab || 'all';
+    state.activeSourceFilter = null;
     state.activeStreams = 0;
     state.manualRunning['arctic-shift'] = false;
     state.manualRunning['postrewind'] = false;
@@ -4190,6 +4246,7 @@
     state.renderedCards.clear();
     state.discoveredSubreddits.clear();
     state.username = '';
+    state.activeSourceFilter = null;
     state.sourceStatus = createEmptySourceStatus();
     resetProviderQueues();
     disconnectSpaWatcher();
