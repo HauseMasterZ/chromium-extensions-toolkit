@@ -286,7 +286,7 @@
     .banner {
       display: none;
       margin: 0 auto 10px auto;
-      max-width: 1080px;
+      max-width: 780px;
       padding: 7px 12px;
       border-radius: 6px;
       border: 1px solid var(--border-color);
@@ -308,14 +308,13 @@
       border-color: rgba(110, 231, 156, 0.45);
     }
     .providers-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-      gap: 12px;
-      max-width: 1080px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-width: 780px;
       margin: 0 auto;
     }
     .providers-grid.single-view {
-      grid-template-columns: minmax(0, 1fr);
       max-width: 780px;
     }
     .provider-card {
@@ -570,9 +569,6 @@
     @media (max-width: 520px) {
       .content {
         padding: 10px;
-      }
-      .providers-grid {
-        grid-template-columns: minmax(0, 1fr);
       }
       .header-subtitle {
         display: none;
