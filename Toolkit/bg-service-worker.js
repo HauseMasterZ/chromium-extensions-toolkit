@@ -4573,12 +4573,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       return true;
     case 'tokens_open':
-      presentTokensWindow(sender?.tab?.id ?? null)
+      presentTokensPopup(sender?.tab?.id ?? null)
         .then(() => {
           try { sendResponse({ ok: true }); } catch {}
         })
         .catch((err) => {
-          try { sendResponse({ ok: false, error: err?.message || 'Failed to open Tokens window.' }); } catch {}
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to open Tokens popup.' }); } catch {}
         });
       return true;
     case 'signup_email_domain_get':
@@ -6290,22 +6290,31 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
   });
 }
 
-async function presentTokensWindow(senderTabId = null) {
-  const pageUrl = chrome.runtime.getURL('tokens-window.html');
-  let preferredWindowId = null;
-  let insertIndex = null;
+function sendTokensMessageToTab(tabId) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, { action: 'tokens_popup_show' }, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(resp || null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
 
-  try {
-    const refTab = senderTabId != null ? await chrome.tabs.get(senderTabId).catch(() => null) : await getActiveTab();
-    preferredWindowId = refTab?.windowId ?? null;
-    insertIndex = typeof refTab?.index === 'number' ? refTab.index + 1 : null;
-  } catch {}
+async function presentFallbackTokensWindow(preferredWindowId = null, insertIndex = null) {
+  const pageUrl = chrome.runtime.getURL('tokens-window.html');
 
   const activateTab = async (tabObj) => {
     tokensTabId = tabObj.id ?? null;
     tokensWindowId = tabObj.windowId ?? null;
     if (tabObj.id != null) {
       await chrome.tabs.update(tabObj.id, { active: true }).catch(() => {});
+      await sendTokensMessageToTab(tabObj.id);
     }
     if (tabObj.windowId != null) {
       await chrome.windows.update(tabObj.windowId, { focused: true }).catch(() => {});
@@ -6349,6 +6358,66 @@ async function presentTokensWindow(senderTabId = null) {
   })();
 
   await tokensCreatingPromise;
+}
+
+async function presentTokensPopup(targetTabId = null) {
+  let tabId = targetTabId;
+  if (tabId == null) {
+    const activeTab = await getActiveTab();
+    tabId = activeTab?.id ?? null;
+  }
+  if (tabId == null) {
+    await presentFallbackTokensWindow();
+    return;
+  }
+
+  let preferredWindowId = null;
+  let insertIndex = null;
+
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    preferredWindowId = tab?.windowId ?? null;
+    insertIndex = typeof tab?.index === 'number' ? tab.index + 1 : null;
+
+    const rawUrl = tab?.url || tab?.pendingUrl || '';
+    const isOurExtensionTab = rawUrl.startsWith(chrome.runtime.getURL(''));
+    const isCustomNewTab = rawUrl === 'chrome://newtab/' || rawUrl === 'helium://newtab/' || rawUrl === 'about:newtab' || rawUrl.includes('newtab-page.html');
+    const isWebPage = /^https?:\/\//i.test(rawUrl);
+
+    if (!isOurExtensionTab && !isCustomNewTab && !isWebPage) {
+      await presentFallbackTokensWindow(preferredWindowId, insertIndex);
+      return;
+    }
+
+    let ack = await sendTokensMessageToTab(tabId);
+    if ((!ack || !ack.shown) && isWebPage) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ['tokens-popup.js']
+        });
+        ack = await sendTokensMessageToTab(tabId);
+      } catch (injectErr) {
+        console.debug('Unified Toolkit: cannot inject Tokens popup script, opening in tab:', injectErr);
+        await presentFallbackTokensWindow(preferredWindowId, insertIndex);
+        return;
+      }
+    }
+
+    if (ack && ack.shown) {
+      if (tokensTabId != null && tabId !== tokensTabId) {
+        chrome.tabs.remove(tokensTabId).catch(() => {});
+        tokensWindowId = null;
+        tokensTabId = null;
+      }
+      return;
+    }
+
+    await presentFallbackTokensWindow(preferredWindowId, insertIndex);
+  } catch (err) {
+    console.debug('Unified Toolkit: Tokens popup presentation error:', err);
+    await presentFallbackTokensWindow(preferredWindowId, insertIndex);
+  }
 }
 
 // Track newly created background tabs awaiting URL commit before immediate discard
