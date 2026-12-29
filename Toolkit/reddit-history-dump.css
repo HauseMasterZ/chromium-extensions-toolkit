@@ -288,17 +288,19 @@
   opacity: 0.85 !important;
 }
 
-.toolkit-rh-sources.has-source-filter .toolkit-rh-source-pill[aria-pressed="false"] {
-  opacity: 0.48 !important;
+.toolkit-rh-source-pill.excluded,
+.toolkit-rh-source-pill[aria-pressed="false"] {
+  opacity: 0.45 !important;
+  border-style: dashed !important;
+  border-color: var(--trh-border) !important;
+  background: transparent !important;
+  color: var(--trh-text-weak) !important;
+  text-decoration: line-through !important;
 }
 
-.toolkit-rh-source-pill[aria-pressed="true"] {
-  opacity: 1 !important;
-  border-style: solid !important;
-  border-color: var(--trh-text) !important;
-  background: rgba(56, 189, 248, 0.16) !important;
-  color: var(--trh-text) !important;
-  font-weight: 600 !important;
+.toolkit-rh-source-pill.excluded:hover,
+.toolkit-rh-source-pill[aria-pressed="false"]:hover {
+  opacity: 0.78 !important;
 }
 
 .toolkit-rh-list {

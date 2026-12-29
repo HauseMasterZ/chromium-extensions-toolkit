@@ -73,7 +73,7 @@
     abortController: null,
     abortSignalCleanup: null,
     activeFilter: 'all', // 'all' | 'posts' | 'comments'
-    activeSourceFilter: null, // null | provider key in PROVIDER_ORDER
+    excludedSources: new Set(), // opted-out provider keys from PROVIDER_ORDER
     itemsById: new Map(), // key: 't3_<id>' | 't1_<id>'
     discoveredSubreddits: new Set(),
     rawRecords: null, // populated during active hydration, nulled after unification
@@ -3095,17 +3095,34 @@
 
   const WEBSEARCH_SOURCE_KEYS = new Set(['websearch', 'exa', 'tavily']);
 
-  function itemMatchesSourceFilter(item, providerKey) {
-    if (!providerKey) return true;
+  function resolveProviderKeyForSource(sourceKey) {
+    if (WEBSEARCH_SOURCE_KEYS.has(sourceKey)) return 'websearch';
+    return String(sourceKey || '');
+  }
+
+  function itemPassesSourceExclusions(item, excludedSources) {
+    if (!excludedSources || excludedSources.size === 0) return true;
     if (item?.sources instanceof Set) {
-      if (providerKey !== 'websearch') return item.sources.has(providerKey);
-      for (const s of WEBSEARCH_SOURCE_KEYS) {
-        if (item.sources.has(s)) return true;
+      if (item.sources.size === 0) return true;
+      for (const s of item.sources) {
+        if (!excludedSources.has(resolveProviderKeyForSource(s))) {
+          return true;
+        }
       }
       return false;
     }
-    const single = String(item?.source || '');
-    return providerKey === 'websearch' ? WEBSEARCH_SOURCE_KEYS.has(single) : single === providerKey;
+    const single = resolveProviderKeyForSource(item?.source);
+    return !single || !excludedSources.has(single);
+  }
+
+  function getExcludedSourceLabels() {
+    const labels = [];
+    for (const key of PROVIDER_ORDER) {
+      if (state.excludedSources.has(key)) {
+        labels.push(PROVIDERS[key]?.label || key);
+      }
+    }
+    return labels;
   }
 
   function updateHeaderAndSources() {
@@ -3121,15 +3138,15 @@
     const nextHeading = `u/${state.username} history`;
     if (heading && heading.textContent !== nextHeading) heading.textContent = nextHeading;
     let nextSummary = `${countsLabel()}${state.running ? ' (loading...)' : ''}`;
-    if (state.activeSourceFilter) {
+    if (state.excludedSources.size > 0) {
       let matched = 0;
       for (const item of state.itemsById.values()) {
         if (state.activeFilter === 'posts' && item.kind !== 'post') continue;
         if (state.activeFilter === 'comments' && item.kind !== 'comment') continue;
-        if (itemMatchesSourceFilter(item, state.activeSourceFilter)) matched += 1;
+        if (itemPassesSourceExclusions(item, state.excludedSources)) matched += 1;
       }
-      const filterLabel = PROVIDERS[state.activeSourceFilter]?.label || state.activeSourceFilter;
-      nextSummary = `${matched} shown (${countsLabel()}, ${filterLabel})${state.running ? ' (loading...)' : ''}`;
+      const hiddenLabels = getExcludedSourceLabels();
+      nextSummary = `${matched} shown (${countsLabel()}, hiding ${hiddenLabels.join(', ')})${state.running ? ' (loading...)' : ''}`;
     }
     if (summary && summary.textContent !== nextSummary) summary.textContent = nextSummary;
 
@@ -3141,7 +3158,6 @@
     }
 
     if (sourcesEl) {
-      sourcesEl.classList.toggle('has-source-filter', Boolean(state.activeSourceFilter));
       const canReuse = sourcesEl.children
         && sourcesEl.children.length === PROVIDER_ORDER.length
         && sourcesEl.children[0]?.tagName === 'BUTTON';
@@ -3150,7 +3166,7 @@
         const key = PROVIDER_ORDER[i];
         const st = state.sourceStatus[key];
         const isManual = MANUAL_PROVIDERS.has(key);
-        const isSelected = state.activeSourceFilter === key;
+        const isExcluded = state.excludedSources.has(key);
         const providerLabel = PROVIDERS[key]?.label || key;
         let cls = 'toolkit-rh-source-pill';
         const hasData = st.postCount > 0 || st.commentCount > 0;
@@ -3158,6 +3174,7 @@
         else if (st.posts === 'error' && st.comments === 'error') cls += ' error';
         else if (hasData && (st.posts === 'ok' || st.comments === 'ok')) cls += ' ok';
         else if (isManual && st.posts === 'idle' && st.comments === 'idle') cls += ' manual';
+        if (isExcluded) cls += ' excluded';
 
         let text = '';
         if (key === 'websearch' || key === 'treg') {
@@ -3178,10 +3195,10 @@
           text = `${providerLabel}: ${pText}, ${cText}`;
         }
 
-        const nextPressed = String(isSelected);
-        const nextTitle = isSelected
-          ? `Showing ${providerLabel} only (click to show all)`
-          : `Filter results to ${providerLabel}`;
+        const nextPressed = String(!isExcluded);
+        const nextTitle = isExcluded
+          ? `Hidden ${providerLabel} (click to show)`
+          : `Click to hide ${providerLabel}`;
 
         if (canReuse) {
           const existingPill = sourcesEl.children[i];
@@ -3200,7 +3217,11 @@
           pill.title = nextTitle;
           pill.textContent = text;
           pill.addEventListener('click', () => {
-            state.activeSourceFilter = state.activeSourceFilter === key ? null : key;
+            if (state.excludedSources.has(key)) {
+              state.excludedSources.delete(key);
+            } else {
+              state.excludedSources.add(key);
+            }
             updateHeaderAndSources();
             renderList({ preserveScroll: false });
           });
@@ -3388,7 +3409,7 @@
     for (const item of state.itemsById.values()) {
       if (state.activeFilter === 'posts' && item.kind !== 'post') continue;
       if (state.activeFilter === 'comments' && item.kind !== 'comment') continue;
-      if (!itemMatchesSourceFilter(item, state.activeSourceFilter)) continue;
+      if (!itemPassesSourceExclusions(item, state.excludedSources)) continue;
       out.push(item);
     }
     out.sort((a, b) => {
@@ -3493,14 +3514,14 @@
     const slice = allItems.slice(0, state.displayLimit);
 
     if (slice.length === 0) {
-      const filterLabel = state.activeSourceFilter
-        ? (PROVIDERS[state.activeSourceFilter]?.label || state.activeSourceFilter)
-        : '';
+      const hiddenLabels = state.excludedSources.size > 0 ? getExcludedSourceLabels() : [];
       const emptyMsg = state.running
         ? `Fetching ${state.activeFilter === 'all' ? 'posts and comments' : state.activeFilter} for u/${state.username}...`
-        : (filterLabel
-            ? `No matching items from ${filterLabel}. Click the pill again to show all.`
-            : 'No matching items found across available providers.');
+        : (hiddenLabels.length >= PROVIDER_ORDER.length
+            ? 'All sources hidden. Click a source pill to re-enable.'
+            : (hiddenLabels.length > 0
+                ? `No matching items with ${hiddenLabels.join(', ')} hidden. Click an excluded pill to re-enable.`
+                : 'No matching items found across available providers.'));
       for (const entry of state.renderedCards.values()) {
         if (entry.el && entry.el.parentNode === listEl) entry.el.remove();
       }
@@ -4049,7 +4070,7 @@
   function resetStateForUser(username, tab) {
     state.username = username;
     state.activeFilter = tab || 'all';
-    state.activeSourceFilter = null;
+    state.excludedSources.clear();
     state.activeStreams = 0;
     state.manualRunning['arctic-shift'] = false;
     state.manualRunning['postrewind'] = false;
@@ -4246,7 +4267,7 @@
     state.renderedCards.clear();
     state.discoveredSubreddits.clear();
     state.username = '';
-    state.activeSourceFilter = null;
+    state.excludedSources.clear();
     state.sourceStatus = createEmptySourceStatus();
     resetProviderQueues();
     disconnectSpaWatcher();
