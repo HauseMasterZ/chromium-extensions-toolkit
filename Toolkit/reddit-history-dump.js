@@ -37,7 +37,8 @@
     'arctic-shift': { label: 'Arctic Shift', minIntervalMs: 700 },
     'pullpush': { label: 'PullPush', minIntervalMs: 4000 },
     'postrewind': { label: 'PostRewind', minIntervalMs: 0 },
-    'websearch': { label: 'Web Search', minIntervalMs: 0 }
+    'websearch': { label: 'Web Search', minIntervalMs: 0 },
+    'treg': { label: 'Treg', minIntervalMs: 0 }
   };
   const SOURCE_BADGE_LABELS = {
     'reddit-live': 'Live',
@@ -46,12 +47,13 @@
     'postrewind': 'PostRewind',
     'websearch': 'Web Search',
     'exa': 'Exa',
-    'tavily': 'Tavily'
+    'tavily': 'Tavily',
+    'treg': 'Treg'
   };
 
   const DEFAULT_PROVIDER_ORDER = ['reddit-live', 'pullpush'];
-  const MANUAL_PROVIDERS = new Set(['arctic-shift', 'postrewind', 'websearch']);
-  const PROVIDER_ORDER = ['reddit-live', 'pullpush', 'arctic-shift', 'postrewind', 'websearch'];
+  const MANUAL_PROVIDERS = new Set(['arctic-shift', 'postrewind', 'websearch', 'treg']);
+  const PROVIDER_ORDER = ['reddit-live', 'pullpush', 'arctic-shift', 'postrewind', 'websearch', 'treg'];
   const PLACEHOLDER_TEXTS = new Set(['[deleted]', '[removed]', 'removed by reddit', 'deleted by user']);
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -65,7 +67,8 @@
     manualRunning: {
       'arctic-shift': false,
       'postrewind': false,
-      'websearch': false
+      'websearch': false,
+      'treg': false
     },
     abortController: null,
     abortSignalCleanup: null,
@@ -78,14 +81,16 @@
       'arctic-shift': 0,
       'pullpush': 0,
       'postrewind': 0,
-      'websearch': 0
+      'websearch': 0,
+      'treg': 0
     },
     providerQueues: {
       'reddit-live': Promise.resolve(),
       'arctic-shift': Promise.resolve(),
       'pullpush': Promise.resolve(),
       'postrewind': Promise.resolve(),
-      'websearch': Promise.resolve()
+      'websearch': Promise.resolve(),
+      'treg': Promise.resolve()
     },
     sourceStatus: createEmptySourceStatus(),
     renderedCards: new Map(), // key: fullname -> { el, sig }
@@ -130,7 +135,8 @@
       'pullpush': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
       'arctic-shift': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
       'postrewind': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
-      'websearch': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' }
+      'websearch': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' },
+      'treg': { posts: 'idle', comments: 'idle', postCount: 0, commentCount: 0, postDetail: '', commentDetail: '' }
     };
   }
 
@@ -140,7 +146,8 @@
       'arctic-shift': Promise.resolve(),
       'pullpush': Promise.resolve(),
       'postrewind': Promise.resolve(),
-      'websearch': Promise.resolve()
+      'websearch': Promise.resolve(),
+      'treg': Promise.resolve()
     };
   }
 
@@ -418,6 +425,27 @@
         status: 0,
         retryAfterMs: 0,
         provider: provider === 'tavily' ? 'tavily' : 'exa',
+        json: null,
+        error
+      }),
+      runId,
+      signal
+    );
+  }
+
+  function proxyTregFetch(username, mode, runId, signal) {
+    return proxyRuntimeRequest(
+      (requestId) => ({ action: 'reddit_treg_fetch', username, mode, requestId, runId }),
+      (aborted, error) => ({
+        ok: false,
+        aborted,
+        status: 0,
+        code: '',
+        retryAfterMs: 0,
+        mode: mode === 'web-search' ? 'web-search' : 'reddit-posts',
+        servedBy: '',
+        costMicro: '',
+        resultState: '',
         json: null,
         error
       }),
@@ -967,6 +995,143 @@
       removalStatus: '',
       isOp: false,
       source: src
+    };
+  }
+
+  function extractTregRows(json, mode) {
+    if (!json || typeof json !== 'object') return [];
+    const output = json.output;
+    if (Array.isArray(output)) return output;
+    if (output && typeof output === 'object') {
+      const keys = mode === 'reddit-posts'
+        ? ['posts', 'results', 'items', 'data', 'rows']
+        : ['results', 'items', 'data', 'rows', 'pages'];
+      for (const k of keys) {
+        if (Array.isArray(output[k])) return output[k];
+      }
+    }
+    const raw = json.raw;
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === 'object') {
+      if (Array.isArray(raw.data?.children)) return raw.data.children;
+      const keys = mode === 'reddit-posts'
+        ? ['posts', 'results', 'items', 'data', 'rows']
+        : ['results', 'items', 'data', 'rows', 'pages'];
+      for (const k of keys) {
+        if (Array.isArray(raw[k])) return raw[k];
+      }
+    }
+    if (Array.isArray(json.results)) return json.results;
+    if (Array.isArray(json.posts)) return json.posts;
+    return [];
+  }
+
+  function normalizeTregRedditPost(entry, targetLower) {
+    if (!entry || typeof entry !== 'object') return null;
+    const row = (entry.data && typeof entry.data === 'object' && !Array.isArray(entry.data))
+      ? entry.data
+      : entry;
+    const rawAuthor = typeof row.author === 'string'
+      ? row.author.trim().replace(/^u\//i, '').toLowerCase()
+      : '';
+    if (rawAuthor && targetLower && rawAuthor !== targetLower) {
+      return null;
+    }
+    const id = normalizeBase36Id(row.id || row.name || row.post_id || row.postId, 't3');
+    if (id) {
+      const normalized = normalizeArchivePost({
+        id,
+        author: rawAuthor || state.username,
+        subreddit: row.subreddit || row.subreddit_name_prefixed?.replace(/^r\//i, '') || '',
+        title: typeof row.title === 'string' ? row.title : '',
+        selftext: typeof row.selftext === 'string'
+          ? row.selftext
+          : (typeof row.body === 'string' ? row.body : (typeof row.text === 'string' ? row.text : '')),
+        permalink: typeof row.permalink === 'string'
+          ? row.permalink
+          : (typeof row.url === 'string' && /reddit\.com\/.*\/comments\//i.test(row.url) ? row.url : ''),
+        url: typeof row.external_url === 'string' ? row.external_url : (typeof row.url === 'string' ? row.url : ''),
+        created_utc: parseTimestampAttr(row.created_utc ?? row.createdUtc ?? row.created ?? row.published_at ?? row.publishedAt),
+        score: parseOptionalNumber(row.score ?? row.ups),
+        num_comments: parseOptionalNumber(row.num_comments ?? row.numComments ?? row.comments_count),
+        removed_by_category: row.removed_by_category || ''
+      }, 'treg');
+      if (normalized) return normalized;
+    }
+    const fallbackUrl = typeof row.url === 'string' ? row.url : (typeof row.permalink === 'string' ? row.permalink : '');
+    if (!fallbackUrl) return null;
+    const info = parseRedditUrlInfo(fallbackUrl);
+    if (!info) return null;
+    const permalink = info.kind === 'comment'
+      ? ensureExactCommentPermalink(info.permalink, info.postId, info.id, info.subreddit)
+      : info.permalink;
+    return {
+      kind: info.kind,
+      id: info.id,
+      postId: info.postId || '',
+      fullname: `${info.kind === 'post' ? 't3' : 't1'}_${info.id}`,
+      author: rawAuthor || state.username,
+      subreddit: info.subreddit,
+      title: info.kind === 'post' ? (String(row.title || '').trim() || '(untitled post)') : '',
+      body: typeof row.selftext === 'string' ? row.selftext.trim() : (typeof row.body === 'string' ? row.body.trim() : (typeof row.text === 'string' ? row.text.trim() : '')),
+      linkTitle: info.kind === 'comment' ? String(row.title || '').trim() : '',
+      externalUrl: '',
+      permalink,
+      score: parseOptionalNumber(row.score ?? row.ups),
+      numComments: parseOptionalNumber(row.num_comments ?? row.numComments),
+      createdUtc: parseTimestampAttr(row.created_utc ?? row.createdUtc ?? row.created ?? row.published_at ?? row.publishedAt),
+      editedUtc: 0,
+      deleted: false,
+      removalStatus: '',
+      isOp: false,
+      source: 'treg'
+    };
+  }
+
+  function normalizeTregWebResult(item) {
+    if (!item || typeof item !== 'object') return null;
+    const rawUrl = typeof item.url === 'string'
+      ? item.url
+      : (typeof item.link === 'string' ? item.link : '');
+    const info = parseRedditUrlInfo(rawUrl);
+    if (!info) return null;
+    const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
+    let body = '';
+    if (Array.isArray(item.highlights)) {
+      body = item.highlights.map((h) => (typeof h === 'string' ? h.trim() : '')).filter(Boolean).join('\n...\n');
+    } else if (Array.isArray(item.passages)) {
+      body = item.passages.map((p) => (typeof p === 'string' ? p.trim() : (typeof p?.text === 'string' ? p.text.trim() : ''))).filter(Boolean).join('\n...\n');
+    } else if (typeof item.content === 'string') {
+      body = item.content.trim();
+    } else if (typeof item.snippet === 'string') {
+      body = item.snippet.trim();
+    } else if (typeof item.description === 'string') {
+      body = item.description.trim();
+    }
+    const createdUtc = parseTimestampAttr(item.publishedDate || item.published_date || item.date || item.publishedAt);
+    const permalink = info.kind === 'comment'
+      ? ensureExactCommentPermalink(info.permalink, info.postId, info.id, info.subreddit)
+      : info.permalink;
+    return {
+      kind: info.kind,
+      id: info.id,
+      postId: info.postId || '',
+      fullname: `${info.kind === 'post' ? 't3' : 't1'}_${info.id}`,
+      author: state.username,
+      subreddit: info.subreddit,
+      title: info.kind === 'post' ? (rawTitle || '(untitled post)') : '',
+      body,
+      linkTitle: info.kind === 'comment' ? rawTitle : '',
+      externalUrl: '',
+      permalink,
+      score: null,
+      numComments: null,
+      createdUtc,
+      editedUtc: 0,
+      deleted: false,
+      removalStatus: '',
+      isOp: false,
+      source: 'treg'
     };
   }
 
@@ -2045,6 +2210,92 @@
     return true;
   }
 
+  async function runTregProvider(username, signal, runId) {
+    const targetLower = username.toLowerCase();
+    setStreamStatus('treg', 'posts', 'active', '');
+    setStreamStatus('treg', 'comments', 'active', '');
+    refreshActiveToast(username);
+
+    const fetchTregMode = async (mode) => {
+      const proxyRes = await enqueueProviderRequest(
+        'treg',
+        () => proxyTregFetch(username, mode, runId, signal),
+        signal,
+        runId
+      );
+      if (signal.aborted || runId !== state.runId || proxyRes?.aborted) {
+        return { ok: false, aborted: true, posts: 0, comments: 0, detail: '', code: '' };
+      }
+      if (!proxyRes?.ok) {
+        let detail = proxyRes?.error || 'Failed';
+        if (proxyRes?.code === 'missing_treg_token') detail = 'no token';
+        else if (proxyRes?.status === 401 || proxyRes?.status === 403) detail = 'invalid token';
+        else if (proxyRes?.status === 402) detail = 'quota exhausted';
+        else if (proxyRes?.status === 429) detail = 'rate limited';
+        return { ok: false, aborted: false, posts: 0, comments: 0, detail, code: proxyRes?.code || '' };
+      }
+
+      const rows = extractTregRows(proxyRes.json, mode);
+      const seenIds = new Set();
+      let newPosts = 0;
+      let newComments = 0;
+      for (const row of rows) {
+        const normalized = mode === 'reddit-posts'
+          ? normalizeTregRedditPost(row, targetLower)
+          : normalizeTregWebResult(row);
+        if (!normalized) continue;
+        recordHydratedItem(normalized, runId);
+        if (!seenIds.has(normalized.fullname)) {
+          seenIds.add(normalized.fullname);
+          if (normalized.kind === 'post') newPosts += 1;
+          else newComments += 1;
+        }
+      }
+      if (newPosts > 0) bumpStreamCount('treg', 'posts', newPosts);
+      if (newComments > 0) bumpStreamCount('treg', 'comments', newComments);
+      scheduleRender();
+      refreshActiveToast(username);
+      return {
+        ok: true,
+        aborted: false,
+        posts: newPosts,
+        comments: newComments,
+        detail: proxyRes.servedBy || '',
+        code: ''
+      };
+    };
+
+    const settled = await Promise.allSettled([
+      fetchTregMode('reddit-posts'),
+      fetchTregMode('web-search')
+    ]);
+    if (signal.aborted || runId !== state.runId) return false;
+
+    const outcomes = settled.map((s) => s.status === 'fulfilled'
+      ? s.value
+      : { ok: false, aborted: false, posts: 0, comments: 0, detail: 'Failed', code: '' });
+    const anyOk = outcomes.some((o) => o.ok);
+    const missingToken = outcomes.some((o) => o.code === 'missing_treg_token');
+
+    if (!anyOk) {
+      const errDetail = missingToken
+        ? 'set token in Tokens'
+        : (outcomes.find((o) => o.detail)?.detail || 'Failed');
+      setStreamStatus('treg', 'posts', 'error', errDetail);
+      setStreamStatus('treg', 'comments', 'error', errDetail);
+      if (missingToken) {
+        updateToast('Treg: add token in Tokens window', 'warn', 0);
+      }
+      return false;
+    }
+
+    const servedLabels = [...new Set(outcomes.map((o) => o.detail).filter(Boolean))];
+    const okDetail = servedLabels.length > 0 ? servedLabels.join(', ') : ':free';
+    setStreamStatus('treg', 'posts', 'ok', okDetail);
+    setStreamStatus('treg', 'comments', 'ok', okDetail);
+    return true;
+  }
+
   function getCounts() {
     let posts = 0;
     let comments = 0;
@@ -2106,6 +2357,21 @@
       handle.setAttribute('stroke-linecap', 'round');
       handle.setAttribute('fill', 'none');
       svg.appendChild(handle);
+    } else if (mode === 'treg') {
+      const edges = document.createElementNS(SVG_NS, 'path');
+      edges.setAttribute('d', 'M6 2.5L2.6 8.8M6 2.5L9.4 8.8M2.6 8.8H9.4');
+      edges.setAttribute('stroke', 'currentColor');
+      edges.setAttribute('stroke-width', '1.15');
+      edges.setAttribute('stroke-linecap', 'round');
+      edges.setAttribute('fill', 'none');
+      svg.appendChild(edges);
+      for (const [cx, cy] of [['6', '2.5'], ['2.6', '8.8'], ['9.4', '8.8']]) {
+        const node = document.createElementNS(SVG_NS, 'circle');
+        node.setAttribute('cx', cx);
+        node.setAttribute('cy', cy);
+        node.setAttribute('r', '1.35');
+        svg.appendChild(node);
+      }
     } else {
       const path = document.createElementNS(SVG_NS, 'path');
       path.setAttribute('d', 'M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5');
@@ -2453,6 +2719,7 @@
     const arcticBtn = toast.querySelector('.toolkit-rh-toast-arctic');
     const postRewindBtn = toast.querySelector('.toolkit-rh-toast-postrewind');
     const webSearchBtn = toast.querySelector('.toolkit-rh-toast-websearch');
+    const tregBtn = toast.querySelector('.toolkit-rh-toast-treg');
 
     if (arcticBtn) {
       arcticBtn.hidden = !showManual;
@@ -2471,6 +2738,12 @@
       const isActive = Boolean(state.manualRunning['websearch']);
       webSearchBtn.disabled = isActive;
       webSearchBtn.classList.toggle('manual-active', isActive);
+    }
+    if (tregBtn) {
+      tregBtn.hidden = !showManual;
+      const isActive = Boolean(state.manualRunning['treg']);
+      tregBtn.disabled = isActive;
+      tregBtn.classList.toggle('manual-active', isActive);
     }
     if (!showManual) {
       closeWebSearchPopover();
@@ -2550,6 +2823,18 @@
     }
     webSearchBtn.appendChild(createToastIconSvg('websearch'));
     toast.appendChild(webSearchBtn);
+
+    const tregBtn = document.createElement('button');
+    tregBtn.type = 'button';
+    tregBtn.className = 'toolkit-rh-toast-btn toolkit-rh-toast-treg';
+    tregBtn.setAttribute('aria-label', 'Fetch Treg (:free Reddit + web search fallback)');
+    tregBtn.title = 'Fetch Treg (:free fallback using Tokens pool)';
+    tregBtn.hidden = true;
+    tregBtn.appendChild(createToastIconSvg('treg'));
+    tregBtn.addEventListener('click', () => {
+      triggerTreg();
+    });
+    toast.appendChild(tregBtn);
 
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -2844,7 +3129,7 @@
         else if (isManual && st.posts === 'idle' && st.comments === 'idle') cls += ' manual';
 
         let text = '';
-        if (key === 'websearch') {
+        if (key === 'websearch' || key === 'treg') {
           const total = st.postCount + st.commentCount;
           if (st.posts === 'error' && st.comments === 'error') {
             text = `${PROVIDERS[key].label}: error${st.postDetail ? ` (${st.postDetail})` : ''}`;
@@ -3257,6 +3542,7 @@
     state.manualRunning['arctic-shift'] = false;
     state.manualRunning['postrewind'] = false;
     state.manualRunning['websearch'] = false;
+    state.manualRunning['treg'] = false;
     state.runId += 1;
     state.rawRecords = null;
     resetProviderQueues();
@@ -3712,6 +3998,7 @@
     state.manualRunning['arctic-shift'] = false;
     state.manualRunning['postrewind'] = false;
     state.manualRunning['websearch'] = false;
+    state.manualRunning['treg'] = false;
     state.itemsById.clear();
     state.renderedCards.clear();
     state.discoveredSubreddits.clear();
@@ -3855,6 +4142,36 @@
     }
   }
 
+  async function triggerTreg() {
+    if (!state.username || !state.rootEl || !state.rootEl.isConnected) return;
+    if (state.manualRunning['treg']) return;
+
+    const { runId, controller } = ensureActiveRunController();
+    const targetUser = state.username;
+    if (!state.rawRecords) {
+      state.rawRecords = Array.from(state.itemsById.values());
+    }
+    state.manualRunning['treg'] = true;
+    state.running = true;
+    state.activeStreams += 1;
+    updateManualTriggerButtons();
+    refreshActiveToast(targetUser);
+
+    try {
+      await runTregProvider(targetUser, controller.signal, runId);
+    } finally {
+      if (runId === state.runId) {
+        state.manualRunning['treg'] = false;
+        state.activeStreams = Math.max(0, state.activeStreams - 1);
+        await finalizeStreamGroup(runId, controller);
+        if (!state.running && state.sourceStatus.treg?.postDetail === 'set token in Tokens') {
+          const keepOpen = Boolean(state.rootEl && state.rootEl.isConnected);
+          updateToast('Treg: add token in Tokens window', 'warn', keepOpen ? 0 : 4000);
+        }
+      }
+    }
+  }
+
   function teardown(showDismissToast, isPageUnload = false) {
     releaseActiveController();
     cancelPendingRafs();
@@ -3865,6 +4182,7 @@
     state.manualRunning['arctic-shift'] = false;
     state.manualRunning['postrewind'] = false;
     state.manualRunning['websearch'] = false;
+    state.manualRunning['treg'] = false;
     state.runId += 1;
     state.renderVersion += 1;
     state.rawRecords = null;

@@ -4572,6 +4572,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { sendResponse({ ok: false, error: err?.message || 'Failed to open AgentMail popup.' }); } catch {}
         });
       return true;
+    case 'tokens_open':
+      presentTokensWindow(sender?.tab?.id ?? null)
+        .then(() => {
+          try { sendResponse({ ok: true }); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to open Tokens window.' }); } catch {}
+        });
+      return true;
     case 'signup_email_domain_get':
       getSignupEmailDomain()
         .then((domain) => {
@@ -4888,7 +4897,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { sendResponse({ ok: false, error: err?.message || 'Failed to save key' }); } catch {}
         });
       return true;
+    case 'add_reddit_websearch_keys':
+      addRedditWebSearchKeys(msg.provider, msg.rawTokens ?? msg.apiKeys ?? msg.apiKey ?? '')
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to add keys' }); } catch {}
+        });
+      return true;
+    case 'remove_reddit_websearch_key':
+      removeRedditWebSearchKey(msg.provider, msg.tokenId ?? msg.keyId ?? '')
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to remove key' }); } catch {}
+        });
+      return true;
     case 'clear_reddit_websearch_key':
+    case 'clear_reddit_websearch_keys':
       clearRedditWebSearchKey(msg.provider)
         .then((result) => {
           try { sendResponse(result); } catch {}
@@ -4921,6 +4949,70 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           } catch {}
         });
       return true;
+    case 'get_treg_token_status':
+      getTregTokenStatus()
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, configured: false, totalCount: 0, activeCount: 0, suffix: '', tokens: [], error: err?.message || 'Failed to read Treg tokens' }); } catch {}
+        });
+      return true;
+    case 'add_treg_tokens':
+      addTregTokens(msg.rawTokens ?? msg.tokens ?? msg.token ?? '')
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to save Treg token(s)' }); } catch {}
+        });
+      return true;
+    case 'remove_treg_token':
+      removeTregToken(msg.tokenId ?? msg.keyId ?? '')
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to remove Treg token' }); } catch {}
+        });
+      return true;
+    case 'clear_treg_tokens':
+      clearTregTokens()
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, configured: false, totalCount: 0, activeCount: 0, suffix: '', tokens: [], error: err?.message || 'Failed to clear Treg tokens' }); } catch {}
+        });
+      return true;
+    case 'reddit_treg_fetch':
+      proxyRedditTregFetch(msg.username, msg.mode, {
+        requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+        runId: Number.isFinite(Number(msg.runId)) ? Number(msg.runId) : 0,
+        tabId: sender?.tab?.id ?? null
+      })
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          const aborted = err?.name === 'AbortError';
+          try {
+            sendResponse({
+              ok: false,
+              aborted,
+              status: 0,
+              code: '',
+              retryAfterMs: 0,
+              mode: msg.mode === 'web-search' ? 'web-search' : 'reddit-posts',
+              servedBy: '',
+              costMicro: '',
+              resultState: '',
+              json: null,
+              error: aborted ? 'Aborted' : (err?.message || 'Treg fetch failed')
+            });
+          } catch {}
+        });
+      return true;
   }
 });
 
@@ -4935,6 +5027,9 @@ const REDDIT_WEBSEARCH_KEYS_STORAGE = 'redditWebSearchKeys';
 const POSTREWIND_API_URL = 'https://postrewind.com/api/search/reddit';
 const EXA_SEARCH_API_URL = 'https://api.exa.ai/search';
 const TAVILY_SEARCH_API_URL = 'https://api.tavily.com/search';
+const TREG_API_BASE = 'https://treg.to/call';
+const TREG_KEYS_STORAGE = 'tregApiKeys';
+const TREG_KEY_STATES_STORAGE = 'tregApiKeyStates';
 const redditHistoryRequests = new Map();
 
 function abortRedditHistoryRequests(tabId, runId = null) {
@@ -5247,30 +5342,192 @@ function normalizeWebSearchProvider(raw) {
 function maskApiKeySuffix(key) {
   if (typeof key !== 'string') return '';
   const trimmed = key.trim();
-  return trimmed ? trimmed.slice(-4) : '';
+  return trimmed.length >= 4 ? trimmed.slice(-4) : (trimmed ? trimmed : '');
 }
 
-async function readRedditWebSearchStore() {
-  const res = await chrome.storage.local.get({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: null });
-  const raw = res?.[REDDIT_WEBSEARCH_KEYS_STORAGE];
+function parseGenericTokenBatch(rawInput) {
+  if (Array.isArray(rawInput)) {
+    return [...new Set(rawInput.map((v) => String(v || '').trim()).filter(Boolean))];
+  }
+  return [...new Set(
+    String(rawInput || '')
+      .split(/[\s,]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+  )];
+}
+
+function normalizeGenericKeyState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
   return {
-    provider: normalizeWebSearchProvider(raw?.provider),
-    exaKey: typeof raw?.exaKey === 'string' ? raw.exaKey.trim() : '',
-    tavilyKey: typeof raw?.tavilyKey === 'string' ? raw.tavilyKey.trim() : ''
+    invalid: Boolean(src.invalid),
+    lastError: typeof src.lastError === 'string' ? src.lastError : '',
+    lastCheckedAt: Number(src.lastCheckedAt) || 0,
+    lastUsedAt: Number(src.lastUsedAt) || 0
   };
+}
+
+function buildGenericPoolSummary(entries) {
+  const tokens = entries.map((entry) => {
+    const st = entry.state || normalizeGenericKeyState(null);
+    const invalid = Boolean(st.invalid);
+    const hasQuotaErr = !invalid && (st.lastError === 'HTTP 402' || st.lastError === 'HTTP 429');
+    let stateKind = 'ok';
+    let stateLabel = 'Ready';
+    if (invalid) {
+      stateKind = 'error';
+      stateLabel = st.lastError || 'Invalid';
+    } else if (hasQuotaErr) {
+      stateKind = 'warn';
+      stateLabel = st.lastError === 'HTTP 402' ? 'Quota / Billing (402)' : 'Rate limited (429)';
+    }
+    return {
+      id: entry.id,
+      index: entry.index,
+      suffix: entry.suffix,
+      invalid,
+      stateKind,
+      stateLabel,
+      lastError: st.lastError,
+      lastCheckedAt: st.lastCheckedAt,
+      lastUsedAt: st.lastUsedAt
+    };
+  });
+  const activeCount = tokens.filter((t) => !t.invalid).length;
+  return {
+    configured: tokens.length > 0,
+    totalCount: tokens.length,
+    activeCount,
+    suffix: tokens[0]?.suffix || '',
+    tokens
+  };
+}
+
+let webSearchStorageQueue = Promise.resolve();
+
+function queueWebSearchTask(taskFn) {
+  const next = webSearchStorageQueue.then(taskFn, taskFn);
+  webSearchStorageQueue = next.catch(() => {});
+  return next;
+}
+
+async function hydrateKeyEntries(keys, rawStates) {
+  const states = (rawStates && typeof rawStates === 'object') ? { ...rawStates } : {};
+  const deduped = [...new Set(
+    (Array.isArray(keys) ? keys : [])
+      .map((k) => (typeof k === 'string' ? k.trim() : ''))
+      .filter(Boolean)
+  )];
+  const entries = await Promise.all(deduped.map(async (token, idx) => {
+    const id = await computeTokenId(token);
+    return {
+      token,
+      id,
+      index: idx + 1,
+      suffix: maskApiKeySuffix(token),
+      state: normalizeGenericKeyState(states[id])
+    };
+  }));
+  return { keys: deduped, states, entries };
+}
+
+function selectActiveMirrorKey(entries) {
+  const preferred = entries.find((e) => !e.state.invalid) || entries[0] || null;
+  return preferred ? preferred.token : '';
+}
+
+async function readRedditWebSearchStoreUnsafe() {
+  const res = await chrome.storage.local.get({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: null });
+  const raw = res?.[REDDIT_WEBSEARCH_KEYS_STORAGE] || {};
+  const legacyExa = typeof raw.exaKey === 'string' ? raw.exaKey.trim() : '';
+  const legacyTavily = typeof raw.tavilyKey === 'string' ? raw.tavilyKey.trim() : '';
+
+  let exaRawKeys = Array.isArray(raw.exaKeys) ? raw.exaKeys : [];
+  let tavilyRawKeys = Array.isArray(raw.tavilyKeys) ? raw.tavilyKeys : [];
+  let migrated = false;
+
+  if (exaRawKeys.length === 0 && legacyExa) {
+    exaRawKeys = [legacyExa];
+    migrated = true;
+  }
+  if (tavilyRawKeys.length === 0 && legacyTavily) {
+    tavilyRawKeys = [legacyTavily];
+    migrated = true;
+  }
+
+  const exa = await hydrateKeyEntries(exaRawKeys, raw.exaStates);
+  const tavily = await hydrateKeyEntries(tavilyRawKeys, raw.tavilyStates);
+  const provider = normalizeWebSearchProvider(raw.provider);
+  const nextObj = {
+    provider,
+    exaKey: selectActiveMirrorKey(exa.entries),
+    tavilyKey: selectActiveMirrorKey(tavily.entries),
+    exaKeys: exa.keys,
+    tavilyKeys: tavily.keys,
+    exaStates: exa.states,
+    tavilyStates: tavily.states
+  };
+
+  if (migrated) {
+    await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: nextObj });
+  }
+
+  return {
+    provider,
+    exaKey: nextObj.exaKey,
+    tavilyKey: nextObj.tavilyKey,
+    exa,
+    tavily
+  };
+}
+
+function readRedditWebSearchStore() {
+  return queueWebSearchTask(() => readRedditWebSearchStoreUnsafe());
 }
 
 function formatWebSearchConfig(store) {
-  const activeKey = store.provider === 'tavily' ? store.tavilyKey : store.exaKey;
+  const exaSummary = buildGenericPoolSummary(store.exa?.entries || []);
+  const tavilySummary = buildGenericPoolSummary(store.tavily?.entries || []);
+  const activeSummary = store.provider === 'tavily' ? tavilySummary : exaSummary;
   return {
     ok: true,
-    configured: Boolean(activeKey),
+    configured: activeSummary.configured,
     provider: store.provider,
-    exaConfigured: Boolean(store.exaKey),
-    exaSuffix: maskApiKeySuffix(store.exaKey),
-    tavilyConfigured: Boolean(store.tavilyKey),
-    tavilySuffix: maskApiKeySuffix(store.tavilyKey)
+    exaConfigured: exaSummary.configured,
+    exaSuffix: exaSummary.suffix,
+    exaTotalCount: exaSummary.totalCount,
+    exaActiveCount: exaSummary.activeCount,
+    exaTokens: exaSummary.tokens,
+    tavilyConfigured: tavilySummary.configured,
+    tavilySuffix: tavilySummary.suffix,
+    tavilyTotalCount: tavilySummary.totalCount,
+    tavilyActiveCount: tavilySummary.activeCount,
+    tavilyTokens: tavilySummary.tokens
   };
+}
+
+function patchWebSearchKeyStateById(provider, keyId, patch) {
+  if (!keyId || !patch || typeof patch !== 'object') return Promise.resolve();
+  return queueWebSearchTask(async () => {
+    const store = await readRedditWebSearchStoreUnsafe();
+    const bucket = provider === 'tavily' ? store.tavily : store.exa;
+    const target = bucket.entries.find((e) => e.id === keyId);
+    if (!target) return;
+    bucket.states[keyId] = {
+      ...target.state,
+      ...patch
+    };
+    const nextStore = {
+      provider: store.provider,
+      exaKey: provider === 'tavily' ? store.exaKey : selectActiveMirrorKey(store.exa.entries.map((e) => e.id === keyId ? { ...e, state: bucket.states[keyId] } : e)),
+      tavilyKey: provider === 'tavily' ? selectActiveMirrorKey(store.tavily.entries.map((e) => e.id === keyId ? { ...e, state: bucket.states[keyId] } : e)) : store.tavilyKey,
+      exaKeys: store.exa.keys,
+      tavilyKeys: store.tavily.keys,
+      exaStates: store.exa.states,
+      tavilyStates: store.tavily.states
+    };
+    await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: nextStore });
+  }).catch(() => {});
 }
 
 async function getRedditWebSearchConfig() {
@@ -5278,45 +5535,164 @@ async function getRedditWebSearchConfig() {
   return formatWebSearchConfig(store);
 }
 
+async function addRedditWebSearchKeys(rawProvider, rawInput, updateActiveProvider = false) {
+  if (rawProvider !== 'exa' && rawProvider !== 'tavily') {
+    return { ok: false, error: 'Unsupported search provider' };
+  }
+  const parsed = parseGenericTokenBatch(rawInput);
+  if (parsed.length === 0) {
+    return { ok: false, error: 'Enter one or more API keys.' };
+  }
+  for (const key of parsed) {
+    if (/\s/.test(key)) {
+      return { ok: false, error: 'API keys must not contain whitespace.' };
+    }
+  }
+
+  return queueWebSearchTask(async () => {
+    const store = await readRedditWebSearchStoreUnsafe();
+    const bucket = rawProvider === 'tavily' ? store.tavily : store.exa;
+    const existingSet = new Set(bucket.keys);
+    const nextKeys = [...bucket.keys];
+    const nextStates = { ...bucket.states };
+    let addedCount = 0;
+
+    for (const key of parsed) {
+      const id = await computeTokenId(key);
+      if (existingSet.has(key)) {
+        nextStates[id] = {
+          ...normalizeGenericKeyState(nextStates[id]),
+          invalid: false,
+          lastError: '',
+          lastCheckedAt: Date.now()
+        };
+      } else {
+        existingSet.add(key);
+        nextKeys.push(key);
+        nextStates[id] = normalizeGenericKeyState({ lastCheckedAt: Date.now() });
+        addedCount += 1;
+      }
+    }
+
+    const updatedBucket = await hydrateKeyEntries(nextKeys, nextStates);
+    const nextProvider = updateActiveProvider ? rawProvider : store.provider;
+    const nextExa = rawProvider === 'exa' ? updatedBucket : store.exa;
+    const nextTavily = rawProvider === 'tavily' ? updatedBucket : store.tavily;
+    const persisted = {
+      provider: nextProvider,
+      exaKey: selectActiveMirrorKey(nextExa.entries),
+      tavilyKey: selectActiveMirrorKey(nextTavily.entries),
+      exaKeys: nextExa.keys,
+      tavilyKeys: nextTavily.keys,
+      exaStates: nextExa.states,
+      tavilyStates: nextTavily.states
+    };
+    await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: persisted });
+    return {
+      ...formatWebSearchConfig({
+        provider: nextProvider,
+        exaKey: persisted.exaKey,
+        tavilyKey: persisted.tavilyKey,
+        exa: nextExa,
+        tavily: nextTavily
+      }),
+      addedCount
+    };
+  });
+}
+
+async function removeRedditWebSearchKey(rawProvider, rawTokenId) {
+  if (rawProvider !== 'exa' && rawProvider !== 'tavily') {
+    return { ok: false, error: 'Unsupported search provider' };
+  }
+  const targetId = typeof rawTokenId === 'string' ? rawTokenId.trim() : '';
+  return queueWebSearchTask(async () => {
+    const store = await readRedditWebSearchStoreUnsafe();
+    const bucket = rawProvider === 'tavily' ? store.tavily : store.exa;
+    const keptEntries = bucket.entries.filter((e) => e.id !== targetId);
+    const nextKeys = keptEntries.map((e) => e.token);
+    const nextStates = {};
+    for (const entry of keptEntries) {
+      nextStates[entry.id] = bucket.states[entry.id] || entry.state;
+    }
+    const updatedBucket = await hydrateKeyEntries(nextKeys, nextStates);
+    const nextExa = rawProvider === 'exa' ? updatedBucket : store.exa;
+    const nextTavily = rawProvider === 'tavily' ? updatedBucket : store.tavily;
+    const persisted = {
+      provider: store.provider,
+      exaKey: selectActiveMirrorKey(nextExa.entries),
+      tavilyKey: selectActiveMirrorKey(nextTavily.entries),
+      exaKeys: nextExa.keys,
+      tavilyKeys: nextTavily.keys,
+      exaStates: nextExa.states,
+      tavilyStates: nextTavily.states
+    };
+    await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: persisted });
+    return formatWebSearchConfig({
+      provider: store.provider,
+      exaKey: persisted.exaKey,
+      tavilyKey: persisted.tavilyKey,
+      exa: nextExa,
+      tavily: nextTavily
+    });
+  });
+}
+
 async function saveRedditWebSearchKey(rawProvider, rawKey) {
   if (rawProvider !== 'exa' && rawProvider !== 'tavily') {
     return { ok: false, error: 'Unsupported search provider' };
   }
-  const store = await readRedditWebSearchStore();
-  const next = {
-    provider: rawProvider,
-    exaKey: store.exaKey,
-    tavilyKey: store.tavilyKey
-  };
   if (typeof rawKey === 'string') {
     const trimmed = rawKey.trim();
     if (!trimmed) {
       return { ok: false, error: 'Enter an API key' };
     }
-    if (rawProvider === 'tavily') next.tavilyKey = trimmed;
-    else next.exaKey = trimmed;
+    return addRedditWebSearchKeys(rawProvider, trimmed, true);
   }
-  await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: next });
-  return formatWebSearchConfig(next);
+  return queueWebSearchTask(async () => {
+    const store = await readRedditWebSearchStoreUnsafe();
+    const persisted = {
+      provider: rawProvider,
+      exaKey: store.exaKey,
+      tavilyKey: store.tavilyKey,
+      exaKeys: store.exa.keys,
+      tavilyKeys: store.tavily.keys,
+      exaStates: store.exa.states,
+      tavilyStates: store.tavily.states
+    };
+    await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: persisted });
+    return formatWebSearchConfig({
+      ...store,
+      provider: rawProvider
+    });
+  });
 }
 
 async function clearRedditWebSearchKey(rawProvider) {
-  const store = await readRedditWebSearchStore();
-  const next = {
-    provider: store.provider,
-    exaKey: store.exaKey,
-    tavilyKey: store.tavilyKey
-  };
-  if (rawProvider === 'exa') {
-    next.exaKey = '';
-  } else if (rawProvider === 'tavily') {
-    next.tavilyKey = '';
-  } else {
-    next.exaKey = '';
-    next.tavilyKey = '';
-  }
-  await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: next });
-  return formatWebSearchConfig(next);
+  return queueWebSearchTask(async () => {
+    const store = await readRedditWebSearchStoreUnsafe();
+    const clearExa = rawProvider === 'exa' || (rawProvider !== 'tavily');
+    const clearTavily = rawProvider === 'tavily' || (rawProvider !== 'exa');
+    const nextExa = clearExa ? { keys: [], states: {}, entries: [] } : store.exa;
+    const nextTavily = clearTavily ? { keys: [], states: {}, entries: [] } : store.tavily;
+    const persisted = {
+      provider: store.provider,
+      exaKey: selectActiveMirrorKey(nextExa.entries),
+      tavilyKey: selectActiveMirrorKey(nextTavily.entries),
+      exaKeys: nextExa.keys,
+      tavilyKeys: nextTavily.keys,
+      exaStates: nextExa.states,
+      tavilyStates: nextTavily.states
+    };
+    await chrome.storage.local.set({ [REDDIT_WEBSEARCH_KEYS_STORAGE]: persisted });
+    return formatWebSearchConfig({
+      provider: store.provider,
+      exaKey: persisted.exaKey,
+      tavilyKey: persisted.tavilyKey,
+      exa: nextExa,
+      tavily: nextTavily
+    });
+  });
 }
 
 async function proxyRedditWebSearchFetch(rawUsername, rawProvider, meta = {}) {
@@ -5335,16 +5711,19 @@ async function proxyRedditWebSearchFetch(rawUsername, rawProvider, meta = {}) {
 
   const store = await readRedditWebSearchStore();
   const provider = rawProvider === 'exa' || rawProvider === 'tavily' ? rawProvider : store.provider;
-  const apiKey = provider === 'tavily' ? store.tavilyKey : store.exaKey;
-  if (!apiKey) {
+  const bucket = provider === 'tavily' ? store.tavily : store.exa;
+  const candidates = bucket.entries.filter((e) => !e.state.invalid);
+  if (candidates.length === 0) {
     return {
       ok: false,
       aborted: false,
-      status: 0,
+      status: bucket.entries.length > 0 ? 401 : 0,
       retryAfterMs: 0,
       provider,
       json: null,
-      error: `No ${provider === 'tavily' ? 'Tavily' : 'Exa'} API key configured`
+      error: bucket.entries.length > 0
+        ? `All ${provider === 'tavily' ? 'Tavily' : 'Exa'} API keys are marked invalid`
+        : `No ${provider === 'tavily' ? 'Tavily' : 'Exa'} API key configured`
     };
   }
 
@@ -5360,17 +5739,6 @@ async function proxyRedditWebSearchFetch(rawUsername, rawProvider, meta = {}) {
 
   try {
     const endpoint = provider === 'tavily' ? TAVILY_SEARCH_API_URL : EXA_SEARCH_API_URL;
-    const headers = provider === 'tavily'
-      ? {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          Authorization: `Bearer ${apiKey}`
-        }
-      : {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          'x-api-key': apiKey
-        };
     // Exa rejects includeDomains on type "lite"; omit type to use default "auto".
     const body = provider === 'tavily'
       ? JSON.stringify({
@@ -5384,50 +5752,125 @@ async function proxyRedditWebSearchFetch(rawUsername, rawProvider, meta = {}) {
           contents: { highlights: true }
         });
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      credentials: 'omit',
-      cache: 'no-store',
-      headers,
-      body,
-      signal: controller.signal
-    });
-    const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
-    const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+    let lastFailure = null;
+    for (const entry of candidates) {
+      if (controller.signal.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          status: 0,
+          retryAfterMs: 0,
+          provider,
+          json: null,
+          error: 'Aborted'
+        };
+      }
+      const headers = provider === 'tavily'
+        ? {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${entry.token}`
+          }
+        : {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'x-api-key': entry.token
+          };
 
-    if (!res.ok) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers,
+        body,
+        signal: controller.signal
+      });
+      const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+
+      if (!res.ok) {
+        const errLabel = `HTTP ${res.status}`;
+        if (res.status === 401 || res.status === 403) {
+          await patchWebSearchKeyStateById(provider, entry.id, {
+            invalid: true,
+            lastError: errLabel,
+            lastCheckedAt: Date.now()
+          });
+          lastFailure = {
+            ok: false,
+            aborted: false,
+            status: res.status,
+            retryAfterMs,
+            provider,
+            json: null,
+            error: errLabel
+          };
+          continue;
+        }
+        if (res.status === 402 || res.status === 429) {
+          await patchWebSearchKeyStateById(provider, entry.id, {
+            lastError: errLabel,
+            lastUsedAt: Date.now()
+          });
+          lastFailure = {
+            ok: false,
+            aborted: false,
+            status: res.status,
+            retryAfterMs,
+            provider,
+            json: null,
+            error: errLabel
+          };
+          continue;
+        }
+        return {
+          ok: false,
+          aborted: false,
+          status: res.status,
+          retryAfterMs,
+          provider,
+          json: null,
+          error: errLabel
+        };
+      }
+
+      if (!contentType.includes('application/json')) {
+        return {
+          ok: false,
+          aborted: false,
+          status: res.status,
+          retryAfterMs,
+          provider,
+          json: null,
+          error: `Unexpected content-type: ${contentType || 'unknown'}`
+        };
+      }
+
+      const json = await res.json();
+      await patchWebSearchKeyStateById(provider, entry.id, {
+        invalid: false,
+        lastError: '',
+        lastUsedAt: Date.now()
+      });
       return {
-        ok: false,
+        ok: true,
         aborted: false,
         status: res.status,
         retryAfterMs,
         provider,
-        json: null,
-        error: `HTTP ${res.status}`
+        json,
+        error: ''
       };
     }
 
-    if (!contentType.includes('application/json')) {
-      return {
-        ok: false,
-        aborted: false,
-        status: res.status,
-        retryAfterMs,
-        provider,
-        json: null,
-        error: `Unexpected content-type: ${contentType || 'unknown'}`
-      };
-    }
-
-    const json = await res.json();
-    return {
-      ok: true,
+    return lastFailure || {
+      ok: false,
       aborted: false,
-      status: res.status,
-      retryAfterMs,
+      status: 0,
+      retryAfterMs: 0,
       provider,
-      json,
-      error: ''
+      json: null,
+      error: 'All API keys failed'
     };
   } catch (err) {
     const aborted = err?.name === 'AbortError' || controller.signal.aborted;
@@ -5445,6 +5888,467 @@ async function proxyRedditWebSearchFetch(rawUsername, rawProvider, meta = {}) {
       redditHistoryRequests.delete(reqId);
     }
   }
+}
+
+let tregStorageQueue = Promise.resolve();
+
+function queueTregTask(taskFn) {
+  const next = tregStorageQueue.then(taskFn, taskFn);
+  tregStorageQueue = next.catch(() => {});
+  return next;
+}
+
+async function readTregPoolUnsafe() {
+  const res = await chrome.storage.local.get({
+    [TREG_KEYS_STORAGE]: [],
+    [TREG_KEY_STATES_STORAGE]: {}
+  });
+  return hydrateKeyEntries(res[TREG_KEYS_STORAGE], res[TREG_KEY_STATES_STORAGE]);
+}
+
+function loadTregPool() {
+  return queueTregTask(() => readTregPoolUnsafe());
+}
+
+function patchTregKeyStateById(keyId, patch) {
+  if (!keyId || !patch || typeof patch !== 'object') return Promise.resolve();
+  return queueTregTask(async () => {
+    const { entries, states } = await readTregPoolUnsafe();
+    const target = entries.find((e) => e.id === keyId);
+    if (!target) return;
+    states[keyId] = {
+      ...target.state,
+      ...patch
+    };
+    await chrome.storage.local.set({ [TREG_KEY_STATES_STORAGE]: states });
+  }).catch(() => {});
+}
+
+async function getTregTokenStatus() {
+  const { entries } = await loadTregPool();
+  return { ok: true, ...buildGenericPoolSummary(entries) };
+}
+
+async function addTregTokens(rawInput) {
+  const parsed = parseGenericTokenBatch(rawInput);
+  if (parsed.length === 0) {
+    return { ok: false, error: 'Enter one or more Treg tokens.' };
+  }
+  for (const token of parsed) {
+    if (/\s/.test(token)) {
+      return { ok: false, error: 'Treg tokens must not contain whitespace.' };
+    }
+  }
+
+  return queueTregTask(async () => {
+    const { keys, states } = await readTregPoolUnsafe();
+    const existingSet = new Set(keys);
+    const nextKeys = [...keys];
+    const nextStates = { ...states };
+    let addedCount = 0;
+
+    for (const token of parsed) {
+      const id = await computeTokenId(token);
+      if (existingSet.has(token)) {
+        nextStates[id] = {
+          ...normalizeGenericKeyState(nextStates[id]),
+          invalid: false,
+          lastError: '',
+          lastCheckedAt: Date.now()
+        };
+      } else {
+        existingSet.add(token);
+        nextKeys.push(token);
+        nextStates[id] = normalizeGenericKeyState({ lastCheckedAt: Date.now() });
+        addedCount += 1;
+      }
+    }
+
+    await chrome.storage.local.set({
+      [TREG_KEYS_STORAGE]: nextKeys,
+      [TREG_KEY_STATES_STORAGE]: nextStates
+    });
+    const refreshed = await readTregPoolUnsafe();
+    return {
+      ok: true,
+      addedCount,
+      ...buildGenericPoolSummary(refreshed.entries)
+    };
+  });
+}
+
+async function removeTregToken(rawTokenId) {
+  const targetId = typeof rawTokenId === 'string' ? rawTokenId.trim() : '';
+  return queueTregTask(async () => {
+    const { entries, states } = await readTregPoolUnsafe();
+    const keptEntries = entries.filter((e) => e.id !== targetId);
+    const nextKeys = keptEntries.map((e) => e.token);
+    const nextStates = {};
+    for (const entry of keptEntries) {
+      nextStates[entry.id] = states[entry.id] || entry.state;
+    }
+    await chrome.storage.local.set({
+      [TREG_KEYS_STORAGE]: nextKeys,
+      [TREG_KEY_STATES_STORAGE]: nextStates
+    });
+    const refreshed = await readTregPoolUnsafe();
+    return {
+      ok: true,
+      ...buildGenericPoolSummary(refreshed.entries)
+    };
+  });
+}
+
+async function clearTregTokens() {
+  return queueTregTask(async () => {
+    await chrome.storage.local.set({
+      [TREG_KEYS_STORAGE]: [],
+      [TREG_KEY_STATES_STORAGE]: {}
+    });
+    return {
+      ok: true,
+      ...buildGenericPoolSummary([])
+    };
+  });
+}
+
+async function proxyRedditTregFetch(rawUsername, rawMode, meta = {}) {
+  const mode = rawMode === 'web-search' ? 'web-search' : 'reddit-posts';
+  const username = typeof rawUsername === 'string' ? rawUsername.trim() : '';
+  if (!username || !/^[A-Za-z0-9_-]+$/.test(username)) {
+    return {
+      ok: false,
+      aborted: false,
+      status: 0,
+      code: 'invalid_username',
+      retryAfterMs: 0,
+      mode,
+      servedBy: '',
+      costMicro: '',
+      resultState: '',
+      json: null,
+      error: 'Invalid username'
+    };
+  }
+
+  const { entries } = await loadTregPool();
+  if (entries.length === 0) {
+    return {
+      ok: false,
+      aborted: false,
+      status: 401,
+      code: 'missing_treg_token',
+      retryAfterMs: 0,
+      mode,
+      servedBy: '',
+      costMicro: '',
+      resultState: '',
+      json: null,
+      error: 'No Treg token — set in Tokens window'
+    };
+  }
+  const candidates = entries.filter((e) => !e.state.invalid);
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      aborted: false,
+      status: 401,
+      code: 'invalid_treg_token',
+      retryAfterMs: 0,
+      mode,
+      servedBy: '',
+      costMicro: '',
+      resultState: '',
+      json: null,
+      error: 'All Treg tokens are marked invalid'
+    };
+  }
+
+  const controller = new AbortController();
+  const reqId = meta.requestId || '';
+  if (reqId) {
+    redditHistoryRequests.set(reqId, {
+      controller,
+      tabId: meta.tabId ?? null,
+      runId: Number.isFinite(Number(meta.runId)) ? Number(meta.runId) : 0
+    });
+  }
+
+  try {
+    const endpointId = mode === 'web-search' ? 'treg.web.search:free' : 'treg.reddit.search.posts:free';
+    const url = `${TREG_API_BASE}/${endpointId}`;
+    const body = mode === 'web-search'
+      ? JSON.stringify({ q: `site:reddit.com "${username}"`, contents: true })
+      : JSON.stringify({ q: `author:${username}`, sort: 'new' });
+
+    let lastFailure = null;
+    for (const entry of candidates) {
+      if (controller.signal.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          status: 0,
+          code: '',
+          retryAfterMs: 0,
+          mode,
+          servedBy: '',
+          costMicro: '',
+          resultState: '',
+          json: null,
+          error: 'Aborted'
+        };
+      }
+
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Treg-Token': entry.token
+        },
+        body,
+        signal: controller.signal
+      });
+      const retryAfterMs = parseRetryAfterHeaderMs(res.headers.get('retry-after'));
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      const servedBy = String(res.headers.get('x-treg-served-by') || '');
+      const costMicro = String(res.headers.get('x-treg-cost-micro') || '');
+      const resultState = String(res.headers.get('x-treg-result-state') || '');
+
+      if (!res.ok) {
+        const errLabel = `HTTP ${res.status}`;
+        if (res.status === 401 || res.status === 403) {
+          await patchTregKeyStateById(entry.id, {
+            invalid: true,
+            lastError: errLabel,
+            lastCheckedAt: Date.now()
+          });
+          lastFailure = {
+            ok: false,
+            aborted: false,
+            status: res.status,
+            code: 'invalid_treg_token',
+            retryAfterMs,
+            mode,
+            servedBy,
+            costMicro,
+            resultState,
+            json: null,
+            error: errLabel
+          };
+          continue;
+        }
+        if (res.status === 402 || res.status === 429) {
+          await patchTregKeyStateById(entry.id, {
+            lastError: errLabel,
+            lastUsedAt: Date.now()
+          });
+          lastFailure = {
+            ok: false,
+            aborted: false,
+            status: res.status,
+            code: res.status === 402 ? 'quota_exhausted' : 'rate_limited',
+            retryAfterMs,
+            mode,
+            servedBy,
+            costMicro,
+            resultState,
+            json: null,
+            error: errLabel
+          };
+          continue;
+        }
+        return {
+          ok: false,
+          aborted: false,
+          status: res.status,
+          code: '',
+          retryAfterMs,
+          mode,
+          servedBy,
+          costMicro,
+          resultState,
+          json: null,
+          error: errLabel
+        };
+      }
+
+      if (resultState === 'empty' && !contentType.includes('application/json')) {
+        await patchTregKeyStateById(entry.id, {
+          invalid: false,
+          lastError: '',
+          lastUsedAt: Date.now()
+        });
+        return {
+          ok: true,
+          aborted: false,
+          status: res.status,
+          code: '',
+          retryAfterMs,
+          mode,
+          servedBy,
+          costMicro,
+          resultState,
+          json: { output: [] },
+          error: ''
+        };
+      }
+
+      if (!contentType.includes('application/json')) {
+        return {
+          ok: false,
+          aborted: false,
+          status: res.status,
+          code: '',
+          retryAfterMs,
+          mode,
+          servedBy,
+          costMicro,
+          resultState,
+          json: null,
+          error: `Unexpected content-type: ${contentType || 'unknown'}`
+        };
+      }
+
+      const json = await res.json();
+      await patchTregKeyStateById(entry.id, {
+        invalid: false,
+        lastError: '',
+        lastUsedAt: Date.now()
+      });
+      return {
+        ok: true,
+        aborted: false,
+        status: res.status,
+        code: '',
+        retryAfterMs,
+        mode,
+        servedBy,
+        costMicro,
+        resultState,
+        json,
+        error: ''
+      };
+    }
+
+    return lastFailure || {
+      ok: false,
+      aborted: false,
+      status: 0,
+      code: '',
+      retryAfterMs: 0,
+      mode,
+      servedBy: '',
+      costMicro: '',
+      resultState: '',
+      json: null,
+      error: 'All Treg tokens failed'
+    };
+  } catch (err) {
+    const aborted = err?.name === 'AbortError' || controller.signal.aborted;
+    return {
+      ok: false,
+      aborted,
+      status: 0,
+      code: '',
+      retryAfterMs: 0,
+      mode,
+      servedBy: '',
+      costMicro: '',
+      resultState: '',
+      json: null,
+      error: aborted ? 'Aborted' : (err?.message || 'Treg fetch failed')
+    };
+  } finally {
+    if (reqId) {
+      redditHistoryRequests.delete(reqId);
+    }
+  }
+}
+
+let tokensWindowId = null;
+let tokensTabId = null;
+let tokensCreatingPromise = null;
+
+if (chrome.windows && chrome.windows.onRemoved) {
+  chrome.windows.onRemoved.addListener((windowId) => {
+    if (windowId === tokensWindowId) {
+      tokensWindowId = null;
+      tokensTabId = null;
+    }
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (tabId === tokensTabId) {
+      tokensTabId = null;
+      tokensWindowId = null;
+    }
+  });
+}
+
+async function presentTokensWindow(senderTabId = null) {
+  const pageUrl = chrome.runtime.getURL('tokens-window.html');
+  let preferredWindowId = null;
+  let insertIndex = null;
+
+  try {
+    const refTab = senderTabId != null ? await chrome.tabs.get(senderTabId).catch(() => null) : await getActiveTab();
+    preferredWindowId = refTab?.windowId ?? null;
+    insertIndex = typeof refTab?.index === 'number' ? refTab.index + 1 : null;
+  } catch {}
+
+  const activateTab = async (tabObj) => {
+    tokensTabId = tabObj.id ?? null;
+    tokensWindowId = tabObj.windowId ?? null;
+    if (tabObj.id != null) {
+      await chrome.tabs.update(tabObj.id, { active: true }).catch(() => {});
+    }
+    if (tabObj.windowId != null) {
+      await chrome.windows.update(tabObj.windowId, { focused: true }).catch(() => {});
+    }
+  };
+
+  if (tokensTabId != null) {
+    const existingTab = await chrome.tabs.get(tokensTabId).catch(() => null);
+    if (existingTab) {
+      await activateTab(existingTab);
+      return;
+    }
+    tokensTabId = null;
+    tokensWindowId = null;
+  }
+
+  try {
+    const existingTabs = await chrome.tabs.query({ url: pageUrl });
+    if (existingTabs && existingTabs.length > 0) {
+      await activateTab(existingTabs[0]);
+      return;
+    }
+  } catch {}
+
+  if (tokensCreatingPromise) {
+    await tokensCreatingPromise;
+    return;
+  }
+
+  tokensCreatingPromise = (async () => {
+    try {
+      const createOpts = { url: pageUrl, active: true };
+      if (preferredWindowId != null) createOpts.windowId = preferredWindowId;
+      if (typeof insertIndex === 'number') createOpts.index = insertIndex;
+      const createdTab = await chrome.tabs.create(createOpts);
+      tokensTabId = createdTab?.id ?? null;
+      tokensWindowId = createdTab?.windowId ?? null;
+    } finally {
+      tokensCreatingPromise = null;
+    }
+  })();
+
+  await tokensCreatingPromise;
 }
 
 // Track newly created background tabs awaiting URL commit before immediate discard

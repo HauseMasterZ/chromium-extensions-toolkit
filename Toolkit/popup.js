@@ -4,7 +4,7 @@
     const volumeBox = document.getElementById('volumeBox');
     const darkModeToggle = document.getElementById('toggleDarkMode');
     const btnAgentMail = document.getElementById('btnAgentMail');
-    const btnEditShortcuts = document.getElementById('btnEditShortcuts');
+    const btnTokens = document.getElementById('btnTokens');
     const inputSeekSeconds = document.getElementById('inputSeekSeconds');
     const toggleCustomSeek = document.getElementById('toggleCustomSeek');
     const toggleDefaultZoom = document.getElementById('toggleDefaultZoom');
@@ -537,8 +537,11 @@
       });
     });
 
-    btnEditShortcuts?.addEventListener('click', () => {
-      chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
+    btnTokens?.addEventListener('click', () => {
+      chrome.runtime.sendMessage({ action: 'tokens_open' }, () => {
+        if (chrome.runtime.lastError) return;
+        window.close();
+      });
     });
   });
 })();
