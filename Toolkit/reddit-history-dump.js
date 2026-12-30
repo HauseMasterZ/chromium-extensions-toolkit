@@ -650,6 +650,29 @@
     return ensureExactCommentPermalink(chosen, postId, commentId, subreddit);
   }
 
+  const SEARCH_SNIPPET_SOURCES = new Set(['treg', 'exa', 'tavily', 'websearch']);
+
+  function hasVerifiedAuthorSource(item) {
+    if (!item) return false;
+    return item.sources instanceof Set
+      ? Array.from(item.sources).some((src) => VERIFIED_AUTHOR_SOURCES.has(src))
+      : VERIFIED_AUTHOR_SOURCES.has(item.source);
+  }
+
+  function escapeRegExp(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function containsExactUsername(targetLower, ...fields) {
+    const clean = String(targetLower || '').trim().replace(/^u\//i, '').toLowerCase();
+    if (!clean) return false;
+    const re = new RegExp(`(?<![a-z0-9_-])${escapeRegExp(clean)}(?![a-z0-9_-])`, 'i');
+    for (const f of fields) {
+      if (typeof f === 'string' && f && re.test(f)) return true;
+    }
+    return false;
+  }
+
   function isCommentByOp(item) {
     if (!item || item.kind !== 'comment') return false;
     if (item.isOp === true) return true;
@@ -657,10 +680,7 @@
     if (!postId) return false;
     const post = state.itemsById.get(`t3_${postId}`);
     if (!post || post.kind !== 'post') return false;
-    const hasVerifiedSource = post.sources
-      ? Array.from(post.sources).some((src) => VERIFIED_AUTHOR_SOURCES.has(src))
-      : VERIFIED_AUTHOR_SOURCES.has(post.source);
-    if (!hasVerifiedSource) return false;
+    if (!hasVerifiedAuthorSource(post)) return false;
     const commentAuthor = String(item.author || '').trim().replace(/^u\//i, '');
     const postAuthor = String(post.author || '').trim().replace(/^u\//i, '');
     if (!commentAuthor || !postAuthor || isPlaceholderText(commentAuthor) || isPlaceholderText(postAuthor)) {
@@ -672,12 +692,20 @@
   function mergeTwoRecords(existing, incoming) {
     const existingTs = getEffectiveTimestamp(existing);
     const incomingTs = getEffectiveTimestamp(incoming);
-    const incomingIsNewer =
-      incomingTs > existingTs ||
-      (incomingTs === existingTs && incoming.source === 'reddit-live' && existing.source !== 'reddit-live');
+    const existingIsSnippetOnly = Boolean(existing.isSearchSnippet && !hasVerifiedAuthorSource(existing));
+    const incomingIsSnippetOnly = Boolean(incoming.isSearchSnippet && !hasVerifiedAuthorSource(incoming));
+    const incomingIsNewer = existingIsSnippetOnly !== incomingIsSnippetOnly
+      ? !incomingIsSnippetOnly
+      : (
+          incomingTs > existingTs ||
+          (incomingTs === existingTs && incoming.source === 'reddit-live' && existing.source !== 'reddit-live')
+        );
 
     const winner = incomingIsNewer ? incoming : existing;
     const loser = incomingIsNewer ? existing : incoming;
+    const winnerVerified = hasVerifiedAuthorSource(winner);
+    const winnerIsNonSnippet = winnerVerified || !winner.isSearchSnippet;
+    const loserIsSnippetOnly = Boolean(loser.isSearchSnippet && !hasVerifiedAuthorSource(loser));
 
     const mergedSources = new Set(existing.sources || [existing.source]);
     if (incoming.sources) {
@@ -692,10 +720,13 @@
 
     const winnerHasRealBody = !isPlaceholderText(winner.body);
     const loserHasRealBody = !isPlaceholderText(loser.body);
+    const allowLoserBody = loserHasRealBody && !(winnerIsNonSnippet && loserIsSnippetOnly);
     const body = winnerHasRealBody
       ? winner.body
-      : (loserHasRealBody ? loser.body : (winner.body || loser.body));
-    const deleted = winnerHasRealBody || loserHasRealBody ? false : Boolean(winner.deleted && loser.deleted);
+      : (allowLoserBody ? loser.body : (winner.body || (loserIsSnippetOnly && winnerIsNonSnippet ? '' : loser.body) || ''));
+    const deleted = winnerHasRealBody || allowLoserBody
+      ? false
+      : (winnerIsNonSnippet && loserIsSnippetOnly ? Boolean(winner.deleted) : Boolean(winner.deleted && loser.deleted));
     const removalStatus = winner.removalStatus || loser.removalStatus || '';
 
     const score = Number.isFinite(winner.score) ? winner.score : (Number.isFinite(loser.score) ? loser.score : null);
@@ -710,6 +741,15 @@
     const permalink = kind === 'comment'
       ? chooseBestCommentPermalink(winner.permalink, loser.permalink, postId, id, subreddit)
       : (winner.permalink || loser.permalink);
+    const keepWinnerTimestamps = winnerIsNonSnippet && loserIsSnippetOnly && (winner.createdUtc || 0) > 0;
+    const createdUtc = keepWinnerTimestamps
+      ? winner.createdUtc
+      : Math.max(winner.createdUtc || 0, loser.createdUtc || 0);
+    const editedUtc = keepWinnerTimestamps
+      ? (winner.editedUtc || 0)
+      : Math.max(winner.editedUtc || 0, loser.editedUtc || 0);
+    const isSearchSnippet = !hasVerifiedAuthorSource({ sources: mergedSources })
+      && Boolean(existing.isSearchSnippet && incoming.isSearchSnippet);
 
     return {
       kind,
@@ -725,11 +765,12 @@
       permalink,
       score,
       numComments,
-      createdUtc: Math.max(winner.createdUtc || 0, loser.createdUtc || 0),
-      editedUtc: Math.max(winner.editedUtc || 0, loser.editedUtc || 0),
+      createdUtc,
+      editedUtc,
       deleted,
       removalStatus,
       isOp: Boolean(winner.isOp || loser.isOp),
+      isSearchSnippet,
       source: winner.source || loser.source,
       sources: mergedSources
     };
@@ -959,7 +1000,7 @@
     }
   }
 
-  function normalizeWebSearchResult(item, provider) {
+  function normalizeWebSearchResult(item, provider, targetLower = '') {
     if (!item || typeof item !== 'object') return null;
     const info = parseRedditUrlInfo(item.url);
     if (!info) return null;
@@ -970,6 +1011,10 @@
           ? item.highlights.map((h) => (typeof h === 'string' ? h.trim() : '')).filter(Boolean).join('\n...\n')
           : '')
       : (typeof item.content === 'string' ? item.content.trim() : '');
+    const expectedUser = targetLower || state.username;
+    if (expectedUser && !containsExactUsername(expectedUser, item.url, rawTitle, body)) {
+      return null;
+    }
     const createdUtc = parseTimestampAttr(item.publishedDate || item.published_date);
     const permalink = info.kind === 'comment'
       ? ensureExactCommentPermalink(info.permalink, info.postId, info.id, info.subreddit)
@@ -995,6 +1040,7 @@
       deleted: false,
       removalStatus: '',
       isOp: false,
+      isSearchSnippet: true,
       source: src
     };
   }
@@ -1032,10 +1078,18 @@
     const row = (entry.data && typeof entry.data === 'object' && !Array.isArray(entry.data))
       ? entry.data
       : entry;
-    const rawAuthor = typeof row.author === 'string'
-      ? row.author.trim().replace(/^u\//i, '').toLowerCase()
+    const rawAuthorVal = row.author ?? row.username ?? row.author_name;
+    const rawAuthor = typeof rawAuthorVal === 'string'
+      ? rawAuthorVal.trim().replace(/^u\//i, '').toLowerCase()
       : '';
     if (rawAuthor && targetLower && rawAuthor !== targetLower) {
+      return null;
+    }
+    const expectedUser = targetLower || state.username;
+    const rowBody = typeof row.selftext === 'string'
+      ? row.selftext
+      : (typeof row.body === 'string' ? row.body : (typeof row.text === 'string' ? row.text : ''));
+    if (!rawAuthor && expectedUser && !containsExactUsername(expectedUser, row.url, row.permalink, row.title, rowBody)) {
       return null;
     }
     const id = normalizeBase36Id(row.id || row.name || row.post_id || row.postId, 't3');
@@ -1045,9 +1099,7 @@
         author: rawAuthor || state.username,
         subreddit: row.subreddit || row.subreddit_name_prefixed?.replace(/^r\//i, '') || '',
         title: typeof row.title === 'string' ? row.title : '',
-        selftext: typeof row.selftext === 'string'
-          ? row.selftext
-          : (typeof row.body === 'string' ? row.body : (typeof row.text === 'string' ? row.text : '')),
+        selftext: rowBody,
         permalink: typeof row.permalink === 'string'
           ? row.permalink
           : (typeof row.url === 'string' && /reddit\.com\/.*\/comments\//i.test(row.url) ? row.url : ''),
@@ -1057,7 +1109,10 @@
         num_comments: parseOptionalNumber(row.num_comments ?? row.numComments ?? row.comments_count),
         removed_by_category: row.removed_by_category || ''
       }, 'treg');
-      if (normalized) return normalized;
+      if (normalized) {
+        normalized.isSearchSnippet = !rawAuthor;
+        return normalized;
+      }
     }
     const fallbackUrl = typeof row.url === 'string' ? row.url : (typeof row.permalink === 'string' ? row.permalink : '');
     if (!fallbackUrl) return null;
@@ -1074,7 +1129,7 @@
       author: rawAuthor || state.username,
       subreddit: info.subreddit,
       title: info.kind === 'post' ? (String(row.title || '').trim() || '(untitled post)') : '',
-      body: typeof row.selftext === 'string' ? row.selftext.trim() : (typeof row.body === 'string' ? row.body.trim() : (typeof row.text === 'string' ? row.text.trim() : '')),
+      body: rowBody.trim(),
       linkTitle: info.kind === 'comment' ? String(row.title || '').trim() : '',
       externalUrl: '',
       permalink,
@@ -1085,11 +1140,12 @@
       deleted: false,
       removalStatus: '',
       isOp: false,
+      isSearchSnippet: !rawAuthor,
       source: 'treg'
     };
   }
 
-  function normalizeTregWebResult(item) {
+  function normalizeTregWebResult(item, targetLower = '') {
     if (!item || typeof item !== 'object') return null;
     const rawUrl = typeof item.url === 'string'
       ? item.url
@@ -1108,6 +1164,10 @@
       body = item.snippet.trim();
     } else if (typeof item.description === 'string') {
       body = item.description.trim();
+    }
+    const expectedUser = targetLower || state.username;
+    if (expectedUser && !containsExactUsername(expectedUser, rawUrl, rawTitle, body)) {
+      return null;
     }
     const createdUtc = parseTimestampAttr(item.publishedDate || item.published_date || item.date || item.publishedAt);
     const permalink = info.kind === 'comment'
@@ -1132,6 +1192,7 @@
       deleted: false,
       removalStatus: '',
       isOp: false,
+      isSearchSnippet: true,
       source: 'treg'
     };
   }
@@ -2192,7 +2253,7 @@
     let newPosts = 0;
     let newComments = 0;
     for (const row of rows) {
-      const normalized = normalizeWebSearchResult(row, usedProvider);
+      const normalized = normalizeWebSearchResult(row, usedProvider, username.toLowerCase());
       if (!normalized) continue;
       recordHydratedItem(normalized, runId);
       if (!seenIds.has(normalized.fullname)) {
@@ -2243,7 +2304,7 @@
       for (const row of rows) {
         const normalized = mode === 'reddit-posts'
           ? normalizeTregRedditPost(row, targetLower)
-          : normalizeTregWebResult(row);
+          : normalizeTregWebResult(row, targetLower);
         if (!normalized) continue;
         recordHydratedItem(normalized, runId);
         if (!seenIds.has(normalized.fullname)) {
@@ -3305,6 +3366,9 @@
       const srcBadge = document.createElement('span');
       srcBadge.className = 'toolkit-rh-badge';
       srcBadge.textContent = SOURCE_BADGE_LABELS[srcKey] || PROVIDERS[srcKey]?.label || srcKey;
+      if (item.isSearchSnippet && SEARCH_SNIPPET_SOURCES.has(srcKey)) {
+        srcBadge.title = 'Search snippet match (author unverified)';
+      }
       meta.appendChild(srcBadge);
     }
 
