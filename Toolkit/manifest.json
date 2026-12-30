@@ -59,6 +59,15 @@
       "css": ["google-ai-threads-delete.css"],
       "run_at": "document_start",
       "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.reddit.com/*",
+        "https://reddit.com/*",
+        "https://sh.reddit.com/*"
+      ],
+      "js": ["reddit-history-cue.js"],
+      "run_at": "document_idle"
     }
   ],
   "commands": {

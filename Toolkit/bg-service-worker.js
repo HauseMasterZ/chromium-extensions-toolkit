@@ -4866,6 +4866,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       );
       try { sendResponse({ ok: true }); } catch {}
       return false;
+    case 'trigger_reddit_history':
+      if (sender?.tab?.id == null) {
+        try { sendResponse({ ok: false, error: 'Missing tab context' }); } catch {}
+        return false;
+      }
+      handleRedditHistoryCommand(sender.tab)
+        .then(() => {
+          try { sendResponse({ ok: true }); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Trigger failed' }); } catch {}
+        });
+      return true;
     case 'reddit_postrewind_fetch':
       proxyPostRewindFetch(msg.username, msg.mode, {
         requestId: typeof msg.requestId === 'string' ? msg.requestId : '',

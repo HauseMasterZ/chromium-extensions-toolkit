@@ -2811,6 +2811,12 @@
       closeWebSearchPopover();
     }
     updateWebSearchPopoverUi();
+    if (typeof window.__TOOLKIT_REDDIT_HISTORY_CUE_SYNC__ === 'function') {
+      window.__TOOLKIT_REDDIT_HISTORY_CUE_SYNC__({
+        active: Boolean(state.rootEl && state.rootEl.isConnected),
+        running: Boolean(state.running)
+      });
+    }
   }
 
   function supportsNativePopover() {
@@ -3693,7 +3699,12 @@
   }
 
   function isToolkitNode(node) {
-    return Boolean(node) && (node === state.rootEl || node === state.toastEl || node === state.webSearchPopoverEl);
+    return Boolean(node) && (
+      node === state.rootEl ||
+      node === state.toastEl ||
+      node === state.webSearchPopoverEl ||
+      node.id === 'toolkit-reddit-history-cue-host'
+    );
   }
 
   function hasActivePartialAncestor(node) {
@@ -4059,7 +4070,7 @@
         }
       }
       if (!anchor && event.target && typeof event.target.closest === 'function') {
-        if (event.target.closest('#toolkit-reddit-history-root, #toolkit-reddit-toast, #toolkit-rh-websearch-popover')) {
+        if (event.target.closest('#toolkit-reddit-history-root, #toolkit-reddit-toast, #toolkit-rh-websearch-popover, #toolkit-reddit-history-cue-host')) {
           return;
         }
         anchor = event.target.closest('a[href]');
@@ -4340,6 +4351,10 @@
     if (state.rootEl) {
       state.rootEl.remove();
       state.rootEl = null;
+    }
+
+    if (typeof window.__TOOLKIT_REDDIT_HISTORY_CUE_SYNC__ === 'function') {
+      window.__TOOLKIT_REDDIT_HISTORY_CUE_SYNC__({ active: false, running: false });
     }
 
     if (showDismissToast && !isPageUnload) {
