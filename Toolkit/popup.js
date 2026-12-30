@@ -100,7 +100,7 @@
           inputSeekSeconds.value = 1;
           toggleCustomSeek.checked = false;
           try {
-            const res = await chrome.tabs.sendMessage(tab.id, { action: 'getSeekStatus' }).catch(() => null);
+            const res = await chrome.tabs.sendMessage(tab.id, { action: 'getSeekStatus' }, { frameId: 0 }).catch(() => null);
             if (res) {
               toggleCustomSeek.checked = Boolean(res.enabled);
               inputSeekSeconds.value = res.duration || 1;
@@ -162,14 +162,22 @@
         inputSeekSeconds.value = duration;
 
         try {
-          let res = await chrome.tabs.sendMessage(tab.id, { action: 'setSeekStatus', enabled, duration }).catch(() => null);
-          if (!res) {
+          if (enabled) {
             await chrome.scripting.executeScript({
-              target: { tabId: tab.id },
+              target: { tabId: tab.id, allFrames: true },
               files: ['custom-seek.js']
             });
-            await chrome.tabs.sendMessage(tab.id, { action: 'setSeekStatus', enabled, duration });
           }
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id, allFrames: true },
+            func: (nextEnabled, nextDuration) => {
+              if (typeof window.__toolkitSetSeekStatus === 'function') {
+                return window.__toolkitSetSeekStatus(nextEnabled, nextDuration);
+              }
+              return null;
+            },
+            args: [enabled, duration]
+          });
         } catch (err) {
           console.error('Failed to set seek status:', err);
         }

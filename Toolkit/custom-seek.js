@@ -2,8 +2,24 @@
     if (window.__customSeekInjected) return;
     window.__customSeekInjected = true;
 
+    const MIN_SEEK_SECONDS = 1;
+    const MAX_SEEK_SECONDS = 300;
     let isEnabled = false;
-    let seekDuration = 1;
+    let seekDuration = MIN_SEEK_SECONDS;
+
+    function clampDuration(raw) {
+        return Math.max(MIN_SEEK_SECONDS, Math.min(MAX_SEEK_SECONDS, Number(raw) || MIN_SEEK_SECONDS));
+    }
+
+    function applySeekStatus(enabled, duration) {
+        isEnabled = Boolean(enabled);
+        if (duration !== undefined) {
+            seekDuration = clampDuration(duration);
+        }
+        return { success: true, enabled: isEnabled, duration: seekDuration };
+    }
+
+    window.__toolkitSetSeekStatus = applySeekStatus;
 
     // Listen for per-tab toggle/status messages from popup
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -12,17 +28,31 @@
             return false;
         }
         if (msg.action === 'setSeekStatus') {
-            isEnabled = Boolean(msg.enabled);
-            if (msg.duration !== undefined) {
-                seekDuration = Math.max(1, Number(msg.duration) || 1);
-            }
-            sendResponse({ success: true, enabled: isEnabled, duration: seekDuration });
+            sendResponse(applySeekStatus(msg.enabled, msg.duration));
             return false;
         }
     });
 
+    function collectVideos(root, out) {
+        if (!root) return;
+        const directVideos = root.getElementsByTagName
+            ? root.getElementsByTagName('video')
+            : root.querySelectorAll('video');
+        for (let i = 0; i < directVideos.length; i++) {
+            out.push(directVideos[i]);
+        }
+        const elements = root.getElementsByTagName
+            ? root.getElementsByTagName('*')
+            : root.querySelectorAll('*');
+        for (let i = 0; i < elements.length; i++) {
+            const sr = elements[i].shadowRoot;
+            if (sr) collectVideos(sr, out);
+        }
+    }
+
     function getTargetVideo() {
-        const videoList = document.getElementsByTagName('video');
+        const videoList = [];
+        collectVideos(document, videoList);
         if (videoList.length === 0) return null;
 
         let largestPlaying = null;
@@ -49,55 +79,6 @@
         return largestPlaying || largestAny;
     }
 
-    let badgeTimeout = null;
-    let cachedBadge = null;
-
-    function showSeekBadge(delta) {
-        if (!cachedBadge || !cachedBadge.isConnected) {
-            cachedBadge = document.getElementById('toolkit-seek-badge');
-            if (!cachedBadge) {
-                cachedBadge = document.createElement('div');
-                cachedBadge.id = 'toolkit-seek-badge';
-                cachedBadge.style.cssText = `
-                    position: fixed;
-                    top: 12%;
-                    left: 50%;
-                    transform: translateX(-50%);
-                    background: rgba(18, 18, 18, 0.85);
-                    backdrop-filter: blur(16px);
-                    -webkit-backdrop-filter: blur(16px);
-                    color: #ffffff;
-                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                    font-size: 14px;
-                    font-weight: 600;
-                    padding: 6px 14px;
-                    border-radius: 20px;
-                    border: 1px solid rgba(255, 255, 255, 0.15);
-                    z-index: 2147483647;
-                    pointer-events: none;
-                    transition: opacity 0.2s ease, transform 0.2s ease;
-                    box-shadow: 0 4px 20px rgba(0,0,0,0.5);
-                    opacity: 0;
-                `;
-                (document.body || document.documentElement).appendChild(cachedBadge);
-            }
-        }
-        const badge = cachedBadge;
-
-
-        const sign = delta > 0 ? '+' : '';
-        const symbol = delta > 0 ? '>>' : '<<';
-        badge.textContent = `${symbol} ${sign}${delta}s`;
-        badge.style.opacity = '1';
-        badge.style.transform = 'translateX(-50%) scale(1)';
-
-        clearTimeout(badgeTimeout);
-        badgeTimeout = setTimeout(() => {
-            badge.style.opacity = '0';
-            badge.style.transform = 'translateX(-50%) scale(0.95)';
-        }, 500);
-    }
-
     window.addEventListener('keydown', (e) => {
         if (!isEnabled) return;
         if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
@@ -115,8 +96,7 @@
         e.stopImmediatePropagation();
 
         const delta = (e.key === 'ArrowRight' ? 1 : -1) * seekDuration;
-        const newTime = Math.max(0, Math.min(video.duration || Infinity, video.currentTime + delta));
-        video.currentTime = newTime;
-        showSeekBadge(delta);
+        const maxTime = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+        video.currentTime = Math.max(0, Math.min(maxTime, video.currentTime + delta));
     }, { capture: true });
 })();
