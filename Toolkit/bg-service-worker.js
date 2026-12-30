@@ -4270,13 +4270,16 @@ function rehydrateFeatureScripts() {
   });
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  vcpFeatureMasks = {};
-  colorPresetCaps = {};
-  inputSourceCaps = {};
-  try {
-    chrome.storage?.session?.remove(['vcpFeatureMasks', 'colorPresetCaps', 'inputSourceCaps'])?.catch?.(() => {});
-  } catch {}
+chrome.runtime.onInstalled.addListener((details) => {
+  if (details?.reason === 'install') {
+    vcpFeatureMasks = {};
+    colorPresetCaps = {};
+    inputSourceCaps = {};
+    try {
+      chrome.storage?.local?.remove(['vcpFeatureMasks', 'colorPresetCaps', 'inputSourceCaps'])?.catch?.(() => {});
+      chrome.storage?.session?.remove(['vcpFeatureMasks', 'colorPresetCaps', 'inputSourceCaps'])?.catch?.(() => {});
+    } catch {}
+  }
 
   rehydrateFeatureScripts();
 });
@@ -6882,12 +6885,12 @@ function ensureTelemetryStorageHydrated() {
 
   const sessionPromise = new Promise((resolve) => {
     try {
-      if (!chrome.storage?.session?.get) {
+      if (!chrome.storage?.local?.get) {
         isVcpCacheHydrated = true;
         resolve();
         return;
       }
-      chrome.storage.session.get({ vcpFeatureMasks: {}, colorPresetCaps: {}, inputSourceCaps: {} }, (res) => {
+      chrome.storage.local.get({ vcpFeatureMasks: {}, colorPresetCaps: {}, inputSourceCaps: {} }, (res) => {
         if (!chrome.runtime.lastError && res) {
           if (res.vcpFeatureMasks && typeof res.vcpFeatureMasks === 'object') {
             const clean = {};
@@ -7103,12 +7106,12 @@ function startNativeTelemetry() {
             }
           }
           if (maskChanged || capsChanged || inputsChanged) {
-            const sessionUpdate = {};
-            if (maskChanged) sessionUpdate.vcpFeatureMasks = { ...vcpFeatureMasks };
-            if (capsChanged) sessionUpdate.colorPresetCaps = { ...colorPresetCaps };
-            if (inputsChanged) sessionUpdate.inputSourceCaps = { ...inputSourceCaps };
+            const cacheUpdate = {};
+            if (maskChanged) cacheUpdate.vcpFeatureMasks = { ...vcpFeatureMasks };
+            if (capsChanged) cacheUpdate.colorPresetCaps = { ...colorPresetCaps };
+            if (inputsChanged) cacheUpdate.inputSourceCaps = { ...inputSourceCaps };
             try {
-              chrome.storage?.session?.set(sessionUpdate)?.catch?.(() => {});
+              chrome.storage?.local?.set(cacheUpdate)?.catch?.(() => {});
             } catch {}
           }
         }
