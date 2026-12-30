@@ -2497,21 +2497,38 @@ std::atomic<int> CompletedProbeId{0};
 HANDLE WakeSignal = nullptr;
 HANDLE ProbeReadyEvent = nullptr;
 
+struct PendingControlWrite {
+    std::string monitorId;
+    std::string pnpId;
+    std::string gdiDevice;
+    std::string control;
+    int value = 0;
+    bool isInternal = false;
+};
+
 std::vector<DisplayDeviceItem> CurrentMonitors;
 std::vector<BoundPhysicalMonitor> BoundMonitors;
 std::unordered_map<std::string, std::string> SavedFriendlyNames;
 std::unordered_map<std::string, int> SavedVcpMasks;
 std::unordered_map<std::string, std::vector<int>> SavedColorPresets;
 std::unordered_map<std::string, std::vector<int>> SavedInputSources;
+std::unordered_set<std::string> AttemptedCapKeys;
 std::vector<std::string> PendingCapKeys;
 std::unordered_map<std::string, std::string> EdidNameCache;
 std::string SavedInternalPnpId;
 std::mutex SyncMutex;
 std::mutex ProbeMutex;
 std::mutex CapThreadMutex;
+std::mutex ControlQueueMutex;
+std::condition_variable ControlQueueCv;
+std::deque<std::string> ControlQueueOrder;
+std::unordered_map<std::string, PendingControlWrite> ControlQueueMap;
+std::atomic<bool> ControlWorkerBusy{false};
+std::atomic<bool> InitDisplayReceived{false};
 std::atomic<bool> IsCapDiscovering{false};
 std::thread ProbeThread;
 std::thread StdinThread;
+std::thread ControlThread;
 std::thread CapThread;
 
 int internalContrast = 50;
@@ -2519,27 +2536,18 @@ int internalGainR = 50;
 int internalGainG = 50;
 int internalGainB = 50;
 
-void DestroyMonitorSets(const std::vector<std::shared_ptr<std::vector<PHYSICAL_MONITOR>>>& sets) {
-    std::vector<std::vector<PHYSICAL_MONITOR>*> destroyed;
-    destroyed.reserve(sets.size());
-    for (const auto& arr : sets) {
-        if (arr && !arr->empty() && std::find(destroyed.begin(), destroyed.end(), arr.get()) == destroyed.end()) {
-            destroyed.push_back(arr.get());
-            DestroyPhysicalMonitors((DWORD)arr->size(), arr->data());
-        }
+void DestroyPhysicalMonitorVec(std::vector<PHYSICAL_MONITOR>* p) {
+    if (!p) return;
+    if (!p->empty()) {
+        DestroyPhysicalMonitors((DWORD)p->size(), p->data());
     }
+    delete p;
 }
 
 void ReleaseBoundMonitorsLocked() {
-    std::vector<std::shared_ptr<std::vector<PHYSICAL_MONITOR>>> sets;
-    sets.reserve(BoundMonitors.size());
-    for (auto& b : BoundMonitors) {
-        if (b.monitorSet) {
-            sets.push_back(std::move(b.monitorSet));
-        }
-    }
+    // Physical monitor handles are owned by shared_ptr custom deleters so in-flight
+    // probe/control snapshots keep their handles valid until released.
     BoundMonitors.clear();
-    DestroyMonitorSets(sets);
 }
 
 std::string ExtractPnpIdFromDeviceString(const std::string& devId) {
@@ -2992,7 +3000,6 @@ void BindPhysicalMonitors(bool signalWake = false) {
     const bool hasCcd = QueryActiveInternalDisplays(ccdInternalGdi, ccdInternalPnp, ccdFirstInternalGdi);
 
     std::vector<BoundPhysicalMonitor> boundList;
-    std::vector<std::shared_ptr<std::vector<PHYSICAL_MONITOR>>> allocatedSets;
     int ddcIndex = 0;
 
     std::vector<DisplayDeviceItem> prevMonitors;
@@ -3012,7 +3019,6 @@ void BindPhysicalMonitors(bool signalWake = false) {
         intR = internalGainR;
         intG = internalGainG;
         intB = internalGainB;
-        ReleaseBoundMonitorsLocked();
     }
 
     auto resolveFriendlyName = [&](const std::string& pnp, const std::string& fallback) -> std::string {
@@ -3076,9 +3082,9 @@ void BindPhysicalMonitors(bool signalWake = false) {
 
             DWORD count = 0;
             if (GetNumberOfPhysicalMonitorsFromHMONITOR(raw.hMonitor, &count) && count > 0) {
-                auto physSet = std::make_shared<std::vector<PHYSICAL_MONITOR>>(count);
-                if (GetPhysicalMonitorsFromHMONITOR(raw.hMonitor, count, physSet->data())) {
-                    allocatedSets.push_back(physSet);
+                auto* rawVec = new std::vector<PHYSICAL_MONITOR>(count);
+                if (GetPhysicalMonitorsFromHMONITOR(raw.hMonitor, count, rawVec->data())) {
+                    std::shared_ptr<std::vector<PHYSICAL_MONITOR>> physSet(rawVec, DestroyPhysicalMonitorVec);
                     for (DWORD i = 0; i < count; i++) {
                         std::string canonicalId = !raw.pnpId.empty() ? raw.pnpId : (!raw.gdiDev.empty() ? raw.gdiDev : ("mon_" + std::to_string(ddcIndex)));
                         BoundPhysicalMonitor b = makeBound(
@@ -3099,6 +3105,8 @@ void BindPhysicalMonitors(bool signalWake = false) {
                         boundList.push_back(std::move(b));
                         ddcIndex++;
                     }
+                } else {
+                    delete rawVec;
                 }
             }
         }
@@ -3206,15 +3214,17 @@ void BindPhysicalMonitors(bool signalWake = false) {
             initialDevList.push_back(std::move(item));
         }
 
+        std::vector<BoundPhysicalMonitor> oldBound;
         {
             std::lock_guard<std::mutex> lock(SyncMutex);
+            oldBound = std::move(BoundMonitors);
             BoundMonitors = std::move(boundList);
             CurrentMonitors = std::move(initialDevList);
         }
-        allocatedSets.clear();
+        oldBound.clear();
         if (signalWake && WakeSignal) SetEvent(WakeSignal);
     } catch (...) {
-        DestroyMonitorSets(allocatedSets);
+        // BoundMonitors elements release handles automatically via shared_ptr custom deleter.
     }
 }
 
@@ -3305,13 +3315,17 @@ bool ApplyControl(const std::string& monitorId, const std::string& control, int 
     }
     bool reboundMissing = false;
     if (!hasTarget) {
+        std::lock_guard<std::mutex> pLock(ProbeMutex);
         {
-            std::lock_guard<std::mutex> pLock(ProbeMutex);
-            BindPhysicalMonitors(false);
+            std::lock_guard<std::mutex> sLock(SyncMutex);
+            hasTarget = FindBoundTargetLocked(monitorId, pnpId, gdiDev, isInt, target);
         }
-        std::lock_guard<std::mutex> sLock(SyncMutex);
-        hasTarget = FindBoundTargetLocked(monitorId, pnpId, gdiDev, isInt, target);
-        reboundMissing = hasTarget;
+        if (!hasTarget) {
+            BindPhysicalMonitors(false);
+            std::lock_guard<std::mutex> sLock(SyncMutex);
+            hasTarget = FindBoundTargetLocked(monitorId, pnpId, gdiDev, isInt, target);
+            reboundMissing = hasTarget;
+        }
     }
 
     std::string ctrl;
@@ -3655,15 +3669,20 @@ void ReadTelemetryFeatures(bool forceFullDiscovery = false) {
             return (int)rCur;
         };
 
-        // 6. Strobing/VRB & Overdrive
+        // 6. Strobing/VRB & Overdrive (probe vendor-preferred mprtVcp first to avoid wasted DDC/CI failures)
+        const uint8_t primaryMprt = quirk.mprtVcp ? quirk.mprtVcp : ProfileConfig::Monitor.vcpMprtEf;
+        const int primaryMprtMask = (primaryMprt == ProfileConfig::Monitor.vcpMprtE5) ? VCP_MASK_VRB_E5 : VCP_MASK_VRB_EF;
+        const uint8_t fallbackMprt = (primaryMprt == ProfileConfig::Monitor.vcpMprtE5) ? ProfileConfig::Monitor.vcpMprtEf : ProfileConfig::Monitor.vcpMprtE5;
+        const int fallbackMprtMask = (fallbackMprt == ProfileConfig::Monitor.vcpMprtE5) ? VCP_MASK_VRB_E5 : VCP_MASK_VRB_EF;
+
         int strVal = -1;
-        if (!hasMask || (cachedMask & VCP_MASK_VRB_E5) != 0) {
-            strVal = readVerifiedVcp(ProfileConfig::Monitor.vcpMprtE5);
-            if (strVal >= 0) discoveredMask |= VCP_MASK_VRB_E5;
+        if (!hasMask || (cachedMask & primaryMprtMask) != 0) {
+            strVal = readVerifiedVcp(primaryMprt);
+            if (strVal >= 0) discoveredMask |= primaryMprtMask;
         }
-        if (strVal < 0 && (!hasMask || (cachedMask & VCP_MASK_VRB_EF) != 0)) {
-            strVal = readVerifiedVcp(ProfileConfig::Monitor.vcpMprtEf);
-            if (strVal >= 0) discoveredMask |= VCP_MASK_VRB_EF;
+        if (strVal < 0 && (!hasMask || (cachedMask & fallbackMprtMask) != 0)) {
+            strVal = readVerifiedVcp(fallbackMprt);
+            if (strVal >= 0) discoveredMask |= fallbackMprtMask;
         }
         if (strVal >= 0) {
             u.strobing = strVal;
@@ -3836,7 +3855,9 @@ void RequestAsyncCapDiscovery(const std::vector<std::string>& cacheKeys) {
         std::lock_guard<std::mutex> lock(SyncMutex);
         for (const auto& k : cacheKeys) {
             std::string lower = ToLowerAscii(k);
-            if (!lower.empty() && std::find(PendingCapKeys.begin(), PendingCapKeys.end(), lower) == PendingCapKeys.end()) {
+            if (!lower.empty() &&
+                AttemptedCapKeys.count(lower) == 0 &&
+                std::find(PendingCapKeys.begin(), PendingCapKeys.end(), lower) == PendingCapKeys.end()) {
                 PendingCapKeys.push_back(std::move(lower));
             }
         }
@@ -3883,6 +3904,19 @@ void RequestAsyncCapDiscovery(const std::vector<std::string>& cacheKeys) {
 
             for (const auto& wantKey : batch) {
                 if (!IsRunning.load()) break;
+                {
+                    std::unique_lock<std::mutex> cLock(ControlQueueMutex);
+                    ControlQueueCv.wait(cLock, []() {
+                        return !IsRunning.load() || (!ControlWorkerBusy.load() && ControlQueueOrder.empty());
+                    });
+                }
+                if (!IsRunning.load()) break;
+
+                {
+                    std::lock_guard<std::mutex> lock(SyncMutex);
+                    AttemptedCapKeys.insert(wantKey);
+                }
+
                 HMONITOR matchHMon = nullptr;
                 for (const auto& t : targets) {
                     if (t.cacheKey == wantKey) {
@@ -3924,6 +3958,7 @@ void RequestEmpiricalProbe(int probeId, bool forceRebind) {
         if (forceRebind) {
             ForceRebindPending.store(true);
             ForceFullVcpDiscovery.store(true);
+            AttemptedCapKeys.clear();
         }
         if (IsProbing.load()) {
             ProbePending.store(true);
@@ -4098,8 +4133,60 @@ bool ReadExactStdin(HANDLE hIn, void* buf, DWORD count) {
     return true;
 }
 
+std::string NormalizeControlKey(const std::string& control) {
+    std::string norm;
+    norm.reserve(control.size());
+    for (char c : control) {
+        if (c != '_') norm.push_back(AsciiLower(c));
+    }
+    return norm;
+}
+
+void EnqueueControlWrite(PendingControlWrite cmd) {
+    if (cmd.control.empty()) return;
+    std::string targetKey = !cmd.pnpId.empty() ? cmd.pnpId : (!cmd.monitorId.empty() ? cmd.monitorId : cmd.gdiDevice);
+    std::string slotKey = ToLowerAscii(targetKey) + "|" + NormalizeControlKey(cmd.control);
+    {
+        std::lock_guard<std::mutex> lock(ControlQueueMutex);
+        auto it = ControlQueueMap.find(slotKey);
+        if (it != ControlQueueMap.end()) {
+            it->second = std::move(cmd);
+        } else {
+            ControlQueueOrder.push_back(slotKey);
+            ControlQueueMap.emplace(std::move(slotKey), std::move(cmd));
+        }
+    }
+    ControlQueueCv.notify_all();
+}
+
 void StartWorker() {
     HidHost::StartWorker();
+    ControlThread = std::thread([]() {
+        while (IsRunning.load()) {
+            PendingControlWrite cmd;
+            {
+                std::unique_lock<std::mutex> lock(ControlQueueMutex);
+                ControlQueueCv.wait(lock, []() {
+                    return !IsRunning.load() || !ControlQueueOrder.empty();
+                });
+                if (!IsRunning.load()) break;
+                std::string key = std::move(ControlQueueOrder.front());
+                ControlQueueOrder.pop_front();
+                auto it = ControlQueueMap.find(key);
+                if (it == ControlQueueMap.end()) continue;
+                cmd = std::move(it->second);
+                ControlQueueMap.erase(it);
+                ControlWorkerBusy.store(true);
+            }
+            ApplyControl(cmd.monitorId, cmd.control, cmd.value, cmd.pnpId, cmd.gdiDevice, cmd.isInternal);
+            {
+                std::lock_guard<std::mutex> lock(ControlQueueMutex);
+                ControlWorkerBusy.store(false);
+            }
+            ControlQueueCv.notify_all();
+        }
+    });
+
     StdinThread = std::thread([]() {
         HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
         uint8_t lenBuf[4]{};
@@ -4129,15 +4216,19 @@ void StartWorker() {
                 int g = ExtractJsonInt(json, "gainG", -1);
                 int b = ExtractJsonInt(json, "gainB", -1);
                 SetInternalDisplayCalibration(c, r, g, b);
+                if (!InitDisplayReceived.exchange(true)) {
+                    RequestEmpiricalProbe(0, false);
+                }
             } else if (action == "set_panel_control") {
-                std::string monId = ExtractJsonString(json, "monitorId");
-                std::string pnpId = ExtractJsonString(json, "pnpId");
-                std::string gdiDev = ExtractJsonString(json, "gdiDevice");
-                std::string control = ExtractJsonString(json, "control");
-                int val = ExtractJsonInt(json, "value", 0);
-                bool isInt = ExtractJsonBool(json, "isInternal", false);
-                if (!control.empty()) {
-                    ApplyControl(monId, control, val, pnpId, gdiDev, isInt);
+                PendingControlWrite cmd;
+                cmd.monitorId = ExtractJsonString(json, "monitorId");
+                cmd.pnpId = ExtractJsonString(json, "pnpId");
+                cmd.gdiDevice = ExtractJsonString(json, "gdiDevice");
+                cmd.control = ExtractJsonString(json, "control");
+                cmd.value = ExtractJsonInt(json, "value", 0);
+                cmd.isInternal = ExtractJsonBool(json, "isInternal", false);
+                if (!cmd.control.empty()) {
+                    EnqueueControlWrite(std::move(cmd));
                 }
             } else if (action == "wake") {
                 if (WakeSignal) SetEvent(WakeSignal);
@@ -4152,6 +4243,7 @@ void StartWorker() {
                 if (c >= 0 || r >= 0 || g >= 0 || b >= 0) {
                     SetInternalDisplayCalibration(c, r, g, b);
                 }
+                InitDisplayReceived.store(true);
                 int probeId = ExtractJsonInt(json, "probeId", 0);
                 bool isRefresh = (action == "refresh_monitors");
                 RequestEmpiricalProbe(probeId, isRefresh);
@@ -4163,18 +4255,21 @@ void StartWorker() {
             }
         }
         IsRunning.store(false);
+        ControlQueueCv.notify_all();
         HidHost::SignalStop();
         if (ProbeReadyEvent) SetEvent(ProbeReadyEvent);
         if (WakeSignal) SetEvent(WakeSignal);
     });
-
-    RequestEmpiricalProbe(0, false);
 }
 
 void JoinWorkerThreads() {
     if (StdinThread.joinable()) {
         CancelSynchronousIo(reinterpret_cast<HANDLE>(StdinThread.native_handle()));
         StdinThread.join();
+    }
+    ControlQueueCv.notify_all();
+    if (ControlThread.joinable()) {
+        ControlThread.join();
     }
     if (ProbeThread.joinable()) {
         ProbeThread.join();

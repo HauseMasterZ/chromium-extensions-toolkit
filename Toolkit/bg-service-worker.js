@@ -4288,10 +4288,29 @@ chrome.runtime.onStartup.addListener(() => {
 
 const queuedNativeMessages = [];
 
+function coalesceQueuedNativeMessage(payload) {
+  if (!payload) return;
+  if (payload.action === 'set_panel_control' && payload.control) {
+    const targetKey = String(payload.pnpId || payload.monitorId || payload.gdiDevice || '').toLowerCase();
+    const ctrlKey = String(payload.control).replace(/_/g, '').toLowerCase();
+    for (let i = queuedNativeMessages.length - 1; i >= 0; i--) {
+      const existing = queuedNativeMessages[i];
+      if (!existing || existing.action !== 'set_panel_control' || !existing.control) continue;
+      const existingTarget = String(existing.pnpId || existing.monitorId || existing.gdiDevice || '').toLowerCase();
+      const existingCtrl = String(existing.control).replace(/_/g, '').toLowerCase();
+      if (existingTarget === targetKey && existingCtrl === ctrlKey) {
+        queuedNativeMessages[i] = payload;
+        return;
+      }
+    }
+  }
+  queuedNativeMessages.push(payload);
+}
+
 function dispatchNativeHostMessage(payload) {
   cancelHostTeardown();
   if (!isTelemetryStorageHydrated) {
-    if (payload) queuedNativeMessages.push(payload);
+    coalesceQueuedNativeMessage(payload);
     ensureTelemetryStorageHydrated().then(() => {
       if (!nativeTelemetryPort) {
         startNativeTelemetry();
