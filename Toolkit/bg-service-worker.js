@@ -3750,8 +3750,6 @@ async function snapActiveTabToMonitor(direction) {
   if (wa && wa.width > 0 && wa.height > 0) {
     createOpts.left = Math.round(wa.left);
     createOpts.top = Math.round(wa.top);
-    createOpts.width = Math.round(wa.width);
-    createOpts.height = Math.round(wa.height);
   }
   const newWin = await chrome.windows.create(createOpts);
   if (newWin?.id) {
