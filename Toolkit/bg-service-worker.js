@@ -3742,18 +3742,61 @@ async function snapActiveTabToMonitor(direction) {
 
   // Create in normal state positioned on target workArea first (Chromium forbids combining state + bounds)
   const wa = targetDisplay.workArea || targetDisplay.bounds;
+  const hasWa = Boolean(wa && wa.width > 0 && wa.height > 0);
+  const waLeft = hasWa ? Math.round(wa.left) : 0;
+  const waTop = hasWa ? Math.round(wa.top) : 0;
+  const waWidth = hasWa ? Math.round(wa.width) : 0;
+  const waHeight = hasWa ? Math.round(wa.height) : 0;
+  const shouldMaximize = sourceWin.state === 'maximized' || sourceWin.state === 'fullscreen';
+
   const createOpts = {
     tabId: tab.id,
     incognito: isIncognito,
     focused: true
   };
-  if (wa && wa.width > 0 && wa.height > 0) {
-    createOpts.left = Math.round(wa.left);
-    createOpts.top = Math.round(wa.top);
+  if (hasWa) {
+    createOpts.left = waLeft;
+    createOpts.top = waTop;
+    if (!shouldMaximize) {
+      if (Number.isFinite(sourceWin.width) && sourceWin.width > 0) {
+        createOpts.width = Math.min(Math.round(sourceWin.width), waWidth);
+      }
+      if (Number.isFinite(sourceWin.height) && sourceWin.height > 0) {
+        createOpts.height = Math.min(Math.round(sourceWin.height), waHeight);
+      }
+    }
   }
+
   const newWin = await chrome.windows.create(createOpts);
-  if (newWin?.id) {
-    await chrome.windows.update(newWin.id, { state: 'maximized', focused: true });
+  if (!newWin?.id) return;
+  let winState = newWin.state || 'normal';
+
+  if (hasWa) {
+    const actualW = Number.isFinite(newWin.width) && newWin.width > 0 ? Math.round(newWin.width) : 0;
+    const actualH = Number.isFinite(newWin.height) && newWin.height > 0 ? Math.round(newWin.height) : 0;
+    const onTarget = correlator.findDisplayForWindow(newWin, displays)?.id === targetDisplay.id;
+    const fitsWa = actualW > 0 && actualH > 0 && actualW <= waWidth && actualH <= waHeight;
+
+    if (!onTarget || (!fitsWa && winState !== 'maximized')) {
+      if (winState !== 'normal') {
+        await chrome.windows.update(newWin.id, { state: 'normal' });
+        winState = 'normal';
+      }
+      await chrome.windows.update(newWin.id, {
+        left: waLeft,
+        top: waTop,
+        width: Math.min(actualW || waWidth, waWidth),
+        height: Math.min(actualH || waHeight, waHeight)
+      });
+    }
+  }
+
+  if (shouldMaximize) {
+    if (winState !== 'maximized') {
+      await chrome.windows.update(newWin.id, { state: 'maximized', focused: true });
+    } else {
+      await chrome.windows.update(newWin.id, { focused: true });
+    }
   }
 }
 
