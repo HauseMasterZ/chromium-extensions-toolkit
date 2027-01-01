@@ -82,7 +82,7 @@
     if (!hostEl || !hostEl.isConnected) {
       hostEl = document.createElement('div');
       hostEl.id = HOST_ID;
-      hostEl.style.cssText = 'all: initial !important; position: fixed !important; right: 20px !important; bottom: 20px !important; z-index: 2147483646 !important; pointer-events: none !important;';
+      hostEl.style.cssText = 'all: initial !important; position: fixed !important; top: 16px !important; right: auto !important; bottom: auto !important; left: 50% !important; transform: translateX(-50%) !important; z-index: 2147483646 !important; pointer-events: none !important;';
 
       const shadow = hostEl.attachShadow({ mode: 'closed' });
       const style = document.createElement('style');
@@ -90,8 +90,11 @@
         :host {
           all: initial !important;
           position: fixed !important;
-          right: 20px !important;
-          bottom: 20px !important;
+          top: 16px !important;
+          right: auto !important;
+          bottom: auto !important;
+          left: 50% !important;
+          transform: translateX(-50%) !important;
           z-index: 2147483646 !important;
           pointer-events: none !important;
         }
