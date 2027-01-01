@@ -857,9 +857,10 @@
       display: flex;
       flex-direction: column;
       gap: 7px;
-      padding-top: 10px;
-      margin-top: 2px;
-      border-top: 1px solid var(--border-color);
+      padding-bottom: 11px;
+      margin-bottom: 2px;
+      border-bottom: 1px solid var(--border-color);
+      flex-shrink: 0;
     }
     .domain-input-wrap {
       display: flex;
@@ -1034,36 +1035,14 @@
         <button type="button" class="nav-tab" id="navInboxes">Inboxes</button>
         <button type="button" class="nav-tab" id="navMailbox" style="display:none">Mailbox</button>
         <button type="button" class="nav-tab" id="navCompose" style="display:none">Compose</button>
-        <button type="button" class="nav-tab" id="navSetup">API Keys</button>
         <button type="button" class="nav-tab" id="navCombos">Login</button>
       </nav>
 
       <div class="banner" id="statusBanner"></div>
 
       <main class="content">
-        <section class="view" id="viewSetup">
-          <div class="setup-box">
-            <div class="row" style="justify-content: space-between;">
-              <span style="font-weight: 700;">AgentMail API Key Pool (US)</span>
-              <span class="badge warn" id="keyBadge">Not configured</span>
-            </div>
-            <div class="muted" id="keySummaryText">Stored locally in Chrome extension storage. Paste one key or comma/space-separated keys.</div>
-            <div class="row">
-              <input type="password" class="field" id="inputApiKey" placeholder="am_... (single or comma/space-separated)" autocomplete="off" spellcheck="false">
-              <button type="button" class="btn primary" id="btnSaveKey">Add</button>
-            </div>
-            <div class="row" style="justify-content: space-between;">
-              <div class="row">
-                <button type="button" class="btn sm" id="btnFetchKeyNames" style="display:none" title="Fetch API key usernames via GET /v0/auth/me and /v0/api-keys">Fetch Names</button>
-                <button type="button" class="btn danger sm" id="btnClearKey" style="display:none">Clear All</button>
-              </div>
-              <span class="muted">Full-access or granular keys accepted.</span>
-            </div>
-            <div class="key-pool-list" id="keyPoolList"></div>
-            <div class="perm-list">
-              <div><strong>Core permissions:</strong> <code>inbox_read</code>, <code>inbox_create</code>, <code>inbox_delete</code>, <code>message_read</code>, <code>message_delete</code></div>
-              <div><strong>Optional permissions:</strong> <code>api_key_read</code> (fetch key username), <code>inbox_update</code> (pause/resume/schedule), <code>message_send</code> (send/reply), <code>label_spam_read</code>, <code>label_trash_read</code>, <code>label_blocked_read</code>, <code>label_unauthenticated_read</code></div>
-            </div>
+        <section class="view" id="viewCombos">
+          <div class="combos-box">
             <div class="domain-setting-box">
               <div class="row" style="justify-content: space-between;">
                 <span style="font-weight: 700;">Signup Alias Domain</span>
@@ -1078,11 +1057,6 @@
                 <button type="button" class="btn primary" id="btnSaveDomain">Save</button>
               </div>
             </div>
-          </div>
-        </section>
-
-        <section class="view" id="viewCombos">
-          <div class="combos-box">
             <div class="combo-list" id="comboList"></div>
           </div>
         </section>
@@ -1179,7 +1153,7 @@
   let storageChangeHandler = null;
 
   const state = {
-    view: 'setup',
+    view: 'inboxes',
     keyConfigured: false,
     keyPool: [],
     keyGroups: [],
@@ -1336,12 +1310,10 @@
       navInboxes: shadow.getElementById('navInboxes'),
       navMailbox: shadow.getElementById('navMailbox'),
       navCompose: shadow.getElementById('navCompose'),
-      navSetup: shadow.getElementById('navSetup'),
       navCombos: shadow.getElementById('navCombos'),
       statusBanner: shadow.getElementById('statusBanner'),
       ephemeralToast: shadow.getElementById('ephemeralToast'),
 
-      viewSetup: shadow.getElementById('viewSetup'),
       viewCombos: shadow.getElementById('viewCombos'),
       viewInboxes: shadow.getElementById('viewInboxes'),
       viewMailbox: shadow.getElementById('viewMailbox'),
@@ -1351,13 +1323,6 @@
 
       comboList: shadow.getElementById('comboList'),
 
-      keyBadge: shadow.getElementById('keyBadge'),
-      keySummaryText: shadow.getElementById('keySummaryText'),
-      inputApiKey: shadow.getElementById('inputApiKey'),
-      btnSaveKey: shadow.getElementById('btnSaveKey'),
-      btnFetchKeyNames: shadow.getElementById('btnFetchKeyNames'),
-      btnClearKey: shadow.getElementById('btnClearKey'),
-      keyPoolList: shadow.getElementById('keyPoolList'),
       signupDomainBadge: shadow.getElementById('signupDomainBadge'),
       inputSignupDomain: shadow.getElementById('inputSignupDomain'),
       btnSaveDomain: shadow.getElementById('btnSaveDomain'),
@@ -1508,14 +1473,10 @@
       const hideGlobalTabs = state.view === 'mailbox' || state.view === 'compose';
       const inboxCount = Array.isArray(state.inboxes) ? state.inboxes.length : 0;
       el.navInboxes.style.display = hideGlobalTabs ? 'none' : 'inline-block';
-      el.navSetup.style.display = hideGlobalTabs ? 'none' : 'inline-block';
       el.navCombos.style.display = hideGlobalTabs ? 'none' : 'inline-block';
       el.navInboxes.textContent = inboxCount > 0 ? `Inboxes (${inboxCount})` : 'Inboxes';
-      el.navInboxes.disabled = !state.keyConfigured;
+      el.navInboxes.disabled = false;
       el.navInboxes.classList.toggle('active', state.view === 'inboxes');
-
-      const keyCount = Array.isArray(state.keyPool) ? state.keyPool.length : 0;
-      el.navSetup.textContent = keyCount > 0 ? `API Keys (${keyCount})` : 'API Keys';
 
       el.navCombos.textContent = 'Login';
 
@@ -1549,7 +1510,6 @@
       }
       el.navMailbox.classList.toggle('active', state.view === 'mailbox');
       el.navCompose.classList.toggle('active', state.view === 'compose');
-      el.navSetup.classList.toggle('active', state.view === 'setup');
       el.navCombos.classList.toggle('active', state.view === 'combos');
     };
 
@@ -1560,26 +1520,20 @@
       }
       state.view = viewName;
 
-      el.viewSetup.classList.toggle('active', viewName === 'setup');
       el.viewCombos.classList.toggle('active', viewName === 'combos');
       el.viewInboxes.classList.toggle('active', viewName === 'inboxes');
       el.viewMailbox.classList.toggle('active', viewName === 'mailbox');
       el.viewCompose.classList.toggle('active', viewName === 'compose');
 
-      const showBack = viewName !== 'inboxes' && !(viewName === 'setup' && !state.keyConfigured);
+      const showBack = viewName !== 'inboxes';
       el.btnBack.style.display = showBack ? 'inline-block' : 'none';
       el.btnRefresh.style.display = 'inline-block';
 
-      if (viewName === 'setup') {
-        el.headerTitle.textContent = 'AgentMail Keys';
-        el.headerTitle.classList.remove('copyable');
-        el.headerTitle.title = '';
-        el.btnRefresh.title = 'Refresh API key pool and usernames';
-      } else if (viewName === 'combos') {
+      if (viewName === 'combos') {
         el.headerTitle.textContent = 'Login';
         el.headerTitle.classList.remove('copyable');
         el.headerTitle.title = '';
-        el.btnRefresh.title = 'Refresh saved logins';
+        el.btnRefresh.title = 'Refresh saved logins and alias domain';
       } else if (viewName === 'inboxes') {
         el.headerTitle.textContent = 'AgentMail';
         el.headerTitle.classList.remove('copyable');
@@ -1625,143 +1579,15 @@
       el.selectCreateKey.style.display = 'block';
     };
 
-    const renderKeyPool = () => {
-      el.keyPoolList.textContent = '';
-      const keys = Array.isArray(state.keyPool) ? state.keyPool : [];
-      if (keys.length === 0) {
-        return;
-      }
-
-      for (const k of keys) {
-        const item = document.createElement('div');
-        item.className = 'key-pool-item';
-
-        const top = document.createElement('div');
-        top.className = 'key-pool-item-top';
-
-        const nameWrap = document.createElement('div');
-        nameWrap.className = 'row';
-        nameWrap.style.minWidth = '0';
-
-        const nameEl = document.createElement('span');
-        nameEl.className = 'key-pool-name';
-        nameEl.textContent = `#${k.index} ${k.username || (k.suffix ? `key-...${k.suffix}` : 'AgentMail Key')}`;
-        nameEl.title = nameEl.textContent;
-        nameWrap.appendChild(nameEl);
-
-        if (k.suffix) {
-          const sfxEl = document.createElement('span');
-          sfxEl.className = 'key-pool-suffix';
-          sfxEl.textContent = `...${k.suffix}`;
-          nameWrap.appendChild(sfxEl);
-        }
-
-        const badge = document.createElement('span');
-        badge.className = `badge ${k.stateKind || 'ok'}`;
-        badge.textContent = k.invalid ? 'Invalid' : 'Ready';
-        nameWrap.appendChild(badge);
-
-        const actions = document.createElement('div');
-        actions.className = 'list-item-actions';
-
-        const fetchBtn = document.createElement('button');
-        fetchBtn.type = 'button';
-        fetchBtn.className = 'btn sm';
-        fetchBtn.textContent = 'Fetch';
-        fetchBtn.title = 'Fetch API key username via GET /v0/auth/me and /v0/api-keys';
-        fetchBtn.addEventListener('click', async () => {
-          fetchBtn.disabled = true;
-          showBanner(`Fetching username for key #${k.index}...`, '');
-          const res = await sendMessage({ action: 'agent_mail_fetch_key_identities', keyId: k.id });
-          fetchBtn.disabled = false;
-          if (!res.ok) {
-            showBanner(formatApiError(res), 'error');
-            return;
-          }
-          applyKeySummary(res);
-          showBanner(`Username updated for key #${k.index}.`, 'ok');
-        });
-
-        const removeBtn = document.createElement('button');
-        removeBtn.type = 'button';
-        removeBtn.className = 'btn danger sm';
-        removeBtn.textContent = 'Remove';
-        removeBtn.addEventListener('click', async () => {
-          if (!checkTwoClickConfirm(`rm-key:${k.id}`, removeBtn, 'Remove')) return;
-          removeBtn.disabled = true;
-          const res = await sendMessage({ action: 'agent_mail_remove_key', keyId: k.id });
-          removeBtn.disabled = false;
-          if (!res.ok) {
-            showBanner(formatApiError(res), 'error');
-            return;
-          }
-          state.inboxes = state.inboxes.filter((ib) => ib.keyId !== k.id);
-          state.keyGroups = state.keyGroups.filter((g) => g.keyId !== k.id);
-          if (state.activeInbox?.keyId === k.id) {
-            state.activeInbox = null;
-            state.activeMessage = null;
-            state.messages = [];
-          }
-          applyKeySummary(res);
-          showBanner(`Removed key #${k.index}.`, 'ok');
-          if (!state.keyConfigured) {
-            setView('setup');
-          } else {
-            renderInboxes();
-          }
-        });
-
-        actions.append(fetchBtn, removeBtn);
-        top.append(nameWrap, actions);
-        item.appendChild(top);
-
-        const metaParts = [];
-        if (k.scopeType) metaParts.push(`Scope: ${k.scopeType}`);
-        if (k.organizationId) metaParts.push(`Org: ${k.organizationId}`);
-        if (k.identityError) metaParts.push(`Name fallback: ${k.identityError}`);
-        if (k.invalid && k.lastError) metaParts.push(`Error: ${k.lastError}`);
-        if (metaParts.length > 0) {
-          const metaEl = document.createElement('div');
-          metaEl.className = 'key-pool-meta';
-          metaEl.textContent = metaParts.join(' | ');
-          item.appendChild(metaEl);
-        }
-
-        el.keyPoolList.appendChild(item);
-      }
-    };
-
     const applyKeySummary = (res) => {
       const keys = Array.isArray(res?.keys) ? res.keys : [];
       state.keyPool = keys;
       state.keyConfigured = Boolean(res?.configured) || keys.length > 0;
-      const activeCount = typeof res?.activeCount === 'number'
-        ? res.activeCount
-        : keys.filter((k) => !k.invalid).length;
-
+      if (el.btnCreateInbox) el.btnCreateInbox.disabled = !state.keyConfigured;
+      if (el.inputNewUsername) el.inputNewUsername.disabled = !state.keyConfigured;
+      if (el.btnToggleCreateOpts) el.btnToggleCreateOpts.disabled = !state.keyConfigured;
       renderCreateKeySelect();
-      renderKeyPool();
       syncNav();
-
-      if (!state.keyConfigured) {
-        el.keyBadge.textContent = 'Not configured';
-        el.keyBadge.className = 'badge warn';
-        el.keySummaryText.textContent = 'Stored locally in Chrome extension storage. Paste one key or comma/space-separated keys.';
-        el.btnFetchKeyNames.style.display = 'none';
-        el.btnClearKey.style.display = 'none';
-        return;
-      }
-
-      const totalCount = keys.length || Number(res?.totalCount) || 1;
-      el.keyBadge.textContent = activeCount === 0
-        ? 'Invalid'
-        : `${activeCount}/${totalCount} key${totalCount === 1 ? '' : 's'}`;
-      el.keyBadge.className = `badge ${res?.stateKind || (activeCount === 0 ? 'error' : 'ok')}`;
-      el.keySummaryText.textContent = activeCount === 0
-        ? (res?.lastError || 'All stored keys were rejected by AgentMail.')
-        : `${totalCount} key${totalCount === 1 ? '' : 's'} saved locally. Usernames are fetched via GET on demand.`;
-      el.btnFetchKeyNames.style.display = 'inline-block';
-      el.btnClearKey.style.display = 'inline-block';
     };
 
     const renderCombos = () => {
@@ -2478,7 +2304,23 @@
       if (groups.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'empty-state';
-        empty.textContent = 'No inboxes yet. Create one above.';
+        if (!state.keyConfigured) {
+          const msg = document.createElement('div');
+          msg.textContent = 'No AgentMail API keys configured. Manage keys in Tokens.';
+          const openTokensBtn = document.createElement('button');
+          openTokensBtn.type = 'button';
+          openTokensBtn.className = 'btn primary sm';
+          openTokensBtn.style.marginTop = '10px';
+          openTokensBtn.textContent = 'Open Tokens';
+          openTokensBtn.addEventListener('click', () => {
+            chrome.runtime?.sendMessage?.({ action: 'tokens_open' }, () => {
+              if (chrome.runtime.lastError) return;
+            });
+          });
+          empty.append(msg, openTokensBtn);
+        } else {
+          empty.textContent = 'No inboxes yet. Create one above.';
+        }
         el.inboxList.appendChild(empty);
         return;
       }
@@ -2769,17 +2611,10 @@
       openCompose('send');
     });
 
-    el.navSetup.addEventListener('click', async () => {
-      showBanner('', '');
-      const statusRes = await sendMessage({ action: 'agent_mail_get_key_status' });
-      applyKeySummary(statusRes);
-      setView('setup');
-    });
-
     el.navCombos.addEventListener('click', async () => {
       showBanner('', '');
       setView('combos');
-      await loadCombos();
+      await Promise.all([loadSignupDomain(), loadCombos()]);
     });
 
     el.btnBack.addEventListener('click', () => {
@@ -2791,8 +2626,6 @@
         state.activeMessage = null;
         setView('inboxes');
       } else if (state.view === 'combos') {
-        setView(state.keyConfigured ? 'inboxes' : 'setup');
-      } else if (state.view === 'setup' && state.keyConfigured) {
         setView('inboxes');
       }
     });
@@ -2808,24 +2641,22 @@
       if (el.btnRefresh.disabled) return;
       el.btnRefresh.disabled = true;
       try {
-        if (state.view === 'setup') {
-          showBanner('Refreshing API key pool...', '');
-          const res = state.keyPool.length > 0
-            ? await sendMessage({ action: 'agent_mail_fetch_key_identities' })
-            : await sendMessage({ action: 'agent_mail_get_key_status' });
-          if (!res.ok) {
-            showBanner(formatApiError(res), 'error');
-            return;
-          }
-          applyKeySummary(res);
-          await loadSignupDomain();
-          showBanner('API key pool refreshed.', 'ok');
-        } else if (state.view === 'combos') {
-          showBanner('Refreshing saved logins...', '');
-          await loadCombos();
+        if (state.view === 'combos') {
+          showBanner('Refreshing saved logins and alias domain...', '');
+          await Promise.all([loadSignupDomain(), loadCombos()]);
           showBanner('Saved logins refreshed.', 'ok');
         } else if (state.view === 'inboxes') {
-          await loadInboxes();
+          const statusRes = await sendMessage({ action: 'agent_mail_get_key_status' });
+          applyKeySummary(statusRes);
+          if (!state.keyConfigured) {
+            state.inboxes = [];
+            state.keyGroups = [];
+            state.keyErrors = [];
+            renderInboxes();
+            showBanner('', '');
+          } else {
+            await loadInboxes();
+          }
         } else if (state.view === 'mailbox') {
           await loadMessages();
           if (state.activeMessage?.message_id) {
@@ -2858,41 +2689,6 @@
         }
       } finally {
         el.btnRefresh.disabled = false;
-      }
-    });
-
-    el.btnSaveKey.addEventListener('click', async () => {
-      const rawKeys = el.inputApiKey.value.trim();
-      if (!rawKeys) {
-        showBanner('Enter one or more AgentMail API keys.', 'error');
-        return;
-      }
-      el.btnSaveKey.disabled = true;
-      showBanner('Validating API key(s) and fetching usernames...', '');
-      const res = await sendMessage({ action: 'agent_mail_add_keys', apiKeys: rawKeys });
-      el.btnSaveKey.disabled = false;
-      if (!res.ok) {
-        showBanner(formatApiError(res), 'error');
-        return;
-      }
-      el.inputApiKey.value = '';
-      applyKeySummary(res);
-      const added = Number(res.addedCount) || 0;
-      const updated = Number(res.updatedCount) || 0;
-      const failed = Array.isArray(res.failedKeys) ? res.failedKeys.length : 0;
-      const parts = [];
-      if (added > 0) parts.push(`Added ${added} key${added === 1 ? '' : 's'}`);
-      if (updated > 0) parts.push(`refreshed ${updated}`);
-      if (failed > 0) parts.push(`${failed} rejected`);
-      showBanner(parts.length > 0 ? `${parts.join(', ')}.` : 'API key pool updated.', failed > 0 ? 'error' : 'ok');
-      setView('inboxes');
-      await loadInboxes({ preserveBanner: failed > 0 });
-    });
-
-    el.inputApiKey.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        el.btnSaveKey.click();
       }
     });
 
@@ -2956,35 +2752,6 @@
         e.preventDefault();
         el.btnSaveDomain?.click();
       }
-    });
-
-    el.btnFetchKeyNames.addEventListener('click', async () => {
-      el.btnFetchKeyNames.disabled = true;
-      showBanner('Fetching API key usernames...', '');
-      const res = await sendMessage({ action: 'agent_mail_fetch_key_identities' });
-      el.btnFetchKeyNames.disabled = false;
-      if (!res.ok) {
-        showBanner(formatApiError(res), 'error');
-        return;
-      }
-      applyKeySummary(res);
-      showBanner('API key usernames refreshed.', 'ok');
-    });
-
-    el.btnClearKey.addEventListener('click', async () => {
-      if (!checkTwoClickConfirm('clear-key', el.btnClearKey, 'Clear All')) return;
-      el.btnClearKey.disabled = true;
-      const res = await sendMessage({ action: 'agent_mail_clear_keys' });
-      el.btnClearKey.disabled = false;
-      applyKeySummary(res);
-      state.inboxes = [];
-      state.keyGroups = [];
-      state.keyErrors = [];
-      state.messages = [];
-      state.activeInbox = null;
-      state.activeMessage = null;
-      showBanner('All local API keys cleared.', 'ok');
-      setView('setup');
     });
 
     el.selectCreateKey.addEventListener('change', () => {
@@ -3188,14 +2955,40 @@
 
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
       storageChangeHandler = (changes, areaName) => {
-        if (areaName !== 'local' || !changes || !('signupCombos' in changes)) return;
-        const nextVal = changes.signupCombos?.newValue;
-        state.combos = Array.isArray(nextVal) ? nextVal : [];
-        if (state.editingComboId) {
-          syncNav();
-          return;
+        if (areaName !== 'local' || !changes) return;
+        if ('signupCombos' in changes) {
+          const nextVal = changes.signupCombos?.newValue;
+          state.combos = Array.isArray(nextVal) ? nextVal : [];
+          if (state.editingComboId) {
+            syncNav();
+          } else {
+            renderCombos();
+          }
         }
-        renderCombos();
+        if (
+          'agentMailApiKeys' in changes ||
+          'agentMailApiKeyStates' in changes ||
+          'agentMailApiKey' in changes
+        ) {
+          sendMessage({ action: 'agent_mail_get_key_status' }).then((statusRes) => {
+            if (!currentHost || !currentHost.isConnected) return;
+            applyKeySummary(statusRes);
+            if (!state.keyConfigured) {
+              state.inboxes = [];
+              state.keyGroups = [];
+              state.keyErrors = [];
+              state.activeInbox = null;
+              state.activeMessage = null;
+              state.messages = [];
+              renderInboxes();
+              if (state.view === 'mailbox' || state.view === 'compose') {
+                setView('inboxes');
+              }
+            } else if (state.view === 'inboxes') {
+              loadInboxes();
+            }
+          }).catch(() => {});
+        }
       };
       chrome.storage.onChanged.addListener(storageChangeHandler);
     }
@@ -3204,7 +2997,7 @@
     currentHost = host;
     currentShadow = shadow;
 
-    shadow._agentMail = { applyKeySummary, loadSignupDomain, loadCombos, setView, loadInboxes, focusCardViewport };
+    shadow._agentMail = { applyKeySummary, loadSignupDomain, loadCombos, setView, loadInboxes, renderInboxes, focusCardViewport };
     return shadow;
   }
 
@@ -3221,11 +3014,14 @@
       shadow._agentMail.loadCombos()
     ]);
     shadow._agentMail.applyKeySummary(statusRes);
+    shadow._agentMail.setView('inboxes');
     if (!state.keyConfigured) {
-      shadow._agentMail.setView('setup');
+      state.inboxes = [];
+      state.keyGroups = [];
+      state.keyErrors = [];
+      shadow._agentMail.renderInboxes();
       return;
     }
-    shadow._agentMail.setView('inboxes');
     await shadow._agentMail.loadInboxes();
   }
 

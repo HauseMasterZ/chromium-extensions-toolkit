@@ -9,9 +9,28 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const IS_STANDALONE = document.documentElement?.getAttribute('data-ctoolkit-standalone-popup') === 'true';
 
+  const CATEGORY_SPECS = [
+    {
+      id: 'agentmail',
+      title: 'AgentMail',
+      description: 'Temporary mailboxes and messages'
+    },
+    {
+      id: 'caller',
+      title: 'Caller Lookup',
+      description: 'Reverse phone lookup pool'
+    },
+    {
+      id: 'reddit',
+      title: 'Reddit History',
+      description: 'Manual web search and opt-in archive fallbacks'
+    }
+  ];
+
   const PROVIDER_SPECS = [
     {
       id: 'agentmail',
+      category: 'agentmail',
       title: 'AgentMail',
       description: 'Temporary mailboxes and messages (api.agentmail.to)',
       validationHint: 'Validated on save',
@@ -19,6 +38,7 @@
     },
     {
       id: 'apify',
+      category: 'caller',
       title: 'Apify',
       description: 'Reverse phone lookup pool (api.apify.com)',
       validationHint: 'Validated on use',
@@ -26,6 +46,7 @@
     },
     {
       id: 'exa',
+      category: 'reddit',
       title: 'Exa',
       description: 'Reddit history manual web search fallback (api.exa.ai)',
       validationHint: 'Validated on use',
@@ -33,6 +54,7 @@
     },
     {
       id: 'tavily',
+      category: 'reddit',
       title: 'Tavily',
       description: 'Reddit history manual web search fallback (api.tavily.com)',
       validationHint: 'Validated on use',
@@ -40,6 +62,7 @@
     },
     {
       id: 'treg',
+      category: 'reddit',
       title: 'Treg',
       description: 'Reddit history opt-in fallback (treg.to/call, :free routes)',
       validationHint: 'Validated on use',
@@ -248,6 +271,8 @@
       overflow-x: auto;
     }
     .nav-tab {
+      position: relative;
+      flex: none;
       appearance: none;
       background: transparent;
       border: 0;
@@ -256,20 +281,26 @@
       font-weight: 600;
       text-transform: uppercase;
       letter-spacing: 0.4px;
-      padding: 8px 11px;
+      padding: 9px 11px;
       cursor: pointer;
       white-space: nowrap;
-      border-bottom: 2px solid transparent;
-      transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+      transition: color 0.15s ease, background-color 0.15s ease;
     }
     .nav-tab:hover {
       color: var(--text-main);
       background-color: rgba(255, 255, 255, 0.04);
     }
-    .nav-tab.active {
+    .nav-tab.active,
+    .nav-tab[aria-pressed="true"] {
       color: var(--text-main);
       background-color: rgba(153, 70, 121, 0.14);
-      border-bottom-color: var(--accent-text);
+    }
+    .nav-tab.active::after,
+    .nav-tab[aria-pressed="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 2px solid var(--accent-text);
     }
     .nav-count {
       color: var(--text-secondary);
@@ -310,12 +341,55 @@
     .providers-grid {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 18px;
       max-width: 780px;
       margin: 0 auto;
     }
     .providers-grid.single-view {
       max-width: 780px;
+    }
+    .category-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    .category-group[hidden] {
+      display: none !important;
+    }
+    .category-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 2px 6px 2px;
+      border-bottom: 1px solid var(--border-color);
+    }
+    .category-title-group {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      min-width: 0;
+    }
+    .category-title {
+      margin: 0;
+      font-size: 12.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.45px;
+      color: var(--accent-text);
+    }
+    .category-desc {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .category-cards {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
     }
     .provider-card {
       display: flex;
@@ -710,24 +784,28 @@
       state.activeFilter = 'all';
       renderNav();
       applyFilterVisibility();
+      allBtn.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     });
     buttons.push(allBtn);
 
-    for (const spec of PROVIDER_SPECS) {
-      const pool = state.pools[spec.id];
+    for (const cat of CATEGORY_SPECS) {
+      const catTotal = PROVIDER_SPECS
+        .filter((spec) => spec.category === cat.id)
+        .reduce((acc, spec) => acc + (state.pools[spec.id]?.totalCount || 0), 0);
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `nav-tab${state.activeFilter === spec.id ? ' active' : ''}`;
-      btn.setAttribute('aria-pressed', String(state.activeFilter === spec.id));
-      btn.textContent = spec.title;
+      btn.className = `nav-tab${state.activeFilter === cat.id ? ' active' : ''}`;
+      btn.setAttribute('aria-pressed', String(state.activeFilter === cat.id));
+      btn.textContent = cat.title;
       const count = document.createElement('span');
       count.className = 'nav-count';
-      count.textContent = String(pool?.totalCount || 0);
+      count.textContent = String(catTotal);
       btn.appendChild(count);
       btn.addEventListener('click', () => {
-        state.activeFilter = spec.id;
+        state.activeFilter = cat.id;
         renderNav();
         applyFilterVisibility();
+        btn.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
       });
       buttons.push(btn);
     }
@@ -739,10 +817,20 @@
     if (!dom?.grid) return;
     const isSingle = state.activeFilter !== 'all';
     dom.grid.classList.toggle('single-view', isSingle);
+    if (dom.categoryGroups) {
+      for (const cat of CATEGORY_SPECS) {
+        const groupRef = dom.categoryGroups.get(cat.id);
+        if (!groupRef) continue;
+        const shouldHide = isSingle && state.activeFilter !== cat.id;
+        groupRef.el.hidden = shouldHide;
+        if (shouldHide) groupRef.el.setAttribute('hidden', '');
+        else groupRef.el.removeAttribute('hidden');
+      }
+    }
     for (const spec of PROVIDER_SPECS) {
       const cardRef = dom.cards.get(spec.id);
       if (!cardRef) continue;
-      const shouldHide = isSingle && state.activeFilter !== spec.id;
+      const shouldHide = isSingle && state.activeFilter !== spec.category;
       cardRef.el.hidden = shouldHide;
       if (shouldHide) cardRef.el.setAttribute('hidden', '');
       else cardRef.el.removeAttribute('hidden');
@@ -847,12 +935,34 @@
     cardRef.listEl.replaceChildren(...listNodes);
   }
 
+  function renderCategoryHeaders() {
+    if (!dom?.categoryGroups) return;
+    for (const cat of CATEGORY_SPECS) {
+      const groupRef = dom.categoryGroups.get(cat.id);
+      if (!groupRef?.countBadge) continue;
+      const specs = PROVIDER_SPECS.filter((spec) => spec.category === cat.id);
+      const total = specs.reduce((acc, spec) => acc + (state.pools[spec.id]?.totalCount || 0), 0);
+      const active = specs.reduce((acc, spec) => acc + (state.pools[spec.id]?.activeCount || 0), 0);
+      if (total === 0) {
+        groupRef.countBadge.className = 'badge warn';
+        groupRef.countBadge.textContent = '0 saved';
+      } else if (active === 0) {
+        groupRef.countBadge.className = 'badge error';
+        groupRef.countBadge.textContent = `0 / ${total} active`;
+      } else {
+        groupRef.countBadge.className = 'badge ok';
+        groupRef.countBadge.textContent = `${active} / ${total} active`;
+      }
+    }
+  }
+
   function renderAll() {
     if (!dom) return;
     renderNav();
     for (const spec of PROVIDER_SPECS) {
       renderProviderCard(spec.id);
     }
+    renderCategoryHeaders();
     applyFilterVisibility();
   }
 
@@ -1082,124 +1192,164 @@
 
   function buildCards(grid) {
     const cards = new Map();
-    const nodes = [];
-    for (const spec of PROVIDER_SPECS) {
-      const card = document.createElement('section');
-      card.className = 'provider-card';
-      card.dataset.provider = spec.id;
-      card.setAttribute('aria-labelledby', `title-${spec.id}`);
+    const categoryGroups = new Map();
+    const groupNodes = [];
+    for (const cat of CATEGORY_SPECS) {
+      const groupEl = document.createElement('section');
+      groupEl.className = 'category-group';
+      groupEl.dataset.category = cat.id;
+      groupEl.setAttribute('aria-labelledby', `cat-title-${cat.id}`);
 
-      const header = document.createElement('div');
-      header.className = 'card-header';
+      const groupHeader = document.createElement('div');
+      groupHeader.className = 'category-header';
 
-      const titleGroup = document.createElement('div');
-      titleGroup.className = 'card-title-group';
-      const titleEl = document.createElement('h2');
-      titleEl.id = `title-${spec.id}`;
-      titleEl.className = 'card-title';
-      titleEl.textContent = spec.title;
-      const descEl = document.createElement('p');
-      descEl.className = 'card-desc';
-      descEl.textContent = spec.description;
-      titleGroup.appendChild(titleEl);
-      titleGroup.appendChild(descEl);
+      const groupTitleWrap = document.createElement('div');
+      groupTitleWrap.className = 'category-title-group';
+      const groupTitle = document.createElement('h2');
+      groupTitle.id = `cat-title-${cat.id}`;
+      groupTitle.className = 'category-title';
+      groupTitle.textContent = cat.title;
+      const groupDesc = document.createElement('p');
+      groupDesc.className = 'category-desc';
+      groupDesc.textContent = cat.description;
+      groupTitleWrap.appendChild(groupTitle);
+      groupTitleWrap.appendChild(groupDesc);
 
-      const badges = document.createElement('div');
-      badges.className = 'card-badges';
-      const statusBadge = document.createElement('span');
-      statusBadge.className = 'badge warn';
-      statusBadge.textContent = 'Loading';
-      const validationBadge = document.createElement('span');
-      validationBadge.className = 'badge';
-      validationBadge.textContent = spec.validationHint;
-      badges.appendChild(statusBadge);
-      badges.appendChild(validationBadge);
+      const groupCountBadge = document.createElement('span');
+      groupCountBadge.className = 'badge warn';
+      groupCountBadge.textContent = 'Loading';
 
-      header.appendChild(titleGroup);
-      header.appendChild(badges);
-      card.appendChild(header);
+      groupHeader.appendChild(groupTitleWrap);
+      groupHeader.appendChild(groupCountBadge);
+      groupEl.appendChild(groupHeader);
 
-      const inputGroup = document.createElement('div');
-      inputGroup.className = 'input-group';
-      const labelRow = document.createElement('div');
-      labelRow.className = 'field-label-row';
-      const labelEl = document.createElement('label');
-      labelEl.className = 'field-label';
-      labelEl.htmlFor = `input-${spec.id}`;
-      labelEl.textContent = 'Add API token(s)';
-      const hintEl = document.createElement('span');
-      hintEl.className = 'field-hint';
-      hintEl.textContent = spec.headerNote;
-      labelRow.appendChild(labelEl);
-      labelRow.appendChild(hintEl);
+      const cardsWrap = document.createElement('div');
+      cardsWrap.className = 'category-cards';
+      const specs = PROVIDER_SPECS.filter((spec) => spec.category === cat.id);
 
-      const inputEl = document.createElement('textarea');
-      inputEl.id = `input-${spec.id}`;
-      inputEl.className = 'field';
-      inputEl.rows = 2;
-      inputEl.autocomplete = 'off';
-      inputEl.spellcheck = false;
-      inputEl.placeholder = 'Paste one or more keys (newline, space, or comma separated)';
-      inputEl.setAttribute('aria-describedby', `feedback-${spec.id}`);
-      inputEl.addEventListener('keydown', (event) => {
-        if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
-          event.preventDefault();
-          handleAddTokens(spec.id);
-        }
-      });
+      for (const spec of specs) {
+        const card = document.createElement('section');
+        card.className = 'provider-card';
+        card.dataset.provider = spec.id;
+        card.dataset.category = spec.category;
+        card.setAttribute('aria-labelledby', `title-${spec.id}`);
 
-      inputGroup.appendChild(labelRow);
-      inputGroup.appendChild(inputEl);
-      card.appendChild(inputGroup);
+        const header = document.createElement('div');
+        header.className = 'card-header';
 
-      const actionsRow = document.createElement('div');
-      actionsRow.className = 'card-actions';
+        const titleGroup = document.createElement('div');
+        titleGroup.className = 'card-title-group';
+        const titleEl = document.createElement('h3');
+        titleEl.id = `title-${spec.id}`;
+        titleEl.className = 'card-title';
+        titleEl.textContent = spec.title;
+        const descEl = document.createElement('p');
+        descEl.className = 'card-desc';
+        descEl.textContent = spec.description;
+        titleGroup.appendChild(titleEl);
+        titleGroup.appendChild(descEl);
 
-      const btns = document.createElement('div');
-      btns.className = 'action-buttons';
+        const badges = document.createElement('div');
+        badges.className = 'card-badges';
+        const statusBadge = document.createElement('span');
+        statusBadge.className = 'badge warn';
+        statusBadge.textContent = 'Loading';
+        const validationBadge = document.createElement('span');
+        validationBadge.className = 'badge';
+        validationBadge.textContent = spec.validationHint;
+        badges.appendChild(statusBadge);
+        badges.appendChild(validationBadge);
 
-      const addBtn = document.createElement('button');
-      addBtn.type = 'button';
-      addBtn.className = 'btn primary';
-      addBtn.textContent = 'Add to pool';
-      addBtn.addEventListener('click', () => handleAddTokens(spec.id));
+        header.appendChild(titleGroup);
+        header.appendChild(badges);
+        card.appendChild(header);
 
-      const clearBtn = document.createElement('button');
-      clearBtn.type = 'button';
-      clearBtn.className = 'btn danger';
-      clearBtn.textContent = 'Clear all';
-      clearBtn.addEventListener('click', () => handleClearPool(spec.id));
+        const inputGroup = document.createElement('div');
+        inputGroup.className = 'input-group';
+        const labelRow = document.createElement('div');
+        labelRow.className = 'field-label-row';
+        const labelEl = document.createElement('label');
+        labelEl.className = 'field-label';
+        labelEl.htmlFor = `input-${spec.id}`;
+        labelEl.textContent = 'Add API token(s)';
+        const hintEl = document.createElement('span');
+        hintEl.className = 'field-hint';
+        hintEl.textContent = spec.headerNote;
+        labelRow.appendChild(labelEl);
+        labelRow.appendChild(hintEl);
 
-      btns.appendChild(addBtn);
-      btns.appendChild(clearBtn);
-      actionsRow.appendChild(btns);
-      card.appendChild(actionsRow);
+        const inputEl = document.createElement('textarea');
+        inputEl.id = `input-${spec.id}`;
+        inputEl.className = 'field';
+        inputEl.rows = 2;
+        inputEl.autocomplete = 'off';
+        inputEl.spellcheck = false;
+        inputEl.placeholder = 'Paste one or more keys (newline, space, or comma separated)';
+        inputEl.setAttribute('aria-describedby', `feedback-${spec.id}`);
+        inputEl.addEventListener('keydown', (event) => {
+          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
+            event.preventDefault();
+            handleAddTokens(spec.id);
+          }
+        });
 
-      const feedbackEl = document.createElement('p');
-      feedbackEl.id = `feedback-${spec.id}`;
-      feedbackEl.className = 'card-feedback';
-      feedbackEl.setAttribute('role', 'status');
-      feedbackEl.setAttribute('aria-live', 'polite');
-      card.appendChild(feedbackEl);
+        inputGroup.appendChild(labelRow);
+        inputGroup.appendChild(inputEl);
+        card.appendChild(inputGroup);
 
-      const listEl = document.createElement('ul');
-      listEl.className = 'token-list';
-      listEl.setAttribute('aria-label', `${spec.title} token pool`);
-      card.appendChild(listEl);
+        const actionsRow = document.createElement('div');
+        actionsRow.className = 'card-actions';
 
-      cards.set(spec.id, {
-        el: card,
-        statusBadge,
-        inputEl,
-        addBtn,
-        clearBtn,
-        feedbackEl,
-        listEl
-      });
-      nodes.push(card);
+        const btns = document.createElement('div');
+        btns.className = 'action-buttons';
+
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'btn primary';
+        addBtn.textContent = 'Add to pool';
+        addBtn.addEventListener('click', () => handleAddTokens(spec.id));
+
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'btn danger';
+        clearBtn.textContent = 'Clear all';
+        clearBtn.addEventListener('click', () => handleClearPool(spec.id));
+
+        btns.appendChild(addBtn);
+        btns.appendChild(clearBtn);
+        actionsRow.appendChild(btns);
+        card.appendChild(actionsRow);
+
+        const feedbackEl = document.createElement('p');
+        feedbackEl.id = `feedback-${spec.id}`;
+        feedbackEl.className = 'card-feedback';
+        feedbackEl.setAttribute('role', 'status');
+        feedbackEl.setAttribute('aria-live', 'polite');
+        card.appendChild(feedbackEl);
+
+        const listEl = document.createElement('ul');
+        listEl.className = 'token-list';
+        listEl.setAttribute('aria-label', `${spec.title} token pool`);
+        card.appendChild(listEl);
+
+        cards.set(spec.id, {
+          el: card,
+          statusBadge,
+          inputEl,
+          addBtn,
+          clearBtn,
+          feedbackEl,
+          listEl
+        });
+        cardsWrap.appendChild(card);
+      }
+
+      groupEl.appendChild(cardsWrap);
+      categoryGroups.set(cat.id, { el: groupEl, countBadge: groupCountBadge });
+      groupNodes.push(groupEl);
     }
-    grid.replaceChildren(...nodes);
-    return cards;
+    grid.replaceChildren(...groupNodes);
+    return { cards, categoryGroups };
   }
 
   function removePopup() {
@@ -1283,7 +1433,7 @@
 
     const nav = document.createElement('nav');
     nav.className = 'nav-bar';
-    nav.setAttribute('aria-label', 'Filter token providers');
+    nav.setAttribute('aria-label', 'Filter token categories');
     card.appendChild(nav);
 
     const content = document.createElement('main');
@@ -1389,8 +1539,8 @@
       chrome.storage.onChanged.addListener(storageChangeHandler);
     }
 
-    const cards = buildCards(grid);
-    dom = { card, nav, grid, globalStatus, btnRefresh, btnClose, cards, focusCardViewport };
+    const { cards, categoryGroups } = buildCards(grid);
+    dom = { card, nav, grid, globalStatus, btnRefresh, btnClose, cards, categoryGroups, focusCardViewport };
 
     (document.body || document.documentElement).appendChild(host);
     currentHost = host;

@@ -51,8 +51,9 @@
       --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 
+      position: relative;
       padding: 0;
-      margin: auto;
+      margin: 0;
       width: 860px;
       height: min(720px, calc(100vh - 36px));
       max-width: calc(100vw - 36px);
@@ -62,25 +63,17 @@
       color: var(--text-main);
       border: 1px solid var(--border-color);
       border-radius: 10px;
-      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.82), 0 2px 8px rgba(0, 0, 0, 0.5);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.78), 0 2px 8px rgba(0, 0, 0, 0.5);
       font-family: var(--font-sans);
       font-size: 13.5px;
       line-height: 1.48;
       overflow: hidden;
+      overscroll-behavior: contain;
       outline: none;
     }
     dialog.lh-dialog[open] {
       display: flex;
       flex-direction: column;
-    }
-    dialog.lh-dialog:modal {
-      overscroll-behavior: contain;
-    }
-    dialog.lh-dialog::backdrop {
-      background: rgba(3, 3, 6, 0.72);
-      backdrop-filter: blur(4px);
-      -webkit-backdrop-filter: blur(4px);
-      overscroll-behavior: contain;
     }
     dialog.lh-dialog.standalone {
       position: fixed;
@@ -1087,7 +1080,9 @@
 
     const host = document.createElement('div');
     host.id = HOST_ID;
-    host.style.cssText = 'all: initial; position: fixed; inset: 0; z-index: 2147483647; pointer-events: none;';
+    host.style.cssText = IS_STANDALONE
+      ? 'all: initial; position: fixed; inset: 0; z-index: 2147483647; pointer-events: auto; font-family: Arial, sans-serif;'
+      : 'all: initial; position: fixed; top: 18px; right: 18px; z-index: 2147483647; pointer-events: auto; font-family: Arial, sans-serif;';
     const shadow = host.attachShadow({ mode: 'open' });
 
     const styleEl = document.createElement('style');
@@ -1097,7 +1092,7 @@
     const dialog = document.createElement('dialog');
     dialog.className = `lh-dialog${IS_STANDALONE ? ' standalone' : ''}`;
     dialog.setAttribute('aria-labelledby', 'lh-title');
-    dialog.style.pointerEvents = 'auto';
+    dialog.setAttribute('tabindex', '-1');
 
     const header = document.createElement('div');
     header.className = 'header';
@@ -1229,10 +1224,29 @@
       if (!hitArmed) disarmAllButtons();
     }, true);
 
-    dialog.addEventListener('click', (e) => {
-      if (!IS_STANDALONE && e.target === dialog) {
-        if (disarmAllButtons()) return;
-        removePopup();
+    const focusCardViewport = () => {
+      try {
+        dialog.focus({ preventScroll: true });
+      } catch {
+        try { dialog.focus(); } catch {}
+      }
+    };
+
+    const isPopupFocused = () => {
+      if (!currentHost || !currentHost.isConnected || !currentShadow) return false;
+      if (IS_STANDALONE) return document.hasFocus();
+      const active = document.activeElement;
+      if (!active) return false;
+      return active === currentHost || currentHost.contains(active) || Boolean(currentShadow.activeElement);
+    };
+
+    dialog.addEventListener('pointerdown', (e) => {
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+      const hitInteractive = path.some((node) => (
+        node && node.tagName && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A', 'SUMMARY'].includes(node.tagName)
+      ));
+      if (!hitInteractive) {
+        focusCardViewport();
       }
     });
 
@@ -1278,7 +1292,7 @@
 
     keydownHandler = (e) => {
       if (e.key !== 'Escape') return;
-      if (!currentHost || !currentHost.isConnected) return;
+      if (!isPopupFocused()) return;
       if (disarmAllButtons()) {
         e.preventDefault();
         e.stopPropagation();
@@ -1308,17 +1322,12 @@
       searchInput,
       statusBar,
       listPane,
-      detailPane
+      detailPane,
+      focusCardViewport
     };
 
     if (!dialog.open) {
-      if (!IS_STANDALONE && typeof dialog.showModal === 'function') {
-        try {
-          dialog.showModal();
-        } catch {
-          dialog.setAttribute('open', '');
-        }
-      } else if (typeof dialog.show === 'function') {
+      if (typeof dialog.show === 'function') {
         dialog.show();
       } else {
         dialog.setAttribute('open', '');
@@ -1333,6 +1342,7 @@
 
   async function open() {
     ensureMounted();
+    dom?.focusCardViewport?.();
     await refreshList(false);
   }
 
