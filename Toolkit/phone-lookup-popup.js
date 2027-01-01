@@ -10,6 +10,7 @@
   let activeSeq = 0;
   let lastResultText = '';
   let lastPhoneText = '';
+  let lastE164 = '';
   let isCurrentlyLoading = false;
   let hasMoreInfo = false;
   let retryAction = 'phone_lookup_start';
@@ -40,6 +41,22 @@
       return groupPhoneDigits(s) || s;
     }
     return s;
+  }
+
+  function formatCacheTimestamp(tsMs) {
+    const n = Number(tsMs) || 0;
+    if (!n) return '';
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      }).format(new Date(n));
+    } catch {
+      return new Date(n).toISOString();
+    }
   }
 
   function normalizeTokenPoolState(raw) {
@@ -76,6 +93,7 @@
     if (orphan) orphan.remove();
     currentHost = null;
     currentShadow = null;
+    lastE164 = '';
     isCurrentlyLoading = false;
     hasMoreInfo = false;
     retryAction = 'phone_lookup_start';
@@ -279,6 +297,71 @@
           color: #ffffff;
           background: rgba(255, 255, 255, 0.1);
         }
+        .origin-bar {
+          display: none;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 6px 12px;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+          background: rgba(255, 255, 255, 0.02);
+          font-size: 11px;
+        }
+        .origin-bar[hidden] {
+          display: none !important;
+        }
+        .origin-info {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          min-width: 0;
+          flex: 1;
+        }
+        .origin-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          font-weight: 600;
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .origin-dot {
+          width: 6px;
+          height: 6px;
+          border-radius: 50%;
+          flex-shrink: 0;
+        }
+        .origin-pill.cache {
+          color: #fcd34d;
+        }
+        .origin-pill.cache .origin-dot {
+          background: #fcd34d;
+        }
+        .origin-pill.live {
+          color: #86efac;
+        }
+        .origin-pill.live .origin-dot {
+          background: #86efac;
+        }
+        .origin-time {
+          color: #94a3b8;
+          font-size: 10.5px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          font-variant-numeric: tabular-nums;
+        }
+        .origin-time.warn {
+          color: #fca5a5;
+        }
+        .revalidate-btn {
+          padding: 2px 8px;
+          font-size: 10.5px;
+          flex-shrink: 0;
+        }
+        .revalidate-btn[hidden] {
+          display: none !important;
+        }
         .body {
           padding: 11px 12px;
           max-height: 360px;
@@ -449,6 +532,13 @@
           </div>
           <button type="button" class="close-btn" id="close-btn" title="Close (Esc)">&times;</button>
         </div>
+        <div class="origin-bar" id="origin-bar" hidden>
+          <div class="origin-info">
+            <span class="origin-pill" id="origin-pill"><span class="origin-dot" aria-hidden="true"></span><span id="origin-label"></span></span>
+            <span class="origin-time" id="origin-time"></span>
+          </div>
+          <button type="button" class="btn revalidate-btn" id="revalidate-btn" hidden>Revalidate</button>
+        </div>
         <div class="body loading" id="body">Searching...</div>
         <div class="token-section" id="token-section">
           <div class="token-status" id="token-status">Apify token pool</div>
@@ -471,6 +561,7 @@
     `;
 
     const closeBtn = shadow.getElementById('close-btn');
+    const revalidateBtn = shadow.getElementById('revalidate-btn');
     const extraInfoBtn = shadow.getElementById('extra-info-btn');
     const tokensBtn = shadow.getElementById('tokens-btn');
     const copyBtn = shadow.getElementById('copy-btn');
@@ -492,6 +583,22 @@
     };
 
     closeBtn.addEventListener('click', cancelAndClose);
+
+    revalidateBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const target = lastE164 || lastPhoneText;
+      if (!target || isCurrentlyLoading) return;
+      revalidateBtn.disabled = true;
+      revalidateBtn.textContent = 'Refreshing...';
+      chrome.runtime?.sendMessage?.({ action: 'phone_lookup_revalidate', rawQuery: target }, () => {
+        if (chrome.runtime.lastError) {
+          revalidateBtn.disabled = false;
+          revalidateBtn.textContent = 'Revalidate';
+          return;
+        }
+      });
+    });
 
     const saveToken = () => {
       const raw = (tokenInput?.value || '').trim();
@@ -520,9 +627,14 @@
           tokenRetryOnSave = false;
           userToggledTokenPanel = false;
           applyTokenPoolResponse(shadow, res, false);
-          const msg = (retryAction === 'phone_lookup_extra_info' && activeJobId)
-            ? { action: 'phone_lookup_extra_info', jobId: activeJobId }
-            : { action: 'phone_lookup_start', rawQuery: lastPhoneText };
+          let msg;
+          if (retryAction === 'phone_lookup_extra_info' && activeJobId) {
+            msg = { action: 'phone_lookup_extra_info', jobId: activeJobId };
+          } else if (retryAction === 'phone_lookup_revalidate') {
+            msg = { action: 'phone_lookup_revalidate', rawQuery: lastE164 || lastPhoneText };
+          } else {
+            msg = { action: 'phone_lookup_start', rawQuery: lastPhoneText };
+          }
           chrome.runtime?.sendMessage?.(msg, () => {
             if (chrome.runtime.lastError) return;
           });
@@ -683,6 +795,11 @@
 
     const shadow = ensurePopupMounted();
     const phoneEl = shadow.getElementById('phone');
+    const originBar = shadow.getElementById('origin-bar');
+    const originPill = shadow.getElementById('origin-pill');
+    const originLabel = shadow.getElementById('origin-label');
+    const originTime = shadow.getElementById('origin-time');
+    const revalidateBtn = shadow.getElementById('revalidate-btn');
     const bodyEl = shadow.getElementById('body');
     const metaEl = shadow.getElementById('meta');
     const extraInfoBtn = shadow.getElementById('extra-info-btn');
@@ -692,16 +809,78 @@
     const status = payload.status || 'loading';
     isCurrentlyLoading = status === 'loading';
     hasMoreInfo = Boolean(payload.hasMoreInfo);
-    retryAction = payload.retryAction === 'phone_lookup_extra_info' ? 'phone_lookup_extra_info' : 'phone_lookup_start';
+    if (payload.retryAction === 'phone_lookup_extra_info') {
+      retryAction = 'phone_lookup_extra_info';
+    } else if (payload.retryAction === 'phone_lookup_revalidate') {
+      retryAction = 'phone_lookup_revalidate';
+    } else {
+      retryAction = 'phone_lookup_start';
+    }
     lastPhoneText = payload.phone || '';
+    tokenManageOnly = Boolean(payload.manageOnly);
+    if (typeof payload.e164 === 'string' && payload.e164) {
+      lastE164 = payload.e164;
+    } else if (tokenManageOnly || payload.meta === 'Invalid input') {
+      lastE164 = '';
+    }
     phoneEl.textContent = formatPhonePillText(lastPhoneText);
 
-    tokenManageOnly = Boolean(payload.manageOnly);
     if (payload.tokenPool) {
       tokenPoolState = normalizeTokenPoolState(payload.tokenPool);
     }
 
     const showTokenPrompt = status === 'setup' || Boolean(payload.needsSetup);
+    const fetchMode = payload.fetchMode === 'cache' || payload.fetchMode === 'live' ? payload.fetchMode : '';
+    const showOriginBar = Boolean(
+      originBar &&
+      fetchMode &&
+      !showTokenPrompt &&
+      !tokenManageOnly &&
+      !isCurrentlyLoading &&
+      payload.meta !== 'Invalid input'
+    );
+    if (originBar) {
+      if (showOriginBar) {
+        originBar.hidden = false;
+        originBar.style.display = 'flex';
+        if (fetchMode === 'cache') {
+          originPill.className = 'origin-pill cache';
+          originLabel.textContent = 'Cache fetch';
+          const tsText = payload.cachedAt ? formatCacheTimestamp(payload.cachedAt) : '';
+          const revCount = Number(payload.revalidatedCount) || 0;
+          originTime.className = 'origin-time';
+          originTime.textContent = [tsText, revCount > 0 ? `rev x${revCount}` : ''].filter(Boolean).join(' | ');
+          originTime.title = originTime.textContent;
+          if (revalidateBtn) {
+            revalidateBtn.hidden = false;
+            revalidateBtn.disabled = false;
+            revalidateBtn.textContent = 'Revalidate';
+          }
+        } else {
+          originPill.className = 'origin-pill live';
+          originLabel.textContent = 'Live fetch';
+          if (payload.historySaveError) {
+            originTime.className = 'origin-time warn';
+            originTime.textContent = payload.historySaveError;
+            originTime.title = payload.historySaveError;
+          } else {
+            originTime.className = 'origin-time';
+            originTime.textContent = 'Saved locally';
+            originTime.title = payload.cachedAt ? `Saved ${formatCacheTimestamp(payload.cachedAt)}` : 'Saved locally';
+          }
+          if (revalidateBtn) {
+            revalidateBtn.hidden = true;
+          }
+        }
+      } else {
+        originBar.hidden = true;
+        originBar.style.display = 'none';
+        if (revalidateBtn) {
+          revalidateBtn.hidden = true;
+        }
+      }
+    }
+
     bodyEl.className = (status === 'setup' && tokenManageOnly && tokenPoolState.activeCount > 0)
       ? 'body setup manage'
       : `body ${status}`;

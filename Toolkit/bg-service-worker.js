@@ -434,6 +434,7 @@ const PHONE_EXPERT_COOLDOWN_MS = 60 * 60 * 1000;
 const LOOKUP_STAGE_LABELS = ['Number Lookup', 'NeuralVerge', 'WhatsApp', 'Telegram + Web'];
 const APIFY_TOKENS_KEY = 'apifyApiTokens';
 const APIFY_TOKEN_STATES_KEY = 'apifyTokenStates';
+const PHONE_LOOKUP_HISTORY_KEY = 'phoneLookupHistory';
 
 let phoneLookupSeq = 0;
 let phonePopupUpdateSeq = 0;
@@ -443,6 +444,151 @@ let latestPhoneLookupSession = null;
 let fallbackLookupWindowId = null;
 let fallbackLookupTabId = null;
 let fallbackLookupCreatingPromise = null;
+let lookupHistoryTaskQueue = Promise.resolve();
+
+function queueLookupHistoryTask(taskFn) {
+  const next = lookupHistoryTaskQueue.then(taskFn, taskFn);
+  lookupHistoryTaskQueue = next.catch(() => {});
+  return next;
+}
+
+function normalizeLookupHistoryMap(raw) {
+  return (raw && typeof raw === 'object' && !Array.isArray(raw)) ? { ...raw } : {};
+}
+
+function extractLookupHeadline(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (entry.status === 'no_match') return 'No match';
+  const lines = String(entry.text || '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (/^(Name|Business|Web Match):/i.test(line)) {
+      return line.replace(/^(Name|Business|Web Match):\s*/i, '').trim();
+    }
+  }
+  const firstContent = lines.find(l => !/^Source:/i.test(l));
+  return firstContent || 'Matched';
+}
+
+function summarizeLookupHistoryEntry(entry) {
+  if (!entry || typeof entry !== 'object' || !entry.e164) return null;
+  const rawResponses = (entry.rawResponses && typeof entry.rawResponses === 'object') ? entry.rawResponses : {};
+  return {
+    e164: entry.e164,
+    displayPhone: entry.displayPhone || formatDisplayPhoneNumber(entry.e164),
+    status: entry.status === 'no_match' ? 'no_match' : 'success',
+    headline: extractLookupHeadline(entry),
+    sources: Array.isArray(entry.sources) ? entry.sources : [],
+    nextStageIndex: Number.isFinite(Number(entry.nextStageIndex)) ? Number(entry.nextStageIndex) : 0,
+    lastMeta: typeof entry.lastMeta === 'string' ? entry.lastMeta : '',
+    createdAt: Number(entry.createdAt) || 0,
+    updatedAt: Number(entry.updatedAt) || 0,
+    revalidatedCount: Number(entry.revalidatedCount) || 0,
+    rawKeys: Object.keys(rawResponses)
+  };
+}
+
+async function readLookupHistoryMapUnsafe() {
+  const res = await chrome.storage.local.get({ [PHONE_LOOKUP_HISTORY_KEY]: {} });
+  return normalizeLookupHistoryMap(res[PHONE_LOOKUP_HISTORY_KEY]);
+}
+
+function getPhoneLookupHistoryEntry(e164) {
+  const key = typeof e164 === 'string' ? e164.trim() : '';
+  if (!key) return Promise.resolve(null);
+  return queueLookupHistoryTask(async () => {
+    const map = await readLookupHistoryMapUnsafe();
+    const entry = map[key];
+    return (entry && typeof entry === 'object' && entry.e164) ? entry : null;
+  }).catch(() => null);
+}
+
+function listPhoneLookupHistorySummaries() {
+  return queueLookupHistoryTask(async () => {
+    const map = await readLookupHistoryMapUnsafe();
+    return Object.values(map)
+      .map(summarizeLookupHistoryEntry)
+      .filter(Boolean)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || (b.createdAt || 0) - (a.createdAt || 0));
+  });
+}
+
+function savePhoneLookupHistoryRecord(session, status, lastMeta, errorText = '') {
+  if (!session?.e164) return Promise.resolve({ ok: false, error: 'Missing phone number.' });
+  return queueLookupHistoryTask(async () => {
+    const map = await readLookupHistoryMapUnsafe();
+    const existing = map[session.e164];
+    const now = Date.now();
+    const prev = (existing && typeof existing === 'object') ? existing : session.previousEntry;
+    const prevReval = Number(prev?.revalidatedCount) || 0;
+    const record = {
+      e164: session.e164,
+      displayPhone: session.displayPhone || formatDisplayPhoneNumber(session.e164),
+      status: status === 'no_match' ? 'no_match' : 'success',
+      text: Array.isArray(session.sections) ? session.sections.join('\n\n') : '',
+      sections: Array.isArray(session.sections) ? [...session.sections] : [],
+      sources: Array.isArray(session.sources) ? [...session.sources] : [],
+      nextStageIndex: Number.isFinite(Number(session.nextStageIndex)) ? Number(session.nextStageIndex) : 0,
+      tcHitFreeCap: Boolean(session.tcHitFreeCap),
+      missReasons: Array.isArray(session.missReasons) ? session.missReasons.filter(Boolean) : [],
+      errorText: String(errorText || ''),
+      lastMeta: String(lastMeta || ''),
+      createdAt: Number(prev?.createdAt) || now,
+      updatedAt: now,
+      revalidatedCount: session.isRevalidate ? (prevReval + 1) : prevReval,
+      rawResponses: (session.rawResponses && typeof session.rawResponses === 'object')
+        ? { ...session.rawResponses }
+        : {}
+    };
+    map[session.e164] = record;
+    await chrome.storage.local.set({ [PHONE_LOOKUP_HISTORY_KEY]: map });
+    return { ok: true, entry: record };
+  }).catch((err) => ({
+    ok: false,
+    error: err?.message || 'Failed to save lookup history.'
+  }));
+}
+
+function deletePhoneLookupHistoryEntry(e164) {
+  const key = typeof e164 === 'string' ? e164.trim() : '';
+  return queueLookupHistoryTask(async () => {
+    const map = await readLookupHistoryMapUnsafe();
+    if (key && Object.prototype.hasOwnProperty.call(map, key)) {
+      delete map[key];
+      await chrome.storage.local.set({ [PHONE_LOOKUP_HISTORY_KEY]: map });
+    }
+    const entries = Object.values(map)
+      .map(summarizeLookupHistoryEntry)
+      .filter(Boolean)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || (b.createdAt || 0) - (a.createdAt || 0));
+    return { ok: true, entries };
+  });
+}
+
+function clearPhoneLookupHistory() {
+  return queueLookupHistoryTask(async () => {
+    await chrome.storage.local.set({ [PHONE_LOOKUP_HISTORY_KEY]: {} });
+    return { ok: true, entries: [] };
+  });
+}
+
+function formatCacheTimestamp(tsMs) {
+  const n = Number(tsMs) || 0;
+  if (!n) return 'Unknown time';
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    }).format(new Date(n));
+  } catch {
+    return new Date(n).toISOString();
+  }
+}
 
 if (chrome.windows && chrome.windows.onRemoved) {
   chrome.windows.onRemoved.addListener((windowId) => {
@@ -1053,7 +1199,7 @@ async function runApifyActorSync(actorId, inputPayload, token, signal) {
     return { ok: false, elapsedMs: Date.now() - startedAt, error: 'Invalid dataset JSON from Apify.' };
   }
 
-  return { ok: true, items, elapsedMs: Date.now() - startedAt };
+  return { ok: true, items, elapsedMs: Date.now() - startedAt, httpStatus: res.status };
 }
 
 function formatPhoneExpertOutcome(item) {
@@ -1355,16 +1501,31 @@ function isWhatsappSubstantiveExtra(item, waOutcome, isExtraInfo) {
 }
 
 async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
+  session.rawResponses = (session.rawResponses && typeof session.rawResponses === 'object')
+    ? session.rawResponses
+    : {};
+  const suppressPopup = Boolean(session.suppressPopup);
   const pool = await loadTokenPool();
   const entries = pool.entries;
   const initialSummary = buildSanitizedPoolSummary(entries);
   const initialEligible = getBaseEligibleEntries(entries);
-  const retryAction = isExtraInfo ? 'phone_lookup_extra_info' : 'phone_lookup_start';
+  const retryAction = isExtraInfo
+    ? 'phone_lookup_extra_info'
+    : (session.isRevalidate ? 'phone_lookup_revalidate' : 'phone_lookup_start');
   const buildAccumulatedText = () => session.sections.join('\n\n');
 
+  const emitPopup = (payload) => {
+    if (suppressPopup) return Promise.resolve();
+    return presentPhoneLookupPopup(targetTabId, payload);
+  };
+
   if (initialEligible.length === 0) {
-    await presentPhoneLookupPopup(targetTabId, {
+    const errMsg = initialSummary.configured
+      ? 'All stored Apify tokens are invalid or quota-exhausted. Add a valid key below.'
+      : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).';
+    await emitPopup({
       jobId: session.jobId,
+      e164: session.e164,
       phone: session.displayPhone,
       status: 'setup',
       needsSetup: true,
@@ -1376,11 +1537,9 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
       tokenConfigured: initialSummary.configured,
       tokenSuffix: initialSummary.suffix,
       meta: initialSummary.configured ? 'Keys exhausted' : 'Token required',
-      error: initialSummary.configured
-        ? 'All stored Apify tokens are invalid or quota-exhausted. Add a valid key below.'
-        : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).'
+      error: errMsg
     });
-    return;
+    return { ok: false, status: 'setup', error: errMsg };
   }
 
   abortActivePhoneLookup();
@@ -1420,10 +1579,12 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
   };
 
   const pushLoading = (meta, stageMsg) => {
+    if (suppressPopup) return;
     const preservedText = buildAccumulatedText();
     const text = preservedText ? `${preservedText}\n\n[${stageMsg}]` : stageMsg;
     presentPhoneLookupPopup(targetTabId, {
       jobId: session.jobId,
+      e164: session.e164,
       phone: session.displayPhone,
       status: 'loading',
       hasMoreInfo: false,
@@ -1433,29 +1594,45 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
     }).catch(() => {});
   };
 
-  const pushStageSuccess = (secStr) => {
+  const pushStageSuccess = async (secStr) => {
     const hasMoreInfo = session.nextStageIndex < LOOKUP_STAGE_LABELS.length;
     const nextSourceLabel = hasMoreInfo ? LOOKUP_STAGE_LABELS[session.nextStageIndex] : '';
     const sourceSummary = session.sources.join(' + ');
     const meta = (!isExtraInfo && session.tcHitFreeCap && sourceSummary === 'NeuralVerge')
       ? `NeuralVerge (Lookup 1/hr cap) | ${secStr}s`
       : `${sourceSummary} | ${secStr}s`;
-    return presentPhoneLookupPopup(targetTabId, {
+    const saved = await savePhoneLookupHistoryRecord(session, 'success', meta, '');
+    const historySaveError = saved.ok ? '' : (saved.error || 'Save failed');
+    await emitPopup({
       jobId: session.jobId,
+      e164: session.e164,
       phone: session.displayPhone,
       status: 'success',
+      fetchMode: 'live',
+      cachedAt: saved.entry?.updatedAt || Date.now(),
+      createdAt: saved.entry?.createdAt || Date.now(),
+      revalidatedCount: Number(saved.entry?.revalidatedCount) || 0,
+      historySaveError,
       hasMoreInfo,
       nextSourceLabel,
       meta,
       text: buildAccumulatedText()
     });
+    return {
+      ok: true,
+      status: 'success',
+      entry: saved.entry || null,
+      historySaveError
+    };
   };
 
   const pushTokenError = async (sourceName, errMsg) => {
     await queueTokenPoolTask(() => Promise.resolve());
     const tokenPool = buildSanitizedPoolSummary(entries);
-    return presentPhoneLookupPopup(targetTabId, {
+    const fullErr = `${sourceName} lookup failed (${errMsg}). Add or replace Apify token(s) below.`;
+    await emitPopup({
       jobId: session.jobId,
+      e164: session.e164,
       phone: session.displayPhone,
       status: 'error',
       needsSetup: true,
@@ -1467,8 +1644,9 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
       tokenConfigured: tokenPool.configured,
       tokenSuffix: tokenPool.suffix,
       meta: 'Keys exhausted',
-      error: `${sourceName} lookup failed (${errMsg}). Add or replace Apify token(s) below.`
+      error: fullErr
     });
+    return { ok: false, status: 'keys_exhausted', error: fullErr };
   };
 
   try {
@@ -1491,14 +1669,14 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
 
         for (let i = 0; i < tcCandidates.length; i += 1) {
           const entry = tcCandidates[i];
-          if (isStale()) return;
+          if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
           const remoteCd = await detectPhoneExpertActiveCooldown(
             entry.token,
             untilMs => markEntryTcCooldown(entry, untilMs),
             controller.signal
           );
-          if (isStale()) return;
+          if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
           if (remoteCd.fatalAuthOrQuota) {
             markEntryFatalAuthOrQuota(entry, remoteCd);
@@ -1517,7 +1695,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
             entry.token,
             controller.signal
           );
-          if (isStale()) return;
+          if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
           if (tcRun.ok) {
             const firstItem = tcRun.items[0];
@@ -1526,17 +1704,32 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
             }
             const outcome = formatPhoneExpertOutcome(firstItem);
             if (outcome.matched) {
+              session.rawResponses.phoneExpert = {
+                actorId: APIFY_ACTOR_PHONE_EXPERT,
+                items: tcRun.items,
+                httpStatus: tcRun.httpStatus ?? 200,
+                elapsedMs: tcRun.elapsedMs,
+                fetchedAt: Date.now(),
+                matched: true
+              };
               session.sections.push(outcome.text);
               session.sources.push('Number Lookup');
               session.nextStageIndex = 1;
-              await pushStageSuccess((tcRun.elapsedMs / 1000).toFixed(1));
-              return;
+              return await pushStageSuccess((tcRun.elapsedMs / 1000).toFixed(1));
             }
             const skippedByCap = firstItem?.status === 'skipped' || /1\/hr/i.test(outcome.reason);
             if (skippedByCap) {
               session.tcHitFreeCap = true;
               continue;
             }
+            session.rawResponses.phoneExpert = {
+              actorId: APIFY_ACTOR_PHONE_EXPERT,
+              items: tcRun.items,
+              httpStatus: tcRun.httpStatus ?? 200,
+              elapsedMs: tcRun.elapsedMs,
+              fetchedAt: Date.now(),
+              matched: false
+            };
             tcCleanOutcome = true;
             session.missReasons.push(outcome.reason);
             break;
@@ -1553,8 +1746,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
         }
 
         if (getBaseEligibleEntries(entries).length === 0) {
-          await pushTokenError('Number Lookup', lastFatalError || 'All pooled keys exhausted.');
-          return;
+          return await pushTokenError('Number Lookup', lastFatalError || 'All pooled keys exhausted.');
         }
         if (!tcCleanOutcome && session.tcHitFreeCap) {
           session.missReasons.push('Number Lookup skipped (1/hr free plan limit on all checked keys)');
@@ -1566,8 +1758,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
     // Stage 1: NeuralVerge (5 runs/month Free plan limit, rotating across keys with monthly quota left)
     if (session.nextStageIndex <= 1) {
       if (getBaseEligibleEntries(entries).length === 0) {
-        await pushTokenError('NeuralVerge', lastFatalError || 'All pooled keys exhausted.');
-        return;
+        return await pushTokenError('NeuralVerge', lastFatalError || 'All pooled keys exhausted.');
       }
 
       const currentMonth = getUtcMonthKey();
@@ -1590,14 +1781,14 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
 
         for (let i = 0; i < nvCandidates.length; i += 1) {
           const entry = nvCandidates[i];
-          if (isStale()) return;
+          if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
           const remoteNv = await detectNeuralvergeRemoteExhausted(
             entry.token,
             () => markEntryNvExhausted(entry),
             controller.signal
           );
-          if (isStale()) return;
+          if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
           if (remoteNv.fatalAuthOrQuota) {
             markEntryFatalAuthOrQuota(entry, remoteNv);
@@ -1616,16 +1807,23 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
             entry.token,
             controller.signal
           );
-          if (isStale()) return;
+          if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
           if (nvRun.ok) {
             const nvOutcome = formatNeuralvergeOutcome(nvRun.items[0], '');
             if (nvOutcome.matched) {
+              session.rawResponses.neuralverge = {
+                actorId: APIFY_ACTOR_NEURALVERGE,
+                items: nvRun.items,
+                httpStatus: nvRun.httpStatus ?? 200,
+                elapsedMs: nvRun.elapsedMs,
+                fetchedAt: Date.now(),
+                matched: true
+              };
               session.sections.push(nvOutcome.text);
               session.sources.push('NeuralVerge');
               session.nextStageIndex = 2;
-              await pushStageSuccess((nvRun.elapsedMs / 1000).toFixed(1));
-              return;
+              return await pushStageSuccess((nvRun.elapsedMs / 1000).toFixed(1));
             }
             if (isActorFreePlanLimitText(nvOutcome.error)) {
               markEntryNvExhausted(entry);
@@ -1638,12 +1836,20 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
                 () => markEntryNvExhausted(entry),
                 controller.signal
               );
-              if (isStale()) return;
+              if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
               if (postNv.exhausted) {
                 nvSawCap = true;
                 continue;
               }
             }
+            session.rawResponses.neuralverge = {
+              actorId: APIFY_ACTOR_NEURALVERGE,
+              items: nvRun.items,
+              httpStatus: nvRun.httpStatus ?? 200,
+              elapsedMs: nvRun.elapsedMs,
+              fetchedAt: Date.now(),
+              matched: false
+            };
             nvCleanOutcome = true;
             session.missReasons.push(nvOutcome.error);
             break;
@@ -1665,8 +1871,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
         }
 
         if (getBaseEligibleEntries(entries).length === 0) {
-          await pushTokenError('NeuralVerge', `${session.missReasons.join('; ')} | ${lastFatalError || 'All pooled keys exhausted.'}`);
-          return;
+          return await pushTokenError('NeuralVerge', `${session.missReasons.join('; ')} | ${lastFatalError || 'All pooled keys exhausted.'}`);
         }
         if (!nvCleanOutcome && nvSawCap) {
           session.missReasons.push('NeuralVerge (5/mo free plan limit on all checked keys)');
@@ -1679,8 +1884,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
     if (session.nextStageIndex <= 2) {
       const tier3Candidates = sortByLru(getBaseEligibleEntries(entries));
       if (tier3Candidates.length === 0) {
-        await pushTokenError('WhatsApp', lastFatalError || 'All pooled keys exhausted.');
-        return;
+        return await pushTokenError('WhatsApp', lastFatalError || 'All pooled keys exhausted.');
       }
 
       pushLoading('Querying WhatsApp...', 'Checking WhatsApp & carrier...');
@@ -1692,25 +1896,36 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
         markEntryUsed,
         markEntryFatalAuthOrQuota
       );
-      if (isStale()) return;
+      if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
       if (waAttempt.allFatalAuthOrQuota || getBaseEligibleEntries(entries).length === 0) {
-        await pushTokenError('WhatsApp', waAttempt.fatalError || waAttempt.run.error);
-        return;
+        return await pushTokenError('WhatsApp', waAttempt.fatalError || waAttempt.run.error);
       }
 
       const waRun = waAttempt.run;
+      session.stage2Ok = Boolean(waRun.ok);
       const waOutcome = waRun.ok
         ? formatWhatsappOutcome(waRun.items[0])
         : { hasIdentity: false, hasPartial: false, lines: [], reason: `WhatsApp: ${waRun.error}` };
+
+      if (waRun.ok) {
+        session.rawResponses.whatsapp = {
+          actorId: APIFY_ACTOR_WHATSAPP,
+          items: waRun.items,
+          httpStatus: waRun.httpStatus ?? 200,
+          elapsedMs: waRun.elapsedMs,
+          fetchedAt: Date.now(),
+          hasIdentity: Boolean(waOutcome.hasIdentity),
+          hasPartial: Boolean(waOutcome.hasPartial)
+        };
+      }
 
       session.nextStageIndex = 3;
       if (isWhatsappSubstantiveExtra(waRun.items?.[0], waOutcome, isExtraInfo)) {
         session.sections.push([...waOutcome.lines, 'Source: WhatsApp'].join('\n'));
         session.sources.push('WhatsApp');
         session.waOutcome = null;
-        await pushStageSuccess(((Date.now() - stepStartedAt) / 1000).toFixed(1));
-        return;
+        return await pushStageSuccess(((Date.now() - stepStartedAt) / 1000).toFixed(1));
       }
       session.waOutcome = waOutcome;
     }
@@ -1719,8 +1934,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
     if (session.nextStageIndex <= 3) {
       const tier3bCandidates = sortByLru(getBaseEligibleEntries(entries));
       if (tier3bCandidates.length === 0) {
-        await pushTokenError('Telegram/Web', lastFatalError || 'All pooled keys exhausted.');
-        return;
+        return await pushTokenError('Telegram/Web', lastFatalError || 'All pooled keys exhausted.');
       }
 
       pushLoading('Querying Telegram + Web...', 'Checking Telegram profile & public web directories...');
@@ -1746,7 +1960,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
           markEntryFatalAuthOrQuota
         )
       ]);
-      if (isStale()) return;
+      if (isStale()) return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
 
       if (
         tgAttempt.allFatalAuthOrQuota ||
@@ -1754,8 +1968,7 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
         getBaseEligibleEntries(entries).length === 0
       ) {
         const authErr = tgAttempt.fatalError || webAttempt.fatalError || lastFatalError || 'All pooled keys exhausted.';
-        await pushTokenError('Telegram/Web', authErr);
-        return;
+        return await pushTokenError('Telegram/Web', authErr);
       }
 
       const tgRun = tgAttempt.run;
@@ -1766,6 +1979,27 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
       const webOutcome = webRun.ok
         ? formatWebBusinessOutcome(webRun.items[0])
         : { matched: false, lines: [], reason: `Web Directory: ${webRun.error}` };
+
+      if (tgRun.ok) {
+        session.rawResponses.telegram = {
+          actorId: APIFY_ACTOR_TELEGRAM,
+          items: tgRun.items,
+          httpStatus: tgRun.httpStatus ?? 200,
+          elapsedMs: tgRun.elapsedMs,
+          fetchedAt: Date.now(),
+          matched: Boolean(tgOutcome.matched)
+        };
+      }
+      if (webRun.ok) {
+        session.rawResponses.webBusiness = {
+          actorId: APIFY_ACTOR_WEB_BUSINESS,
+          items: webRun.items,
+          httpStatus: webRun.httpStatus ?? 200,
+          elapsedMs: webRun.elapsedMs,
+          fetchedAt: Date.now(),
+          matched: Boolean(webOutcome.matched)
+        };
+      }
 
       const priorWaOutcome = session.waOutcome || { hasPartial: false, lines: [] };
       const merged = buildCombinedFallbackResult(tgOutcome, webOutcome, priorWaOutcome);
@@ -1779,40 +2013,77 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
             session.sources.push(srcName);
           }
         }
-        await pushStageSuccess(((Date.now() - stepStartedAt) / 1000).toFixed(1));
-        return;
+        return await pushStageSuccess(((Date.now() - stepStartedAt) / 1000).toFixed(1));
       }
 
       session.missReasons.push(priorWaOutcome.reason, tgOutcome.reason, webOutcome.reason);
       if (session.sections.length > 0) {
         const sec = ((Date.now() - stepStartedAt) / 1000).toFixed(1);
-        await presentPhoneLookupPopup(targetTabId, {
+        const meta = `${session.sources.join(' + ')} | No extra match (${sec}s)`;
+        const saved = await savePhoneLookupHistoryRecord(session, 'success', meta, '');
+        const historySaveError = saved.ok ? '' : (saved.error || 'Save failed');
+        await emitPopup({
           jobId: session.jobId,
+          e164: session.e164,
           phone: session.displayPhone,
           status: 'success',
+          fetchMode: 'live',
+          cachedAt: saved.entry?.updatedAt || Date.now(),
+          createdAt: saved.entry?.createdAt || Date.now(),
+          revalidatedCount: Number(saved.entry?.revalidatedCount) || 0,
+          historySaveError,
           hasMoreInfo: false,
           nextSourceLabel: '',
-          meta: `${session.sources.join(' + ')} | No extra match (${sec}s)`,
+          meta,
           text: buildAccumulatedText()
         });
-        return;
+        return {
+          ok: true,
+          status: 'success',
+          entry: saved.entry || null,
+          historySaveError
+        };
       }
 
-      await presentPhoneLookupPopup(targetTabId, {
+      const missError = session.missReasons.filter(Boolean).join('\n');
+      const allFinalOk = (session.stage2Ok !== false) && tgRun.ok && webRun.ok;
+      let saved = { ok: false, entry: null, error: 'Partial error - not cached' };
+      if (allFinalOk) {
+        saved = await savePhoneLookupHistoryRecord(session, 'no_match', 'No match', missError);
+      }
+      const historySaveError = saved.ok ? '' : (saved.error || 'Save failed');
+      await emitPopup({
         jobId: session.jobId,
+        e164: session.e164,
         phone: session.displayPhone,
         status: 'error',
+        fetchMode: 'live',
+        cachedAt: saved.entry?.updatedAt || Date.now(),
+        createdAt: saved.entry?.createdAt || Date.now(),
+        revalidatedCount: Number(saved.entry?.revalidatedCount) || 0,
+        historySaveError,
         hasMoreInfo: false,
         meta: 'No match',
-        error: session.missReasons.filter(Boolean).join('\n')
+        error: missError
       });
+      return {
+        ok: allFinalOk,
+        status: 'no_match',
+        entry: saved.entry || null,
+        error: allFinalOk ? '' : missError,
+        historySaveError
+      };
     }
+    return { ok: false, status: 'error', error: 'No runnable lookup stages left.' };
   } catch (err) {
-    if (err?.name === 'AbortError' || isStale()) return;
+    if (err?.name === 'AbortError' || isStale()) {
+      return { ok: false, status: 'aborted', error: 'Lookup aborted.' };
+    }
     if (session.sections.length > 0) {
       const hasMoreInfo = session.nextStageIndex < LOOKUP_STAGE_LABELS.length;
-      await presentPhoneLookupPopup(targetTabId, {
+      await emitPopup({
         jobId: session.jobId,
+        e164: session.e164,
         phone: session.displayPhone,
         status: 'success',
         hasMoreInfo,
@@ -1820,16 +2091,18 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
         meta: `${session.sources.join(' + ')} | Extra info failed`,
         text: buildAccumulatedText()
       });
-      return;
+      return { ok: false, status: 'error', error: err?.message || 'Extra info failed.' };
     }
-    await presentPhoneLookupPopup(targetTabId, {
+    await emitPopup({
       jobId: session.jobId,
+      e164: session.e164,
       phone: session.displayPhone,
       status: 'error',
       hasMoreInfo: false,
       meta: 'Network error',
       error: err?.message || 'Lookup request failed.'
     });
+    return { ok: false, status: 'error', error: err?.message || 'Lookup request failed.' };
   } finally {
     if (activePhoneLookup?.jobId === session.jobId) {
       activePhoneLookup = null;
@@ -1837,9 +2110,11 @@ async function executePhoneLookupSession(session, targetTabId, isExtraInfo) {
   }
 }
 
-async function startPhoneLookup(rawQuery, targetTabId) {
+async function startPhoneLookup(rawQuery, targetTabId, options = {}) {
+  const forceLive = Boolean(options?.forceLive);
+  const suppressPopup = Boolean(options?.suppressPopup);
   const jobId = ++phoneLookupSeq;
-  if (isTokenManagerQuery(rawQuery)) {
+  if (!suppressPopup && isTokenManagerQuery(rawQuery)) {
     abortActivePhoneLookup();
     latestPhoneLookupSession = null;
     const pool = await loadTokenPool();
@@ -1859,23 +2134,79 @@ async function startPhoneLookup(rawQuery, targetTabId) {
         ? 'Manage pooled Apify tokens below. Paste key(s) or remove exhausted accounts.'
         : 'Paste one or more Apify API tokens below (from console.apify.com > Settings > API & Integrations).'
     });
-    return;
+    return { ok: true, status: 'setup' };
   }
 
   const e164 = formatLookupPhoneQuery(rawQuery);
   if (!e164) {
-    latestPhoneLookupSession = null;
-    await presentPhoneLookupPopup(targetTabId, {
-      jobId,
-      phone: String(rawQuery || '').trim() || 'Invalid',
-      status: 'error',
-      hasMoreInfo: false,
-      meta: 'Invalid input',
-      error: 'Enter a valid phone number after t (e.g. t 9876543210 or t +12025550100).'
-    });
-    return;
+    if (!suppressPopup) {
+      latestPhoneLookupSession = null;
+      await presentPhoneLookupPopup(targetTabId, {
+        jobId,
+        phone: String(rawQuery || '').trim() || 'Invalid',
+        status: 'error',
+        hasMoreInfo: false,
+        meta: 'Invalid input',
+        error: 'Enter a valid phone number after t (e.g. t 9876543210 or t +12025550100).'
+      });
+    }
+    return { ok: false, status: 'invalid', error: 'Invalid phone number.' };
   }
 
+  if (!forceLive) {
+    const cached = await getPhoneLookupHistoryEntry(e164);
+    if (cached) {
+      abortActivePhoneLookup();
+      const cachedSections = Array.isArray(cached.sections) && cached.sections.length > 0
+        ? [...cached.sections]
+        : (cached.text ? [cached.text] : []);
+      const cachedSources = Array.isArray(cached.sources) ? [...cached.sources] : [];
+      const cachedNextStageIndex = Number.isFinite(Number(cached.nextStageIndex))
+        ? Number(cached.nextStageIndex)
+        : LOOKUP_STAGE_LABELS.length;
+      const isNoMatch = cached.status === 'no_match';
+      const session = {
+        jobId,
+        e164,
+        displayPhone: cached.displayPhone || formatDisplayPhoneNumber(e164),
+        targetTabId,
+        nextStageIndex: isNoMatch ? LOOKUP_STAGE_LABELS.length : cachedNextStageIndex,
+        sections: cachedSections,
+        sources: cachedSources,
+        missReasons: Array.isArray(cached.missReasons) ? [...cached.missReasons] : [],
+        tcHitFreeCap: Boolean(cached.tcHitFreeCap),
+        waOutcome: null,
+        rawResponses: (cached.rawResponses && typeof cached.rawResponses === 'object') ? { ...cached.rawResponses } : {},
+        previousEntry: cached,
+        isRevalidate: false,
+        suppressPopup: false,
+        stage2Ok: true
+      };
+      if (!suppressPopup) {
+        latestPhoneLookupSession = session;
+        const hasMoreInfo = !isNoMatch && session.nextStageIndex < LOOKUP_STAGE_LABELS.length;
+        const nextSourceLabel = hasMoreInfo ? LOOKUP_STAGE_LABELS[session.nextStageIndex] : '';
+        await presentPhoneLookupPopup(targetTabId, {
+          jobId,
+          e164,
+          phone: session.displayPhone,
+          status: isNoMatch ? 'error' : 'success',
+          fetchMode: 'cache',
+          cachedAt: Number(cached.updatedAt) || Number(cached.createdAt) || 0,
+          createdAt: Number(cached.createdAt) || 0,
+          revalidatedCount: Number(cached.revalidatedCount) || 0,
+          hasMoreInfo,
+          nextSourceLabel,
+          meta: cached.lastMeta || (isNoMatch ? 'No match' : (cachedSources.join(' + ') || 'Cached')),
+          text: isNoMatch ? '' : (cached.text || cachedSections.join('\n\n')),
+          error: isNoMatch ? (cached.errorText || session.missReasons.filter(Boolean).join('\n') || 'No match found.') : ''
+        });
+      }
+      return { ok: true, status: isNoMatch ? 'no_match' : 'success', cached: true, entry: cached };
+    }
+  }
+
+  const previousEntry = await getPhoneLookupHistoryEntry(e164);
   const session = {
     jobId,
     e164,
@@ -1886,10 +2217,17 @@ async function startPhoneLookup(rawQuery, targetTabId) {
     sources: [],
     missReasons: [],
     tcHitFreeCap: false,
-    waOutcome: null
+    waOutcome: null,
+    rawResponses: {},
+    previousEntry,
+    isRevalidate: forceLive && Boolean(previousEntry),
+    suppressPopup,
+    stage2Ok: true
   };
-  latestPhoneLookupSession = session;
-  await executePhoneLookupSession(session, targetTabId, false);
+  if (!suppressPopup) {
+    latestPhoneLookupSession = session;
+  }
+  return await executePhoneLookupSession(session, targetTabId, false);
 }
 
 async function startPhoneLookupExtraInfo(requestedJobId, senderTabId) {
@@ -1899,6 +2237,8 @@ async function startPhoneLookupExtraInfo(requestedJobId, senderTabId) {
   if (session.nextStageIndex >= LOOKUP_STAGE_LABELS.length) return;
   const targetTabId = senderTabId ?? session.targetTabId ?? null;
   session.targetTabId = targetTabId;
+  session.isRevalidate = false;
+  session.suppressPopup = false;
   await executePhoneLookupSession(session, targetTabId, true);
 }
 
@@ -4644,6 +4984,70 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { sendResponse({ ok: false, error: err?.message || 'Failed to open Tokens popup.' }); } catch {}
         });
       return true;
+    case 'phone_lookup_revalidate':
+      startPhoneLookup(msg.rawQuery, sender?.tab?.id ?? null, { forceLive: true });
+      sendResponse({ ok: true });
+      return false;
+    case 'phone_lookup_history_list':
+      listPhoneLookupHistorySummaries()
+        .then((entries) => {
+          try { sendResponse({ ok: true, entries }); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, entries: [], error: err?.message || 'Failed to read lookup history.' }); } catch {}
+        });
+      return true;
+    case 'phone_lookup_history_get':
+      getPhoneLookupHistoryEntry(msg.e164)
+        .then((entry) => {
+          try { sendResponse({ ok: Boolean(entry), entry: entry || null }); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, entry: null, error: err?.message || 'Failed to read lookup entry.' }); } catch {}
+        });
+      return true;
+    case 'phone_lookup_history_delete':
+      deletePhoneLookupHistoryEntry(msg.e164)
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, entries: [], error: err?.message || 'Failed to delete lookup entry.' }); } catch {}
+        });
+      return true;
+    case 'phone_lookup_history_clear':
+      clearPhoneLookupHistory()
+        .then((result) => {
+          try { sendResponse(result); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, entries: [], error: err?.message || 'Failed to clear lookup history.' }); } catch {}
+        });
+      return true;
+    case 'phone_lookup_history_revalidate': {
+      const targetE164 = formatLookupPhoneQuery(msg.e164 || msg.rawQuery || '');
+      if (!targetE164) {
+        sendResponse({ ok: false, status: 'invalid', error: 'Invalid phone number.' });
+        return false;
+      }
+      startPhoneLookup(targetE164, sender?.tab?.id ?? null, { forceLive: true, suppressPopup: true })
+        .then((result) => {
+          try { sendResponse(result || { ok: false, error: 'Revalidation failed.' }); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Revalidation failed.' }); } catch {}
+        });
+      return true;
+    }
+    case 'lookup_history_open':
+      presentLookupHistoryPopup(sender?.tab?.id ?? null)
+        .then(() => {
+          try { sendResponse({ ok: true }); } catch {}
+        })
+        .catch((err) => {
+          try { sendResponse({ ok: false, error: err?.message || 'Failed to open Lookups popup.' }); } catch {}
+        });
+      return true;
     case 'signup_email_domain_get':
       getSignupEmailDomain()
         .then((domain) => {
@@ -6493,6 +6897,158 @@ async function presentTokensPopup(targetTabId = null) {
   } catch (err) {
     console.debug('Unified Toolkit: Tokens popup presentation error:', err);
     await presentFallbackTokensWindow(preferredWindowId, insertIndex);
+  }
+}
+
+let lookupHistoryWindowId = null;
+let lookupHistoryTabId = null;
+let lookupHistoryCreatingPromise = null;
+
+if (chrome.windows && chrome.windows.onRemoved) {
+  chrome.windows.onRemoved.addListener((windowId) => {
+    if (windowId === lookupHistoryWindowId) {
+      lookupHistoryWindowId = null;
+      lookupHistoryTabId = null;
+    }
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (tabId === lookupHistoryTabId) {
+      lookupHistoryTabId = null;
+      lookupHistoryWindowId = null;
+    }
+  });
+}
+
+function sendLookupHistoryMessageToTab(tabId) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, { action: 'lookup_history_popup_show' }, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(resp || null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function presentFallbackLookupHistoryWindow(preferredWindowId = null, insertIndex = null) {
+  const pageUrl = chrome.runtime.getURL('lookup-history-window.html');
+
+  const activateTab = async (tabObj) => {
+    lookupHistoryTabId = tabObj.id ?? null;
+    lookupHistoryWindowId = tabObj.windowId ?? null;
+    if (tabObj.id != null) {
+      await chrome.tabs.update(tabObj.id, { active: true }).catch(() => {});
+      await sendLookupHistoryMessageToTab(tabObj.id);
+    }
+    if (tabObj.windowId != null) {
+      await chrome.windows.update(tabObj.windowId, { focused: true }).catch(() => {});
+    }
+  };
+
+  if (lookupHistoryTabId != null) {
+    const existingTab = await chrome.tabs.get(lookupHistoryTabId).catch(() => null);
+    if (existingTab) {
+      await activateTab(existingTab);
+      return;
+    }
+    lookupHistoryTabId = null;
+    lookupHistoryWindowId = null;
+  }
+
+  try {
+    const existingTabs = await chrome.tabs.query({ url: pageUrl });
+    if (existingTabs && existingTabs.length > 0) {
+      await activateTab(existingTabs[0]);
+      return;
+    }
+  } catch {}
+
+  if (lookupHistoryCreatingPromise) {
+    await lookupHistoryCreatingPromise;
+    return;
+  }
+
+  lookupHistoryCreatingPromise = (async () => {
+    try {
+      const createOpts = { url: pageUrl, active: true };
+      if (preferredWindowId != null) createOpts.windowId = preferredWindowId;
+      if (typeof insertIndex === 'number') createOpts.index = insertIndex;
+      const createdTab = await chrome.tabs.create(createOpts);
+      lookupHistoryTabId = createdTab?.id ?? null;
+      lookupHistoryWindowId = createdTab?.windowId ?? null;
+    } finally {
+      lookupHistoryCreatingPromise = null;
+    }
+  })();
+
+  await lookupHistoryCreatingPromise;
+}
+
+async function presentLookupHistoryPopup(targetTabId = null) {
+  let tabId = targetTabId;
+  if (tabId == null) {
+    const activeTab = await getActiveTab();
+    tabId = activeTab?.id ?? null;
+  }
+  if (tabId == null) {
+    await presentFallbackLookupHistoryWindow();
+    return;
+  }
+
+  let preferredWindowId = null;
+  let insertIndex = null;
+
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    preferredWindowId = tab?.windowId ?? null;
+    insertIndex = typeof tab?.index === 'number' ? tab.index + 1 : null;
+
+    const rawUrl = tab?.url || tab?.pendingUrl || '';
+    const isOurExtensionTab = rawUrl.startsWith(chrome.runtime.getURL(''));
+    const isCustomNewTab = rawUrl === 'chrome://newtab/' || rawUrl === 'helium://newtab/' || rawUrl === 'about:newtab' || rawUrl.includes('newtab-page.html');
+    const isWebPage = /^https?:\/\//i.test(rawUrl);
+
+    if (!isOurExtensionTab && !isCustomNewTab && !isWebPage) {
+      await presentFallbackLookupHistoryWindow(preferredWindowId, insertIndex);
+      return;
+    }
+
+    let ack = await sendLookupHistoryMessageToTab(tabId);
+    if ((!ack || !ack.shown) && isWebPage) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ['lookup-history-popup.js']
+        });
+        ack = await sendLookupHistoryMessageToTab(tabId);
+      } catch (injectErr) {
+        console.debug('Unified Toolkit: cannot inject Lookups popup script, opening in tab:', injectErr);
+        await presentFallbackLookupHistoryWindow(preferredWindowId, insertIndex);
+        return;
+      }
+    }
+
+    if (ack && ack.shown) {
+      if (lookupHistoryTabId != null && tabId !== lookupHistoryTabId) {
+        chrome.tabs.remove(lookupHistoryTabId).catch(() => {});
+        lookupHistoryWindowId = null;
+        lookupHistoryTabId = null;
+      }
+      return;
+    }
+
+    await presentFallbackLookupHistoryWindow(preferredWindowId, insertIndex);
+  } catch (err) {
+    console.debug('Unified Toolkit: Lookups popup presentation error:', err);
+    await presentFallbackLookupHistoryWindow(preferredWindowId, insertIndex);
   }
 }
 

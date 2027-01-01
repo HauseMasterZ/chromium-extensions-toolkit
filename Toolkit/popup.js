@@ -3,6 +3,7 @@
     const volumeInput = document.getElementById('volumeInput');
     const volumeBox = document.getElementById('volumeBox');
     const darkModeToggle = document.getElementById('toggleDarkMode');
+    const btnLookups = document.getElementById('btnLookups');
     const btnAgentMail = document.getElementById('btnAgentMail');
     const btnTokens = document.getElementById('btnTokens');
     const inputSeekSeconds = document.getElementById('inputSeekSeconds');
@@ -537,6 +538,21 @@
         }
       });
     }
+
+    const openLookups = () => {
+      chrome.runtime.sendMessage({ action: 'lookup_history_open' }, () => {
+        if (chrome.runtime.lastError) return;
+        window.close();
+      });
+    };
+
+    btnLookups?.addEventListener('click', openLookups);
+    btnLookups?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openLookups();
+      }
+    });
 
     btnAgentMail?.addEventListener('click', () => {
       chrome.runtime.sendMessage({ action: 'agent_mail_open' }, () => {
