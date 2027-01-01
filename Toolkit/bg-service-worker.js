@@ -2322,7 +2322,9 @@ async function showPillToast(tabId, message, durationMs = 1200) {
         }, duration);
       },
       args: [message, durationMs]
-    }).catch(() => {});
+    }).catch((err) => {
+      console.warn('Unified Toolkit: showPillToast executeScript failed:', err);
+    });
   } catch {}
 }
 
@@ -5313,14 +5315,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     case 'trigger_reddit_history':
       if (sender?.tab?.id == null) {
+        console.warn('Unified Toolkit: trigger_reddit_history missing tab context', sender);
         try { sendResponse({ ok: false, error: 'Missing tab context' }); } catch {}
         return false;
       }
       handleRedditHistoryCommand(sender.tab)
-        .then(() => {
-          try { sendResponse({ ok: true }); } catch {}
+        .then((result) => {
+          try { sendResponse(result || { ok: false, error: 'Empty trigger result' }); } catch {}
         })
         .catch((err) => {
+          console.warn('Unified Toolkit: trigger_reddit_history failed:', err);
           try { sendResponse({ ok: false, error: err?.message || 'Trigger failed' }); } catch {}
         });
       return true;
@@ -5544,15 +5548,18 @@ async function handleRedditHistoryCommand(tab) {
   if (targetTab?.id != null && !targetTab.url) {
     try {
       targetTab = await chrome.tabs.get(targetTab.id);
-    } catch {}
+    } catch (err) {
+      console.warn('Unified Toolkit: chrome.tabs.get failed for reddit history:', err);
+    }
   }
 
   const username = parseModernRedditUserUrl(targetTab?.url || targetTab?.pendingUrl || '');
   if (!targetTab?.id || !username) {
+    console.warn('Unified Toolkit: reddit history triggered on non-user URL:', targetTab?.url || targetTab?.pendingUrl || '(empty)');
     if (targetTab?.id) {
       await showPillToast(targetTab.id, 'Not user page', 1500);
     }
-    return;
+    return { ok: false, error: 'Not user page' };
   }
 
   try {
@@ -5566,10 +5573,13 @@ async function handleRedditHistoryCommand(tab) {
       },
       args: [username]
     });
-    if (probe?.result?.handled === true) return;
+    if (probe?.result?.handled === true) {
+      return { ok: true, handled: true };
+    }
   } catch (err) {
+    console.warn('Unified Toolkit: reddit history probe failed:', err);
     await showPillToast(targetTab.id, `Reddit history failed: ${err?.message || 'probe error'}`, 3000);
-    return;
+    return { ok: false, error: err?.message || 'probe error' };
   }
 
   try {
@@ -5586,11 +5596,15 @@ async function handleRedditHistoryCommand(tab) {
       args: [username]
     });
     if (!run?.result?.handled) {
+      console.warn('Unified Toolkit: reddit history failed to initialize:', run);
       await showPillToast(targetTab.id, 'Reddit history failed to initialize', 3000);
+      return { ok: false, error: run?.result?.reason || 'init failed' };
     }
+    return { ok: true, handled: true };
   } catch (err) {
     console.warn('Failed to inject Reddit history script:', err);
     await showPillToast(targetTab.id, `Reddit history failed: ${err?.message || 'injection error'}`, 3000);
+    return { ok: false, error: err?.message || 'injection error' };
   }
 }
 

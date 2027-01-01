@@ -62,6 +62,7 @@
     if (!btnEl || !dotEl || !labelEl) return;
     const isRunning = Boolean(cueState.running);
     const isActive = Boolean(cueState.active || isRunning);
+    btnEl.classList.remove('is-error');
     btnEl.classList.toggle('is-running', isRunning);
     btnEl.classList.toggle('is-active', isActive && !isRunning);
     btnEl.setAttribute('aria-pressed', isActive ? 'true' : 'false');
@@ -100,7 +101,9 @@
         }
         .cue-btn {
           appearance: none;
-          pointer-events: auto;
+          pointer-events: auto !important;
+          touch-action: manipulation;
+          -webkit-tap-highlight-color: transparent;
           display: inline-flex;
           align-items: center;
           gap: 6px;
@@ -134,8 +137,10 @@
           background: rgba(24, 24, 30, 0.96);
           border-color: rgba(56, 189, 248, 0.55);
         }
-        .cue-btn:active {
-          scale: 0.97;
+        @media (hover: hover) and (pointer: fine) {
+          .cue-btn:active {
+            scale: 0.97;
+          }
         }
         .cue-btn:focus-visible {
           opacity: 1;
@@ -149,6 +154,11 @@
         .cue-btn.is-active {
           opacity: 0.94;
           border-color: rgba(34, 197, 94, 0.45);
+        }
+        .cue-btn.is-error {
+          opacity: 1;
+          border-color: rgba(248, 113, 113, 0.65);
+          color: #fecaca;
         }
         .cue-dot {
           width: 6px;
@@ -193,19 +203,44 @@
       btnEl.addEventListener('click', (event) => {
         event.stopPropagation();
         if (!chrome?.runtime?.id) {
+          console.warn('[Reddit History Cue] Extension context invalidated.');
           removeCue();
           return;
         }
         const route = parseProfileTabRoute();
         if (!route) {
+          console.warn('[Reddit History Cue] Not a profile tab route:', location.href);
           removeCue();
           return;
         }
+        btnEl.classList.remove('is-error');
+        labelEl.textContent = 'Working...';
         try {
-          chrome.runtime.sendMessage({ action: 'trigger_reddit_history' }, () => {
-            if (chrome.runtime.lastError) return;
+          chrome.runtime.sendMessage({ action: 'trigger_reddit_history' }, (resp) => {
+            if (chrome.runtime.lastError) {
+              const errMsg = chrome.runtime.lastError.message || 'Runtime message failed';
+              console.warn('[Reddit History Cue] sendMessage error:', errMsg);
+              if (btnEl && labelEl) {
+                btnEl.classList.add('is-error');
+                labelEl.textContent = 'Err: msg';
+                btnEl.title = errMsg;
+              }
+              return;
+            }
+            if (!resp || resp.ok === false) {
+              const errMsg = resp?.error || 'Trigger rejected';
+              console.warn('[Reddit History Cue] trigger failed:', errMsg);
+              if (btnEl && labelEl) {
+                btnEl.classList.add('is-error');
+                labelEl.textContent = `Err: ${String(errMsg).slice(0, 24)}`;
+                btnEl.title = errMsg;
+              }
+              return;
+            }
+            updateButtonUi();
           });
-        } catch {
+        } catch (err) {
+          console.warn('[Reddit History Cue] sendMessage threw:', err);
           removeCue();
         }
       });
